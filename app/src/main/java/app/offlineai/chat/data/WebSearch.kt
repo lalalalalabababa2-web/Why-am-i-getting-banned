@@ -57,12 +57,19 @@ object WebSearch {
      */
     fun run(query: String, budget: Int, engine: Engine, cancelled: AtomicBoolean, sites: Int = 8, status: (String) -> Unit): WebResult {
         val want = sites.coerceIn(MIN_SITES, MAX_SITES)
-        val q = query.replace(Regex("\\s+"), " ").trim().take(300)
+        val q = normalize(query.replace(Regex("\\s+"), " ").trim().take(300))
         if (q.isEmpty()) return WebResult(q, emptyList(), "", "Nothing to search for.")
         status("Searching the web…")
         var why: String? = null
+        // a request for something on a named site ("on TikTok", "reddit posts about…"): that site's pages, as links
+        val site = platformOf(q)
+        if (site != null && site != "youtube" && (onPlatform(q) || isVideo(q) || FIND.containsMatchIn(q)) && !cancelled.get()) {
+            val r = runCatching { onSite(q, PLATFORMS.getValue(site), budget) }.getOrNull()
+            if (cancelled.get()) return WebResult(q, emptyList(), "")
+            if (r != null) return r
+        }
         // a request for a video: YouTube's own results (title, channel, length, link), not pages about the topic
-        if (isVideo(q) && !cancelled.get()) {
+        if (isVideo(q) && (site == null || site == "youtube") && !cancelled.get()) {
             val vids = runCatching { youtube(videoQuery(q)) }.getOrDefault(emptyList())
             if (cancelled.get()) return WebResult(q, emptyList(), "")
             if (vids.size >= 2) return videos(q, vids, budget)
@@ -179,8 +186,83 @@ object WebSearch {
         return WebResult(q, used.map { WebSource(it.title, it.url) }, sb.toString(), read = used.size)
     }
 
+    /** The first line of a search's text when it looked on one site: the reply lists the links. */
+    const val LINKS = "Links on"
+
+    /** Sites asked for by name, and where their pages are (YouTube has its own search, [youtube]). */
+    val PLATFORMS = linkedMapOf(
+        "youtube" to "youtube.com", "tiktok" to "tiktok.com", "instagram" to "instagram.com", "reddit" to "reddit.com",
+        "twitter" to "x.com", "twitch" to "twitch.tv", "vimeo" to "vimeo.com", "facebook" to "facebook.com",
+        "pinterest" to "pinterest.com", "dailymotion" to "dailymotion.com", "soundcloud" to "soundcloud.com",
+        "spotify" to "open.spotify.com", "github" to "github.com", "imdb" to "imdb.com", "amazon" to "amazon.com",
+    )
+
+    private val PLATFORM_WORD = Regex("(?i)\\b(" + PLATFORMS.keys.joinToString("|") + ")\\b")
+
+    /** The site [text] names last ("youtube", "tiktok"...), or null: the last, so "…on TikTok instead" wins. */
+    fun platformOf(text: String): String? =
+        PLATFORM_WORD.findAll(normalize(text)).lastOrNull()?.value?.lowercase(Locale.ROOT)
+
+    /** Names as people type them ("tiltok", "tik tok", "insta", "you tube") as the sites call themselves. */
+    fun normalize(text: String): String = NAMES.fold(text) { acc, (re, to) -> re.replace(acc, to) }
+
+    private val NAMES = listOf(
+        Regex("(?i)\\b(tilt ?ok|tik ?tok|tic ?toc?k|tick ?tock|tik ?tock|titok|tiktk|tiktoc)\\b") to "TikTok",
+        Regex("(?i)\\b(you ?tube|yo ?tube|you ?tub|youtbe|yuotube)\\b") to "YouTube",
+        Regex("(?i)\\b(insta|instagran|instgram|intagram)\\b") to "Instagram",
+        Regex("(?i)\\b(redit|reddot|readit)\\b") to "Reddit",
+        Regex("(?i)\\b(x\\.com|twiter)\\b") to "Twitter",
+        Regex("(?i)\\b(twich|twtich)\\b") to "Twitch",
+    )
+
+    /**
+     * A follow-up to [before] ("on TikTok instead" after "a teardown video of my phone on YouTube"),
+     * searched with it: a site named now replaces the one named before.
+     */
+    fun followUp(before: String, now: String): String {
+        val b = if (platformOf(now) != null) {
+            Regex("(?i)\\b(on|from|in)\\s+(" + PLATFORMS.keys.joinToString("|") + ")\\b").replace(normalize(before), " ")
+                .let { PLATFORM_WORD.replace(it, " ") }
+        } else {
+            before
+        }
+        return (b.take(120) + " " + normalize(now)).replace(Regex("\\s+"), " ").trim()
+    }
+
+    /** What to search a site for: the message's keywords without the site's name, "video" and the like. */
+    fun siteQuery(q: String): String {
+        val words = videoQuery(normalize(q)).split(' ').filter { it.isNotBlank() && !PLATFORM_WORD.matches(it) &&
+            it.lowercase(Locale.ROOT) !in setOf("post", "posts", "account", "page", "profile", "link", "links") }.toMutableList()
+        while (words.isNotEmpty() && words.first().lowercase(Locale.ROOT) in CONNECTORS) words.removeAt(0)
+        while (words.isNotEmpty() && words.last().lowercase(Locale.ROOT) in CONNECTORS) words.removeAt(words.size - 1)
+        return words.joinToString(" ")
+    }
+
+    /** The search engines' results on [domain] only (site:), as links: those sites cannot be read without an app. */
+    private fun onSite(q: String, domain: String, budget: Int): WebResult? {
+        val what = siteQuery(q)
+        if (what.isBlank()) return null
+        val hits = both("$what site:$domain").filter { h ->
+            val host = runCatching { URL(h.url).host.lowercase(Locale.ROOT) }.getOrDefault("")
+            host == domain || host.endsWith(".$domain")
+        }
+        if (hits.isEmpty()) return null
+        val date = DateFormat.getDateInstance(DateFormat.MEDIUM, Locale.US).format(Date())
+        val sb = StringBuilder("$LINKS $domain for \"$what\" (searched today, $date):")
+        val used = ArrayList<Hit>()
+        for (h in hits) {
+            val line = StringBuilder("\n[").append(used.size + 1).append("] \"").append(h.title).append("\" ").append(h.url)
+            if (h.snippet.isNotBlank()) line.append(" — ").append(h.snippet.take(200))
+            if (used.size >= 4 && sb.length + line.length > budget) break
+            sb.append(line)
+            used += h
+            if (used.size >= 10) break
+        }
+        return WebResult(q, used.map { it.source }, sb.toString(), read = used.size)
+    }
+
     /** A message that asks for a video ("a teardown video of my phone", "on youtube"). */
-    fun isVideo(text: String): Boolean = VIDEO.containsMatchIn(text)
+    fun isVideo(text: String): Boolean = VIDEO.containsMatchIn(normalize(text))
 
     private val VIDEO = Regex("(?i)\\b(youtube|yt|videos?|vids?|clips?|trailers?|tutorial videos?)\\b")
 
@@ -188,7 +270,18 @@ object WebSearch {
      * A message that asks for something to open (a video, a link, a website, a place to buy it):
      * the reply lists the matches with their links instead of explaining the topic.
      */
-    fun isFind(text: String): Boolean = isVideo(text) || FIND.containsMatchIn(text.trim())
+    fun isFind(text: String): Boolean = isVideo(text) || onPlatform(text) || FIND.containsMatchIn(text.trim())
+
+    /**
+     * Something on a site is asked for ("on TikTok", "a Reddit post", "their Instagram"), not a
+     * question about the site ("who owns TikTok?").
+     */
+    fun onPlatform(text: String): Boolean {
+        val t = normalize(text)
+        val names = PLATFORMS.keys.joinToString("|")
+        return Regex("(?i)\\b(on|from|in|at) ($names)\\b|\\b($names)('s)? (posts?|accounts?|pages?|profiles?|channels?|links?|videos?|clips?|reels?|threads?|repos?|songs?|playlists?|streams?)\\b")
+            .containsMatchIn(t)
+    }
 
     private val FIND = Regex(
         "(?i)(^(hey |hi |ok |nyx,? )*(please |pls |can you |could you )*(find( me)?|send me|get me|link me|" +
@@ -305,7 +398,7 @@ object WebSearch {
             results + "\n\nThese web results are only reference. Do what the message below asks, in full, yourself: " +
                 "write the whole thing it wants (all of the code, text or plan), not a description of it or of the " +
                 "results. Use them only where they make it better.\n\n" + message
-        } else if (results.startsWith(VIDEOS) || isFind(message)) {
+        } else if (results.startsWith(VIDEOS) || results.startsWith(LINKS) || isFind(message)) {
             results + "\n\nUsing these web results, give what the message below asks for: the best matches for it, best " +
                 "first, each as a link written [its title](its link) followed by one short line on what it is (for a video: " +
                 "its channel and length). Leave out results that do not match what it asks for. Use only links that appear " +

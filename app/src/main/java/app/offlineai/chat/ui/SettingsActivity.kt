@@ -3,7 +3,7 @@ package app.offlineai.chat.ui
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.os.Bundle
-import app.offlineai.chat.data.Claude
+import app.offlineai.chat.data.Gemini
 import app.offlineai.chat.data.Disguise
 import android.text.InputType
 import android.view.Gravity
@@ -352,48 +352,49 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
-        section("Claude, online")
-        group.addView(note("When the model on this phone is not enough, Claude (Anthropic's AI) can write a reply instead: " +
-            "tap ⋯ under a reply, then Ask Claude, or let it write every reply. It needs your own API key from " +
-            "console.anthropic.com (billed by Anthropic for what you use). Only then does the chat leave the phone: the " +
-            "messages, and the pictures in your last one, go to Anthropic."))
-        val key = app.claudeKey
+        section("Gemini, online (free)")
+        group.addView(note("When the model on this phone is not enough, Google's Gemini can write a reply instead: tap ⋯ " +
+            "under a reply, then Ask Gemini, or let it write every reply. It needs your own API key, free at " +
+            "aistudio.google.com (Get API key): the free tier has a daily limit, and Google may use what is sent on " +
+            "it to improve its products. Only then does the chat leave the phone: the messages, and the pictures in " +
+            "your last one, go to Google."))
+        val key = app.geminiKey
         row("API key", when {
             s.offlineOnly -> "Off while Offline only is on (below)."
             key.isEmpty() -> "Not set: tap to paste it."
             else -> "Set (ending ${key.takeLast(4)}), kept encrypted on this phone."
         }) {
-            editText("Claude API key", "", multiLine = false) { v ->
-                if (v.isNotBlank()) app.claudeKey = v
+            editText("Gemini API key", "", multiLine = false) { v ->
+                if (v.isNotBlank()) app.geminiKey = v
                 rebuild()
             }
         }
         if (key.isNotEmpty()) {
-            row("Forget the API key", "Claude can no longer be asked until a key is set again.") {
-                app.claudeKey = ""
-                s.claudeAlways = false
+            row("Forget the API key", "Gemini can no longer be asked until a key is set again.") {
+                app.geminiKey = ""
+                s.geminiAlways = false
                 rebuild()
             }
         }
-        choice("Claude model", "Opus writes the best replies; Sonnet is quicker and costs about half; Haiku is the " +
-            "quickest and costs the least.", Claude.MODELS.map { it.second },
-            Claude.MODELS.indexOfFirst { it.first == s.claudeModel }.coerceAtLeast(0)) { s.claudeModel = Claude.MODELS[it].first }
-        switch("Claude writes every reply",
-            if (key.isEmpty()) "Set an API key first." else "Every message goes to Claude instead of the model on this phone " +
-                "(Think in the message box makes it think longer). Off: only when you tap Ask Claude.",
-            s.claudeAlways && key.isNotEmpty()) { on ->
+        row("Gemini model", Gemini.label(s.geminiModel) + (if (s.geminiModel == Gemini.DEFAULT_MODEL) " (Google's newest Flash)" else "")) {
+            pickGeminiModel(key)
+        }
+        switch("Gemini writes every reply",
+            if (key.isEmpty()) "Set an API key first." else "Every message goes to Gemini instead of the model on this phone " +
+                "(Think in the message box makes it think longer). Off: only when you tap Ask Gemini.",
+            s.geminiAlways && key.isNotEmpty()) { on ->
             if (on && (key.isEmpty() || s.offlineOnly)) {
                 Toast.makeText(this, if (s.offlineOnly) "Offline only is on, so Nyx does not go online." else "Set an API key first.",
                     Toast.LENGTH_SHORT).show()
             } else {
-                s.claudeAlways = on
+                s.geminiAlways = on
             }
             rebuild()
         }
 
         section("Privacy and data")
         group.addView(note("Chats and models never leave this phone (with web search on, the searches and page downloads go online; " +
-            "with Claude, the chats you ask it about go to Anthropic; nothing else). Chats, Memory, characters and paired phones are " +
+            "with Gemini, the chats you ask it about go to Google; nothing else). Chats, Memory, characters and paired phones are " +
             "encrypted by the app (AES-256) with a key kept in this phone's Keystore, on top of Android's own encryption" +
             (if (app.crypto.enabled) "." else ": this phone's Keystore could not be used, so they are kept as before.")))
         switch("Offline only", "Turns off model downloads and web search too, so the app never goes online.", s.offlineOnly) {
@@ -638,6 +639,28 @@ class SettingsActivity : AppCompatActivity() {
 
     /** The card the rows being built go into: one per section. */
     private lateinit var group: LinearLayout
+
+    /** The Gemini models the key can use, asked of Google; Google's newest Flash first. */
+    private fun pickGeminiModel(key: String) {
+        val s = app.settings
+        fun show(models: List<Gemini.Model>) {
+            if (isFinishing || isDestroyed) return
+            val sheet = Sheet(this, "Gemini model",
+                if (models.isEmpty()) "Set an API key to see every model it can use." else "Flash models are free; some others are not.")
+            sheet.item("Newest Flash (recommended)", detail = "Whichever Flash is Google's newest: quick, good and free",
+                checked = s.geminiModel == Gemini.DEFAULT_MODEL) { s.geminiModel = Gemini.DEFAULT_MODEL; rebuild() }
+            for (m in models) {
+                sheet.item(m.name, detail = m.id, checked = s.geminiModel == m.id) { s.geminiModel = m.id; rebuild() }
+            }
+            sheet.show()
+        }
+        if (key.isEmpty() || s.offlineOnly) return show(emptyList())
+        Toast.makeText(this, "Asking Google for the models…", Toast.LENGTH_SHORT).show()
+        Thread({
+            val models = Gemini.models(key)
+            runOnUiThread { show(models) }
+        }, "gemini-models").start()
+    }
 
     private fun section(title: String) {
         content.addView(sectionTitle(title))

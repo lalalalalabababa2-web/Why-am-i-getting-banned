@@ -337,7 +337,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         root.addView(middle, lp(MATCH, 0, 1f))
 
         // The message box floats over the end of the chat: the conversation scrolls on under it and
-        // shows through, frosted, instead of stopping at a hard edge above it.
+        // fades out above it, instead of stopping at a hard edge.
         val dock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         // the chat fades out behind the box: no words in the gap under it, over the keyboard
         val fade = View(this).apply {
@@ -385,9 +385,10 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         val composer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(6), dp(4), dp(6), dp(6))
-            // translucent: what is behind shows through, blurred by the backdrop under it
-            background = rounded(androidx.core.graphics.ColorUtils.setAlphaComponent(Palette.surface1, if (Palette.dark) 0xB8 else 0xC4),
-                dp(26).toFloat(), dp(1), androidx.core.graphics.ColorUtils.setAlphaComponent(Palette.borderStrong, 0x90))
+            // solid: the frosted glass it had let the reply's words flicker through, sharp, while it
+            // was written (and redrew the whole chat behind it on every word)
+            background = rounded(Palette.surface1, dp(26).toFloat(), dp(1),
+                androidx.core.graphics.ColorUtils.setAlphaComponent(Palette.borderStrong, 0x90))
         }
         val tools = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -477,7 +478,6 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
             }
             clipToOutline = true
         }
-        capsule.addView(Backdrop(this, list), FrameLayout.LayoutParams(MATCH, MATCH))
         capsule.addView(composer, FrameLayout.LayoutParams(MATCH, WRAP))
         dock.addView(capsule, lp(MATCH, WRAP).apply { setMargins(dp(10), dp(6), dp(10), dp(10)) })
         // the end of the chat stays reachable above the box, however tall the box grows
@@ -1340,8 +1340,8 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         title.text = c.conversation.characterName.ifBlank { null } ?: loaded?.displayName ?: e.loadingName ?: "Nyx"
         subtitle.setTextColor(Palette.text3)
         val heat = app.currentThermal()
-        val hot = (if (heat >= PowerManager.THERMAL_STATUS_MODERATE) " · phone ${Device.thermalLabel(heat)}, slowed down" else "") +
-            (if (c.thrashing()) " · too big for free memory, reading itself from storage" else "")
+        val hot = (if (heat >= PowerManager.THERMAL_STATUS_MODERATE) " · ${Device.thermalLabel(heat)}, slower" else "") +
+            (if (c.thrashing()) " · too big for free memory" else "")
         subtitle.text = when {
             app.nativeError != null -> "Engine unavailable"
             e.phase == EngineController.Phase.LOADING -> "Loading… ${(e.loadProgress * 100).toInt()}%"

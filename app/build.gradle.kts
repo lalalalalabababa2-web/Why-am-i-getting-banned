@@ -93,14 +93,6 @@ android {
             // Unpacked at install, so ggml can find its CPU variants in the library folder.
             useLegacyPackaging = true
         }
-        resources {
-            // the Claude API library's parts each bring their own copies of these
-            excludes += setOf(
-                "META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/INDEX.LIST",
-                "META-INF/versions/9/module-info.class", "module-info.class", "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
-            )
-            pickFirsts += setOf("META-INF/*.kotlin_module")
-        }
     }
 
     lint {
@@ -113,8 +105,6 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("androidx.core:core-ktx:1.19.0")
     implementation("androidx.recyclerview:recyclerview:1.4.0")
-    // Claude, online (Settings, Claude): Anthropic's own library for the Claude API. Only used with your API key.
-    implementation("com.anthropic:anthropic-java:3.14.0")
 
     // On-device tests (app/src/androidTest): the real app and engine on an emulator.
     androidTestImplementation("androidx.test:core:1.7.0")

@@ -369,39 +369,24 @@ channel, length, views, age and link, no key), and a request for links or websit
 listed as links. The results go first and your message last, which small models follow best.
 "My phone" or "the phone" in a search becomes this phone's name (Settings, About phone, or its
 model), and a gadget taken apart is searched as a teardown ("tearout" alone is a music genre).
+Something asked for on a named site ("… on TikTok", "a Reddit post about …") is searched on that
+site only (`site:` with the engines) and listed as links, since those pages cannot be read without
+their apps; names as people type them ("tiltok", "insta", "you tube") are understood, and a
+follow-up that names another site ("on TikTok instead") drops the one named before.
 
-## Claude, online
+## Gemini, online
 
-Off unless you set it up (Settings, Claude): with your own API key from console.anthropic.com,
-Claude can write a reply instead of the model on the phone. Tap ⋯ under the last reply, then Ask
-Claude: its reply is kept next to the phone's (flip with ‹ ›). Or let it write every reply, which
-works with no model on the phone at all. The chat goes to Anthropic only then: the messages, what
-their web search found, and the pictures (and video frames) of your last message; a recording does
-not go. It runs on Anthropic's Java library (`data/Claude.kt`), streamed, with Claude's thinking
-summarised in the thinking panel while it works; Think in the message box makes it think longer.
-The key is kept sealed with the app's Keystore key, like the chats. Opus writes the best replies,
-Sonnet is quicker and cheaper, Haiku the quickest and cheapest. Offline only keeps it off.
-
-Off unless you turn it on: the globe in the message box (from the paperclip menu, or Settings, Web
-search), with a note the first time of what goes online. While it is on, each message you send is
-searched with DuckDuckGo's plain HTML page and Bing at once, as keywords ("When did GTA 6 come out
-and how much does it cost?" goes as "GTA 6 release date price": whole questions confuse them, Bing
-read "When did" as DID), their results merged and each page counted once; once one answers the other
-gets 1.5 s more (on the test machine 3 s a search instead of 8). Brave Search with your own API key
-or your own SearXNG server can be set instead; DuckDuckGo's lite page and then Wikipedia are tried
-when nothing answers. A passage must hold at least half of the search's words: one that only shares
-"phone" with "best budget phone" is an advert, and nothing beats that. The top six pages are downloaded and read on the phone
-(`data/WebSearch.kt`), scripts, menus, headers and footers left out, and cut into short passages;
-those and the results' snippets are ranked together (BM25, more for holding more of the question's
-words, near-duplicates and more than three from one page left out, nothing scoring under a third of
-the best), and the best go in, up to about 200, 400 or 800 tokens (Settings, Web search; 400 by
-default): the model reads all of it before it writes. They go in front of your message, numbered
-by source, with a request to cite them and not to list them; the pages are listed under your
-message, and links and [1], [2] in the reply open them. They stay with the message, so writing the
-reply again does not search again. The light bulb in the message box turns thinking on or off. A short
-follow-up ("and tomorrow?") is searched together with the message before it. Offline only
-(Settings) keeps it off. `tools/host-test/web_search.sh` checks the parsing and reading on a
-computer (in CI too) and reads one real page when the network allows.
+Off unless you set it up (Settings, Gemini): with your own API key, free at aistudio.google.com,
+Google's Gemini can write a reply instead of the model on the phone. Tap ⋯ under the last reply,
+then Ask Gemini: its reply is kept next to the phone's (flip with ‹ ›). Or let it write every
+reply, which works with no model on the phone at all. The chat goes to Google only then: the
+messages, what their web search found, and the pictures (and video frames) of your last message;
+a recording does not go. Plain HTTPS to `streamGenerateContent` (`data/Gemini.kt`), the key in a
+header, never in the address; Gemini's thought summaries show in the thinking panel while it
+works, and Think in the message box asks it to think harder. The model is Google's newest Flash
+(`gemini-flash-latest`) unless you pick another from the list Google gives for the key. The free
+tier has daily limits, and Google may use what is sent on it to improve its products. The key is
+kept sealed with the app's Keystore key, like the chats. Offline only keeps it off.
 
 ## Tests
 

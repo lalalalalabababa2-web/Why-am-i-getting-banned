@@ -14,7 +14,7 @@ import androidx.recyclerview.widget.RecyclerView
 import app.offlineai.chat.App
 import app.offlineai.chat.R
 import app.offlineai.chat.data.ChatMessage
-import app.offlineai.chat.data.Claude
+import app.offlineai.chat.data.Gemini
 
 /**
  * The messages of the open conversation. Changes are applied precisely: a reply that grows is
@@ -372,12 +372,12 @@ class MessageAdapter(
                     runCatching { v.context.startActivity(android.content.Intent.createChooser(send, "Share the reply")) }
                 }
             }
-            if (app.chat.canAskClaude(m) && !app.settings.offlineOnly) {
-                val ready = app.claudeReady
-                sheet.item("Ask Claude", R.drawable.ic_spark,
-                    if (ready) "${Claude.label(app.settings.claudeModel)} writes this reply again, online (the chat goes to Anthropic)"
-                    else "Claude, online, with your API key: set it up in Settings, Claude") {
-                    if (ready) app.chat.askClaude()
+            if (app.chat.canAskGemini(m) && !app.settings.offlineOnly) {
+                val ready = app.geminiReady
+                sheet.item("Ask Gemini", R.drawable.ic_spark,
+                    if (ready) "${Gemini.label(app.settings.geminiModel)} writes this reply again, online (the chat goes to Google)"
+                    else "Google's Gemini, free with your own key: set it up in Settings, Gemini") {
+                    if (ready) app.chat.askGemini()
                     else v.context.startActivity(android.content.Intent(v.context, SettingsActivity::class.java))
                 }
             }
@@ -484,7 +484,7 @@ class MessageAdapter(
                 note.visibility = if (warn.isEmpty()) View.GONE else View.VISIBLE
                 copy.visibility = if (m.error || m.content.isBlank()) View.GONE else View.VISIBLE
                 copy.setOnClickListener { ctx.copyText("reply", m.content) }
-                val writer = app.engine.loaded != null || (app.settings.claudeAlways && app.claudeReady)
+                val writer = app.engine.loaded != null || (app.settings.geminiAlways && app.geminiReady)
                 again.visibility = if (isLast && !m.greeting && !app.chat.generating && writer) View.VISIBLE else View.GONE
                 again.setOnClickListener { app.chat.regenerate() }
                 cont.visibility = if (isLast && app.chat.canContinue(m)) View.VISIBLE else View.GONE

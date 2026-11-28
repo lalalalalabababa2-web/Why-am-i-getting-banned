@@ -23,8 +23,10 @@ JSON="$OUT/json.jar"
 # one file at a time, by relative path: the embedded compiler wants trove4j (which newer Gradle
 # distributions leave out) for more than one, or for absolute paths
 mkdir -p "$OUT/src"
-cp "$ROOT/app/src/main/java/app/offlineai/chat/data/WebSearch.kt" "$ROOT/tools/host-test/WebSearchTest.kt" "$OUT/src/"
+cp "$ROOT/app/src/main/java/app/offlineai/chat/data/WebSearch.kt" "$ROOT/app/src/main/java/app/offlineai/chat/data/Gemini.kt" \
+  "$ROOT/tools/host-test/WebSearchTest.kt" "$OUT/src/"
 kc() { (cd "$OUT/src" && java -cp "$CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -nowarn -cp "$STD:$JSON:../classes" -d ../classes "$1" 2>&1 | grep -v "^Picked up" || true); }
 kc WebSearch.kt
+kc Gemini.kt
 kc WebSearchTest.kt
 java -cp "$OUT/classes:$STD:$JSON" WebSearchTestKt 2>&1 | grep -v "^Picked up"

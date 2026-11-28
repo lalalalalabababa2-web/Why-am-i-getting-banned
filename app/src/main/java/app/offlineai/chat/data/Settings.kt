@@ -319,18 +319,25 @@ class Settings(context: Context) {
     var webConsent: Boolean
         get() = bool("web_consent", false)
         set(v) = put("web_consent", v)
-    // ---- Claude, online (Claude.kt)
-    /** Your Claude API key as stored: sealed with the app's Keystore key (App.claudeKey opens it). */
-    var claudeKeyStored: String
-        get() = str("claude_key", "")
-        set(v) = put("claude_key", v)
-    var claudeModel: String
-        get() = str("claude_model", Claude.DEFAULT_MODEL).takeIf { m -> Claude.MODELS.any { it.first == m } } ?: Claude.DEFAULT_MODEL
-        set(v) = put("claude_model", v)
-    /** Claude writes every reply (else only when you tap Ask Claude on one). */
-    var claudeAlways: Boolean
-        get() = bool("claude_always", false)
-        set(v) = put("claude_always", v)
+    // ---- Gemini, online (Gemini.kt)
+    /** Your Gemini API key as stored: sealed with the app's Keystore key (App.geminiKey opens it). */
+    var geminiKeyStored: String
+        get() = str("gemini_key", "")
+        set(v) = put("gemini_key", v)
+    var geminiModel: String
+        get() = str("gemini_model", Gemini.DEFAULT_MODEL).ifBlank { Gemini.DEFAULT_MODEL }
+        set(v) = put("gemini_model", v)
+    /** Gemini writes every reply (else only when you tap Ask Gemini on one). */
+    var geminiAlways: Boolean
+        get() = bool("gemini_always", false)
+        set(v) = put("gemini_always", v)
+
+    /** The settings of the Claude connection one version had (its key too): gone with it. */
+    fun forgetClaude() {
+        if (prefs.contains("claude_key") || prefs.contains("claude_model") || prefs.contains("claude_always")) {
+            prefs.edit().remove("claude_key").remove("claude_model").remove("claude_always").apply()
+        }
+    }
 
     /** "ddg" (DuckDuckGo), "brave" (Brave Search with [braveKey]) or "searx" (the SearXNG server at [searxUrl]). */
     var webEngine: String

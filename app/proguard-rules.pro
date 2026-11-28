@@ -15,7 +15,3 @@
 # Crash reports (Settings shows them; CI keeps mapping.txt to read them) keep their line numbers.
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
-
-# The Claude API library (com.anthropic:anthropic-java) brings OpenTelemetry's API, whose classes
-# carry an annotation used only when that library was compiled (AutoValue): never needed here.
--dontwarn com.google.auto.value.**

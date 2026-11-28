@@ -7,12 +7,17 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 16
+    const val VERSION = 17
 
     private val ITEMS = listOf(
-        "Claude, online" to "When the model on this phone is not enough, Claude can write the reply: tap ⋯ under a " +
-            "reply, then Ask Claude (kept next to the phone's version: flip with ‹ ›), or let Claude write every reply. " +
-            "Needs your own API key from console.anthropic.com (Settings, Claude); only then does a chat leave the phone.",
+        "Gemini, free" to "When the model on this phone is not enough, Google's Gemini can write the reply, free: get a " +
+            "key at aistudio.google.com and paste it in Settings, Gemini. Then tap ⋯ under a reply, Ask Gemini (kept " +
+            "next to the phone's version: flip with ‹ ›), or let Gemini write every reply. Claude is gone (it was paid).",
+        "Smoother message box" to "Solid now: the reply's words no longer flicker through it while they are written, " +
+            "and the phone draws less while a reply streams.",
+        "TikTok, Instagram, Reddit…" to "Ask for a video or post on TikTok, Instagram, Reddit, X, Twitch and more and the " +
+            "search looks on that site and lists links. Misspelt names (\"tiltok\") are understood, and \"on TikTok " +
+            "instead\" after a YouTube request searches TikTok only.",
         "Videos and links" to "Asking for a video (\"a teardown video of my phone\") searches YouTube itself and lists " +
             "the videos with their channel, length and link, in a second or two. Asking for links or websites lists " +
             "them as links.",
