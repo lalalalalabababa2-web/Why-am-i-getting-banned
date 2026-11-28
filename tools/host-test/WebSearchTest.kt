@@ -156,6 +156,12 @@ fun main() {
     check(!fu.contains("youtube", true) && fu.contains("TikTok") && fu.contains("tearout"), "followUp: $fu")
     val sq = WebSearch.siteQuery(WebSearch.ownDevice(fu, "Samsung Galaxy S24 FE"))
     check(sq.contains("teardown") && sq.contains("S24 FE") && !sq.contains("tiktok", true) && !sq.contains("video", true), "siteQuery: $sq")
+    check(WebSearch.aboutYou("When where you created") && WebSearch.aboutYou("who made you?") && WebSearch.aboutYou("what model are you"),
+        "aboutYou: questions about the assistant")
+    check(!WebSearch.aboutYou("what do you know about GTA 6") && !WebSearch.aboutYou("when was the eiffel tower created"),
+        "aboutYou: questions about something else")
+    check(WebSearch.smallTalk("hey") && WebSearch.smallTalk("thanks!") && !WebSearch.smallTalk("hey what's the price of a ps5"), "smallTalk")
+    check(!WebSearch.worthSearching("When where you created", true) && WebSearch.worthSearching("gta 6 price", true), "worthSearching")
     check(WebSearch.isTask("can you make me a snake game") && WebSearch.isTask("Write a poem") && !WebSearch.isTask("What is a snake game?") &&
         !WebSearch.isTask("how do i make bread"), "isTask")
     check(WebSearch.unsure("As of my last update in 2024, GTA 6 was set for late 2025."), "unsure: knowledge cut-off")

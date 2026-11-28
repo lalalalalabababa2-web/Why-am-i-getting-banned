@@ -7,9 +7,14 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 17
+    const val VERSION = 18
 
     private val ITEMS = listOf(
+        "Bigger coding models" to "Qwen3 Coder 25B-A3B runs on one 8 GB phone: 25B of coding knowledge, only 3B at work on " +
+            "each word, so it writes quickly (squeezed hard to fit, so check its code). Qwopus3.8 27B Coder, the " +
+            "strongest coder here, runs across two phones (Phones together).",
+        "Smarter search" to "Questions about Nyx itself (\"when were you created?\") and small talk are no longer searched, " +
+            "even on Always: they found Bible verses. Nyx is told which app and model it is when you ask.",
         "Gemini, free" to "When the model on this phone is not enough, Google's Gemini can write the reply, free: get a " +
             "key at aistudio.google.com and paste it in Settings, Gemini. Then tap ⋯ under a reply, Ask Gemini (kept " +
             "next to the phone's version: flip with ‹ ›), or let Gemini write every reply. Claude is gone (it was paid).",

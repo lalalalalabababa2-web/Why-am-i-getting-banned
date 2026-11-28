@@ -232,7 +232,9 @@ class ChatController(private val app: App) {
         // search on: every message (Always) or the ones that need facts (Auto)
         val s = app.settings
         val afterSearch = conversation.messages.dropLast(1).lastOrNull { it.role == "user" }?.sources?.isNotEmpty() == true
-        val search = s.webSearch && mine.content.isNotBlank() && (s.webAlways || WebSearch.needsSearch(mine.content, afterSearch))
+        // (never small talk or a question about Nyx itself: "when were you created?" found Bible verses)
+        val search = s.webSearch && mine.content.isNotBlank() && WebSearch.worthSearching(mine.content, words = true) &&
+            (s.webAlways || WebSearch.needsSearch(mine.content, afterSearch))
         startReply(model, searchFor = mine.takeIf { search }, gemini = online)
         return true
     }
@@ -535,7 +537,8 @@ class ChatController(private val app: App) {
         val msgs = conversation.messages.filter { !it.error && !it.greeting && !(it.role == "assistant" && it.content.isBlank()) }
         val lastUser = msgs.lastOrNull { it.role == "user" }
         return msgs.map { m ->
-            var text = if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content
+            var text = (if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content) +
+                (if (m === lastUser) aboutYouNote(m, Gemini.label(app.settings.geminiModel), "Google, reached online") else "")
             val pictures = if (m === lastUser) {
                 m.attachments.filter { it.kind != "audio" }.flatMap { a -> a.files.take(if (a.kind == "video") 8 else 1) }
                     .map { java.io.File(it) }.filter { it.isFile }.take(20)
@@ -746,7 +749,8 @@ class ChatController(private val app: App) {
                 continue
             }
             // a message searched on the web goes to the model with what the search found in front of it
-            val text = if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content
+            val text = (if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content) +
+                (if (m === lastUser) aboutYouNote(m, model.displayName, app.models.find(model.key)?.catalog?.maker) else "")
             val j = JSONObject().put("role", m.role).put("content", text)
             // a team reply's separate answers stay out of the conversation; only its reply goes back
             if (m.role == "assistant" && m.reasoning.isNotBlank() && m.team == 0) j.put("reasoning", m.reasoning)
@@ -783,6 +787,15 @@ class ChatController(private val app: App) {
         }
         return request
     }
+
+    /**
+     * For a question about the assistant itself ("who made you?"), what it is, after the message:
+     * the app, and the model writing (a character keeps its own story).
+     */
+    private fun aboutYouNote(m: ChatMessage, model: String, maker: String?): String =
+        if (conversation.characterPrompt.isNotBlank() || !WebSearch.aboutYou(m.content)) "" else
+            "\n\n(About you, if it helps: you are Nyx, an AI assistant app that runs on this phone. The model writing " +
+                "this reply is $model" + (if (maker.isNullOrBlank()) "" else " ($maker)") + ".)"
 
     /** The system prompt: the one set in Settings, and what Nyx remembers about you (Memory). */
     private fun systemPrompt(): String =

@@ -413,6 +413,39 @@ object WebSearch {
         }
     }
 
+    /**
+     * A question about the assistant itself ("when were you created?", "who made you", "what model
+     * are you"): the web knows nothing of it, and searching "created" found Bible verses. Its
+     * words, once the asking words and the ones about being made are left out, are none.
+     */
+    fun aboutYou(text: String): Boolean {
+        val t = text.lowercase(Locale.ROOT)
+        if (!Regex("\\b(you|your|yourself|u|ur|nyx)\\b").containsMatchIn(t)) return false
+        val rest = keywords(text).split(' ').map { it.lowercase(Locale.ROOT).trim(',', '.', '?', '!') }
+            .filter { it.isNotBlank() && it !in CONNECTORS && it !in SELF_WORDS && it !in FUNCTION_WORDS }
+        return rest.isEmpty()
+    }
+
+    private val SELF_WORDS = setOf(
+        "u", "ur", "yourself", "nyx", "created", "create", "made", "make", "built", "build", "trained", "train", "born",
+        "released", "release", "developed", "develop", "designed", "programmed", "coded", "invented", "name", "named",
+        "called", "model", "version", "old", "age", "real", "alive", "human", "ai", "bot", "robot", "chatbot", "assistant",
+        "work", "works", "running", "run", "based", "were", "are", "am", "exist", "smart", "sentient", "conscious",
+        "think", "feel", "like", "love", "favorite", "favourite", "doing", "up", "today", "now", "really", "actually",
+        "date", "year", "creator", "creators", "maker", "makers", "company", "owner", "owns",
+    )
+
+    /** Greetings and small talk ("hi", "thanks!", "how are you"): nothing to look up, even on Always. */
+    fun smallTalk(text: String): Boolean {
+        val t = text.trim().lowercase(Locale.ROOT)
+        return t.split(Regex("\\s+")).size <= 6 && Regex("^(hi|hello|hey|yo|sup|thanks|thank you|thx|ty|ok|okay|k|lol|lmao|" +
+            "nice|cool|good|great|wow|bye|good (morning|night|evening)|gm|gn|how are you|how r u|what'?s up|wyd|who are you)\\b").containsMatchIn(t)
+    }
+
+    /** Whether to look anything up for [text] at all: not for small talk, nor for a question about the assistant. */
+    fun worthSearching(text: String, words: Boolean): Boolean =
+        !smallTalk(text) && !aboutYou(text) && (!words || keywords(text).split(' ').any { it.length >= 2 && it.lowercase(Locale.ROOT) !in CONNECTORS })
+
     /** A request to make or change something ("make a snake game", "can you write a poem"), not a question. */
     fun isTask(text: String): Boolean = TASK.containsMatchIn(text.trim())
 

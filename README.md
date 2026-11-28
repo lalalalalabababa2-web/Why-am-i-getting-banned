@@ -185,8 +185,8 @@ browser when Android asks. New builds install over old ones and keep models and 
 | More 3-4B models | Llama 3.2 3B, Ministral 3 3B, Granite 4.1 3B, Phi-4-mini |
 | Community fine-tunes | Qwopus3.5 4B v3 and Coder, Qwen3.8 4B, Qwen3.5 4B Claude Reasoning, ADI Qwen3.5 4B GLM-5.2 |
 | Uncensored (abliterated) | Gemma 4 E4B (SC117's Heretic copy of the QAT weights, 4.2 GB), Gemma 4 E2B, Qwen3.5 4B, 2B and 9B Opus, Qwen3-VL 8B, Llama 3.2 3B, LFM2.5 1.2B: community copies by huihui-ai with refusals removed; Spark-X2.6 4B by FrostWolfAI; LFM3 1.7B by AtomicChat |
-| Bigger | Ornith 1.5 9B (Qwen3.5 9B trained further for code and agents), LFM2.5 8B-A1B, Qwen3.5 9B (two sizes), Gemma 4 12B, Bonsai 27B (1-bit) |
-| For two or more phones | Ternary Bonsai 2 27B (Qwen3.8 27B with weights of -1, 0, +1, 7.6 GB, this app's Q2_0 kernels), Qwen3.5 27B and Gemma 4 31B (about 2.5 bits, 8.5 GB: two 8 GB phones), Gemma 4 26B-A4B and Qwen3.5 35B-A3B (mixtures of experts, 10-11 GB: three 8 GB phones or two with 12 GB) |
+| Bigger | Ornith 1.5 9B (Qwen3.5 9B trained further for code and agents), LFM2.5 8B-A1B, Qwen3.5 9B (two sizes), Gemma 4 12B, Bonsai 27B (1-bit), Qwen3 Coder 25B-A3B (Cerebras' REAP pruning of Qwen3-Coder 30B-A3B, i1-IQ1_S, 5.3 GB: 3B of it at work on each word, the experts it does not use paged in from storage) |
+| For two or more phones | Qwopus3.8 27B Coder (Qwen3.8 27B tuned for code, IQ2_XXS, 8.9 GB), Ternary Bonsai 2 27B (Qwen3.8 27B with weights of -1, 0, +1, 7.6 GB, this app's Q2_0 kernels), Qwen3.5 27B and Gemma 4 31B (about 2.5 bits, 8.5 GB: two 8 GB phones), Gemma 4 26B-A4B and Qwen3.5 35B-A3B (mixtures of experts, 10-11 GB: three 8 GB phones or two with 12 GB) |
 
 From Hugging Face, mostly Q4_K_M; the bigger ones are squeezed to about 3 bits (or 1-2 bits for
 Bonsai) to fit. The community ones are fine-tunes by individuals; their makers' benchmark claims
@@ -373,6 +373,9 @@ Something asked for on a named site ("… on TikTok", "a Reddit post about …")
 site only (`site:` with the engines) and listed as links, since those pages cannot be read without
 their apps; names as people type them ("tiltok", "insta", "you tube") are understood, and a
 follow-up that names another site ("on TikTok instead") drops the one named before.
+Small talk ("hi", "thanks") and questions about Nyx itself ("when were you created?", "who made
+you?") are never searched, even on Always ("created" alone found Bible verses); for those, the
+model is told which app and model it is.
 
 ## Gemini, online
 

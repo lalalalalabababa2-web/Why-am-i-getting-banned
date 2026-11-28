@@ -424,6 +424,18 @@ object Catalog {
             "prism-ml/Bonsai-27B-gguf", "Bonsai-27B-Q1_0.gguf", 3_803_452_480L, Family.QWEN, true, large = true,
             pictures = ExtraFile("Bonsai-27B-mmproj-Q8_0.gguf", 629_246_880L, "prism-ml/Bonsai-27B-gguf"),
         ),
+        // Qwen3-Coder 30B-A3B with a sixth of its experts cut out by Cerebras (REAP), squeezed to about
+        // 1.5 bits: a mixture of experts, so only about 3B of its 25B work on each word, and the
+        // experts it does not use stay on storage until they are needed.
+        CatalogModel(
+            "qwen3-coder-reap-25b", "Qwen3 Coder 25B-A3B", "Cerebras REAP (community)",
+            "Qwen3-Coder with a quarter of its experts pruned away for code: 25B of coding knowledge, but only about 3B " +
+                "at work on each word, so it writes about as fast as a 3B model. Squeezed to about 1.5 bits to fit, so it " +
+                "makes more slips than its size suggests: check what it writes. Needs about 5.3 GB: close other apps " +
+                "first; a little that does not fit is read from storage. Answers straight away (no thinking).",
+            "mradermacher/Qwen3-Coder-REAP-25B-A3B-i1-GGUF", "Qwen3-Coder-REAP-25B-A3B.i1-IQ1_S.gguf", 5_269_427_232L,
+            Family.QWEN, false, large = true, noThinking = true, sampling = Sampling(0.7f, 0.8f, 20, 0.0f, 1.05f),
+        ),
         CatalogModel(
             "gemma4-12b", "Gemma 4 12B", "Google",
             "The biggest Gemma that fits: Gemma 4 12B squeezed to about 3 bits. Smarter than E4B, sees pictures " +
@@ -445,6 +457,15 @@ object Catalog {
                 "together). Thinks before answering; sees pictures.",
             "unsloth/gemma-4-31B-it-GGUF", "gemma-4-31B-it-UD-IQ2_XXS.gguf", 8_534_295_488L, Family.GEMMA, true, large = true,
             pictures = ExtraFile("mmproj-F16.gguf", 1_198_957_024L, "unsloth/gemma-4-31B-it-GGUF"), phones = 2,
+        ),
+        CatalogModel(
+            "qwopus38-27b-coder", "Qwopus3.8 27B Coder", "Jackrong (community)",
+            "Qwen3.8 27B tuned for code, debugging and tool use, with shorter thinking: the strongest coder here. About " +
+                "2 bits, 8.9 GB: needs two 8 GB phones on the same Wi-Fi (Phones together). Sees pictures.",
+            "bartowski/Jackrong_Qwopus3.8-27B-Coder-Flash-GGUF", "Jackrong_Qwopus3.8-27B-Coder-Flash-IQ2_XXS.gguf", 8_881_270_304L,
+            Family.QWEN, false, large = true,
+            pictures = ExtraFile("mmproj-Jackrong_Qwopus3.8-27B-Coder-Flash-f16.gguf", 927_607_616L, "bartowski/Jackrong_Qwopus3.8-27B-Coder-Flash-GGUF"),
+            phones = 2,
         ),
         CatalogModel(
             "bonsai2-27b", "Ternary Bonsai 2 27B", "PrismML",
