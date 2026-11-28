@@ -61,6 +61,13 @@ object WebSearch {
         if (q.isEmpty()) return WebResult(q, emptyList(), "", "Nothing to search for.")
         status("Searching the web…")
         var why: String? = null
+        // a request for a video: YouTube's own results (title, channel, length, link), not pages about the topic
+        if (isVideo(q) && !cancelled.get()) {
+            val vids = runCatching { youtube(videoQuery(q)) }.getOrDefault(emptyList())
+            if (cancelled.get()) return WebResult(q, emptyList(), "")
+            if (vids.size >= 2) return videos(q, vids, budget)
+        }
+        val links = isFind(q)
         val sq = corrected(keywords(q))
         // the free engines together (DuckDuckGo and Bing at once, merged); else the one set
         var hits = runCatching { if (engine is Engine.DuckDuckGo) wide(sq, want, cancelled) else engine.search(sq) }.getOrElse { why = it.message; emptyList() }
@@ -141,11 +148,117 @@ object WebSearch {
         val date = DateFormat.getDateInstance(DateFormat.MEDIUM, Locale.US).format(Date())
         val sb = StringBuilder("Web results (searched today, $date):")
         used.forEachIndexed { n, i ->
-            sb.append("\n[").append(n + 1).append("] ").append(hits[i].source.domain).append(": ")
+            sb.append("\n[").append(n + 1).append("] ").append(hits[i].source.domain)
+            if (links) sb.append(" (").append(hits[i].url).append(")")
+            sb.append(": ")
             sb.append(picked.filter { it.hit == i }.sortedBy { it.order }.joinToString(" … ") { it.text })
         }
         return WebResult(q, used.map { hits[it].source }, sb.toString(), read = read)
     }
+
+    /** The first line of a search's text when it found videos: the reply lists them with their links. */
+    const val VIDEOS = "YouTube videos"
+
+    /** YouTube's results for [q], as the model reads them: one numbered line each, with its link. */
+    private fun videos(q: String, vids: List<Video>, budget: Int): WebResult {
+        val date = DateFormat.getDateInstance(DateFormat.MEDIUM, Locale.US).format(Date())
+        val sb = StringBuilder("$VIDEOS (searched today, $date):")
+        val used = ArrayList<Video>()
+        for (v in vids) {
+            val line = StringBuilder("\n[").append(used.size + 1).append("] \"").append(v.title).append("\" by ").append(v.channel)
+            val facts = listOf(v.length, v.views, v.age).filter { it.isNotBlank() }
+            if (facts.isNotEmpty()) line.append(" (").append(facts.joinToString(", ")).append(")")
+            line.append(" ").append(v.url)
+            if (v.about.isNotBlank()) line.append(" — ").append(v.about.take(160))
+            // at least five, then as many as the budget holds
+            if (used.size >= 5 && sb.length + line.length > budget) break
+            sb.append(line)
+            used += v
+            if (used.size >= 10) break
+        }
+        return WebResult(q, used.map { WebSource(it.title, it.url) }, sb.toString(), read = used.size)
+    }
+
+    /** A message that asks for a video ("a teardown video of my phone", "on youtube"). */
+    fun isVideo(text: String): Boolean = VIDEO.containsMatchIn(text)
+
+    private val VIDEO = Regex("(?i)\\b(youtube|yt|videos?|vids?|clips?|trailers?|tutorial videos?)\\b")
+
+    /**
+     * A message that asks for something to open (a video, a link, a website, a place to buy it):
+     * the reply lists the matches with their links instead of explaining the topic.
+     */
+    fun isFind(text: String): Boolean = isVideo(text) || FIND.containsMatchIn(text.trim())
+
+    private val FIND = Regex(
+        "(?i)(^(hey |hi |ok |nyx,? )*(please |pls |can you |could you )*(find( me)?|send me|get me|link me|" +
+            "recommend|suggest)\\b)|\\b(links?|websites?|sites?|where (can|do) i (buy|get|watch|download))\\b",
+    )
+
+    /** What to search YouTube for: the message's keywords without "video" and "YouTube". */
+    fun videoQuery(q: String): String {
+        val words = keywords(q).split(' ').filter { it.isNotBlank() && !VIDEO.matches(it) && it.lowercase(Locale.ROOT) != "watch" }
+            .toMutableList()
+        while (words.isNotEmpty() && words.first().lowercase(Locale.ROOT) in CONNECTORS) words.removeAt(0)
+        while (words.isNotEmpty() && words.last().lowercase(Locale.ROOT) in CONNECTORS) words.removeAt(words.size - 1)
+        return words.joinToString(" ").ifBlank { searchable(q) }
+    }
+
+    /** A YouTube video the search found. */
+    class Video(val id: String, val title: String, val channel: String, val length: String, val views: String,
+                val age: String, val about: String) {
+        val url: String get() = "https://www.youtube.com/watch?v=$id"
+    }
+
+    /** YouTube's search: its results page carries them as data (no account, no key). */
+    fun youtube(q: String): List<Video> = parseYouTube(fetch(
+        "https://www.youtube.com/results?search_query=" + URLEncoder.encode(q, "UTF-8") + "&hl=en&gl=US",
+        mapOf("User-Agent" to DESKTOP_UA, "Accept-Language" to "en-US,en;q=0.9"), maxBytes = 4_000_000,
+    ))
+
+    fun parseYouTube(html: String): List<Video> {
+        val key = "var ytInitialData = "
+        val start = html.indexOf(key).takeIf { it >= 0 } ?: return emptyList()
+        val end = html.indexOf(";</script>", start).takeIf { it > 0 } ?: return emptyList()
+        val root = runCatching { org.json.JSONObject(html.substring(start + key.length, end)) }.getOrNull() ?: return emptyList()
+        fun text(o: org.json.JSONObject?): String {
+            if (o == null) return ""
+            o.optString("simpleText").takeIf { it.isNotEmpty() }?.let { return it }
+            val runs = o.optJSONArray("runs") ?: return ""
+            return (0 until runs.length()).joinToString("") { runs.optJSONObject(it)?.optString("text") ?: "" }
+        }
+        val out = LinkedHashMap<String, Video>()
+        fun walk(x: Any?) {
+            when (x) {
+                is org.json.JSONObject -> {
+                    val v = x.optJSONObject("videoRenderer")
+                    if (v != null) {
+                        val id = v.optString("videoId")
+                        val title = text(v.optJSONObject("title"))
+                        if (id.isNotEmpty() && title.isNotEmpty() && id !in out) {
+                            val about = v.optJSONArray("detailedMetadataSnippets")?.let { a ->
+                                (0 until a.length()).joinToString(" ") { text(a.optJSONObject(it)?.optJSONObject("snippetText")) }
+                            } ?: text(v.optJSONObject("descriptionSnippet"))
+                            out[id] = Video(id, title, text(v.optJSONObject("ownerText")), text(v.optJSONObject("lengthText")),
+                                text(v.optJSONObject("viewCountText")), text(v.optJSONObject("publishedTimeText")), about.trim())
+                        }
+                        return
+                    }
+                    for (k in x.keys()) walk(x.opt(k))
+                }
+                is org.json.JSONArray -> for (i in 0 until x.length()) walk(x.opt(i))
+            }
+        }
+        walk(root)
+        return out.values.toList()
+    }
+
+    /**
+     * [text] with "the phone", "my phone" or "this device" as the phone's [name] ("Samsung Galaxy
+     * S24 FE"): the engines know nothing of which phone that is.
+     */
+    fun ownDevice(text: String, name: String): String =
+        if (name.isBlank()) text else Regex("(?i)\\b(the|my|this) (phone|device|smartphone|mobile|cellphone)\\b").replace(text, name)
 
     /** Other ways to put a search, for reading many websites: each finds pages the others miss. */
     private val ANGLES = listOf("", "wiki", "explained", "news", "facts", "guide", "review", "history", "latest",
@@ -192,6 +305,11 @@ object WebSearch {
             results + "\n\nThese web results are only reference. Do what the message below asks, in full, yourself: " +
                 "write the whole thing it wants (all of the code, text or plan), not a description of it or of the " +
                 "results. Use them only where they make it better.\n\n" + message
+        } else if (results.startsWith(VIDEOS) || isFind(message)) {
+            results + "\n\nUsing these web results, give what the message below asks for: the best matches for it, best " +
+                "first, each as a link written [its title](its link) followed by one short line on what it is (for a video: " +
+                "its channel and length). Leave out results that do not match what it asks for. Use only links that appear " +
+                "in the results, never make one up; if none of them fit, say so in a few words.\n\n" + message
         } else {
             results + "\n\nUsing these web results, answer the message below in your own words, the way you would " +
                 "reply without them: the answer itself first, then the details that matter in a few short sentences " +
@@ -236,6 +354,8 @@ object WebSearch {
         val t = text.trim().lowercase(Locale.ROOT)
         if (t.length < 3) return false
         val words = t.split(Regex("\\s+")).size
+        // a video or a link to open is on the web, not in the model
+        if (!isTask(t) && isFind(t)) return true
         if (isTask(t) || Regex("^(hi|hello|hey|thanks|thank you|ok|okay|lol|nice|cool|good|tell me a (joke|story)|how are you|who are you)\\b").containsMatchIn(t)) return false
         // a follow-up to a searched answer: "you sure", "gta 6", "it's already out"
         if (afterSearch && (words <= 5 || Regex("\\b(sure|true|really|wrong|already|actually|still|now)\\b").containsMatchIn(t))) return true
@@ -317,7 +437,14 @@ object WebSearch {
     }
 
     /** Everyday phrasings in the words pages use ("come out": "release date", "how much": "price"). */
-    fun rewrite(q: String): String = PHRASES.fold(q) { acc, (re, to) -> re.replace(acc, to) }
+    fun rewrite(q: String): String {
+        val t = PHRASES.fold(q) { acc, (re, to) -> re.replace(acc, to) }
+        // a gadget taken apart is a teardown ("tearout" is a music genre, and woodworking)
+        return if (GADGET.containsMatchIn(t)) Regex("(?i)\\btear[ -]?(out|down|apart)s?\\b").replace(t, "teardown") else t
+    }
+
+    private val GADGET = Regex("(?i)\\b(phones?|galaxy|iphone|pixel|samsung|xiaomi|redmi|oneplus|motorola|laptop|tablet|ipad|" +
+        "macbook|console|switch|ps5|ps4|xbox|gpu|controller|airpods|earbuds|smartwatch|device)\\b")
 
     /** A question as a search: the asking words ("can you tell me", "search for") left out. */
     fun searchable(q: String): String {
@@ -691,7 +818,8 @@ object WebSearch {
     // ------------------------------------------------------------------ pages
 
     /** A page as text (HTML or plain text only), up to [MAX_PAGE] bytes, with redirects followed. */
-    fun fetch(url: String, headers: Map<String, String> = emptyMap(), quick: Boolean = false, timeoutMs: Int = 0): String {
+    fun fetch(url: String, headers: Map<String, String> = emptyMap(), quick: Boolean = false, timeoutMs: Int = 0,
+              maxBytes: Int = MAX_PAGE): String {
         var u = URL(url)
         repeat(5) {
             val c = (u.openConnection() as HttpURLConnection).apply {
@@ -720,7 +848,7 @@ object WebSearch {
                 val bytes = c.inputStream.use { input ->
                     val out = ByteArrayOutputStream()
                     val buf = ByteArray(16 * 1024)
-                    while (out.size() < MAX_PAGE) {
+                    while (out.size() < maxBytes) {
                         val n = input.read(buf)
                         if (n < 0) break
                         out.write(buf, 0, n)

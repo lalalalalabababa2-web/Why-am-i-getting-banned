@@ -362,6 +362,26 @@ tokens however many sites were read. Small words between the search's words stay
 "amazing world gumball" as the word "amazing" and "amazing world of gumball" as the show. The
 model is asked to explain in its own words with [1] citations, not to list the results.
 
+What it asks for decides the reply. A request to make something ("make a snake game") gets the
+thing made, the results only as reference; a question gets the answer first, without headings; a
+request for a video goes to YouTube's own results page instead (its `ytInitialData`: title,
+channel, length, views, age and link, no key), and a request for links or websites gets them
+listed as links. The results go first and your message last, which small models follow best.
+"My phone" or "the phone" in a search becomes this phone's name (Settings, About phone, or its
+model), and a gadget taken apart is searched as a teardown ("tearout" alone is a music genre).
+
+## Claude, online
+
+Off unless you set it up (Settings, Claude): with your own API key from console.anthropic.com,
+Claude can write a reply instead of the model on the phone. Tap ⋯ under the last reply, then Ask
+Claude: its reply is kept next to the phone's (flip with ‹ ›). Or let it write every reply, which
+works with no model on the phone at all. The chat goes to Anthropic only then: the messages, what
+their web search found, and the pictures (and video frames) of your last message; a recording does
+not go. It runs on Anthropic's Java library (`data/Claude.kt`), streamed, with Claude's thinking
+summarised in the thinking panel while it works; Think in the message box makes it think longer.
+The key is kept sealed with the app's Keystore key, like the chats. Opus writes the best replies,
+Sonnet is quicker and cheaper, Haiku the quickest and cheapest. Offline only keeps it off.
+
 Off unless you turn it on: the globe in the message box (from the paperclip menu, or Settings, Web
 search), with a note the first time of what goes online. While it is on, each message you send is
 searched with DuckDuckGo's plain HTML page and Bing at once, as keywords ("When did GTA 6 come out

@@ -7,9 +7,18 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 15
+    const val VERSION = 16
 
     private val ITEMS = listOf(
+        "Claude, online" to "When the model on this phone is not enough, Claude can write the reply: tap ⋯ under a " +
+            "reply, then Ask Claude (kept next to the phone's version: flip with ‹ ›), or let Claude write every reply. " +
+            "Needs your own API key from console.anthropic.com (Settings, Claude); only then does a chat leave the phone.",
+        "Videos and links" to "Asking for a video (\"a teardown video of my phone\") searches YouTube itself and lists " +
+            "the videos with their channel, length and link, in a second or two. Asking for links or websites lists " +
+            "them as links.",
+        "Your phone by name" to "\"My phone\" or \"the phone\" in a search becomes this phone's name, so the results are " +
+            "about it. Gadgets taken apart are found as teardowns.",
+        "Message box fix" to "With the keyboard up on an empty chat, the suggestions no longer show through the message box.",
         "Search helps, not hijacks" to "With Search on, asking it to make something (\"make a snake game\", \"write " +
             "a poem\") gets the thing made, using the websites only as reference, instead of a summary of them. " +
             "Questions get a plain answer first, no \"The direct answer is\" or headings.",

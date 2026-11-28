@@ -27,6 +27,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.ViewCompat
 import androidx.recyclerview.widget.RecyclerView
 import app.offlineai.chat.App
 import app.offlineai.chat.ChatController
@@ -63,6 +65,8 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
     private lateinit var emptyText: TextView
     private lateinit var emptyButton: TextView
     private lateinit var emptyMore: TextView
+    /** The empty screen's suggestions and buttons: hidden while the keyboard is up. */
+    private lateinit var emptyExtras: LinearLayout
     /** What the empty screen's main button does right now. */
     private var emptyAction: () -> Unit = {}
     /** A first model downloading from the empty screen: it loads the moment it is on the phone. */
@@ -274,6 +278,12 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         empty.addView(emptyButton, lp(WRAP, WRAP).apply { topMargin = dp(20); gravity = Gravity.CENTER_HORIZONTAL })
         emptyMore = pill("See all models") { startActivity(Intent(this, ModelsActivity::class.java)) }.apply { visibility = View.GONE }
         empty.addView(emptyMore, lp(WRAP, WRAP).apply { topMargin = dp(10); gravity = Gravity.CENTER_HORIZONTAL })
+        // the rest goes while the keyboard is up: there is no room for it above the message box then
+        emptyExtras = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        empty.addView(emptyExtras, lp(MATCH, WRAP))
         // a few things to try, put in the composer (not sent) so they can be changed first
         starters = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -287,7 +297,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
                 input.requestFocus()
             }, lp(WRAP, WRAP).apply { topMargin = dp(8); gravity = Gravity.CENTER_HORIZONTAL })
         }
-        empty.addView(starters, lp(MATCH, WRAP).apply { topMargin = dp(12) })
+        emptyExtras.addView(starters, lp(MATCH, WRAP).apply { topMargin = dp(12) })
         talk = pill("Talk instead of typing") { startTalk() }.apply {
             visibility = View.GONE
             // the same icon-and-words shape as the buttons under it
@@ -295,23 +305,23 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
                 ContextCompat.getDrawable(this@MainActivity, R.drawable.ic_mic)?.mutate()?.apply { setTint(Palette.accent) }, null, null, null)
             compoundDrawablePadding = dp(8)
         }
-        empty.addView(talk, lp(WRAP, WRAP).apply { topMargin = dp(16); gravity = Gravity.CENTER_HORIZONTAL })
-        empty.addView(pill("Chat with a character") { CharactersSheet.show(this, app) { input.setText("") } }.apply {
+        emptyExtras.addView(talk, lp(WRAP, WRAP).apply { topMargin = dp(16); gravity = Gravity.CENTER_HORIZONTAL })
+        emptyExtras.addView(pill("Chat with a character") { CharactersSheet.show(this, app) { input.setText("") } }.apply {
             setCompoundDrawablesRelativeWithIntrinsicBounds(
                 ContextCompat.getDrawable(this@MainActivity, R.drawable.ic_spark)?.mutate()?.apply { setTint(Palette.accent) }, null, null, null)
             compoundDrawablePadding = dp(8)
         }, lp(WRAP, WRAP).apply { topMargin = dp(10); gravity = Gravity.CENTER_HORIZONTAL })
-        empty.addView(pill("Make a picture") { openPictures() }.apply {
+        emptyExtras.addView(pill("Make a picture") { openPictures() }.apply {
             setCompoundDrawablesRelativeWithIntrinsicBounds(
                 ContextCompat.getDrawable(this@MainActivity, R.drawable.ic_image)?.mutate()?.apply { setTint(Palette.accent) }, null, null, null)
             compoundDrawablePadding = dp(8)
         }, lp(WRAP, WRAP).apply { topMargin = dp(10); gravity = Gravity.CENTER_HORIZONTAL })
-        empty.addView(pill("Translate, humanize, fix text") { startActivity(Intent(this, ToolsActivity::class.java)) }.apply {
+        emptyExtras.addView(pill("Translate, humanize, fix text") { startActivity(Intent(this, ToolsActivity::class.java)) }.apply {
             setCompoundDrawablesRelativeWithIntrinsicBounds(
                 ContextCompat.getDrawable(this@MainActivity, R.drawable.ic_translate)?.mutate()?.apply { setTint(Palette.accent) }, null, null, null)
             compoundDrawablePadding = dp(8)
         }, lp(WRAP, WRAP).apply { topMargin = dp(10); gravity = Gravity.CENTER_HORIZONTAL })
-        empty.addView(text("About & credits", 13f, Palette.text3).apply {
+        emptyExtras.addView(text("About & credits", 13f, Palette.text3).apply {
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = ripple(null, dp(14).toFloat())
@@ -490,6 +500,11 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
 
         setContentView(root)
         edgeToEdge(root)
+        root.viewTreeObserver.addOnGlobalLayoutListener {
+            val keyboard = ViewCompat.getRootWindowInsets(root)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+            val want = if (keyboard) View.GONE else View.VISIBLE
+            if (emptyExtras.visibility != want) emptyExtras.visibility = want
+        }
 
         app.chat.addListener(this)
         app.engine.addListener(this)

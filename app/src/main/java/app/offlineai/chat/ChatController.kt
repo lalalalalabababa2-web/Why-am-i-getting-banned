@@ -3,6 +3,7 @@ package app.offlineai.chat
 import android.os.SystemClock
 import app.offlineai.chat.data.Attachment
 import app.offlineai.chat.data.ChatMessage
+import app.offlineai.chat.data.Claude
 import app.offlineai.chat.data.Conversation
 import app.offlineai.chat.data.Version
 import app.offlineai.chat.data.Device
@@ -214,7 +215,9 @@ class ChatController(private val app: App) {
     }
 
     fun send(text: String): Boolean {
-        val model = app.engine.loaded ?: return false
+        val claude = app.settings.claudeAlways && app.claudeReady
+        val model = app.engine.loaded
+        if (model == null && !claude) return false
         val attachments = draftAttachments.toList()
         if (generating || (text.isBlank() && attachments.isEmpty())) return false
         val mine = ChatMessage(role = "user", content = text.trim(), attachments = attachments)
@@ -230,7 +233,7 @@ class ChatController(private val app: App) {
         val s = app.settings
         val afterSearch = conversation.messages.dropLast(1).lastOrNull { it.role == "user" }?.sources?.isNotEmpty() == true
         val search = s.webSearch && mine.content.isNotBlank() && (s.webAlways || WebSearch.needsSearch(mine.content, afterSearch))
-        startReply(model, searchFor = mine.takeIf { search })
+        startReply(model, searchFor = mine.takeIf { search }, claude = claude)
         return true
     }
 
@@ -250,17 +253,18 @@ class ChatController(private val app: App) {
      */
     private fun searchQuery(m: ChatMessage): String {
         val words = m.content.split(Regex("\\s+")).count { it.isNotBlank() }
-        if (words >= 5) return m.content
         val msgs = conversation.messages
-        val before = msgs.subList(0, msgs.indexOf(m).coerceAtLeast(0)).lastOrNull { it.role == "user" && !it.error }
-        return if (before == null) m.content else before.content.take(120) + " " + m.content
+        val before = if (words >= 5) null else msgs.subList(0, msgs.indexOf(m).coerceAtLeast(0)).lastOrNull { it.role == "user" && !it.error }
+        val q = if (before == null) m.content else before.content.take(120) + " " + m.content
+        // "a teardown of my phone": this phone by name
+        return WebSearch.ownDevice(q, Device.name(app))
     }
 
     /**
      * Searches the web for [user] (off the main thread), keeps what it found with the message, then
      * [begin]s the reply. Stopping meanwhile drops the reply ([stop]).
      */
-    private fun searchThen(model: LoadedModel, user: ChatMessage, begin: () -> Unit) {
+    private fun searchThen(model: LoadedModel?, user: ChatMessage, online: Boolean, begin: () -> Unit) {
         val cancel = AtomicBoolean(false)
         webCancel = cancel
         webStatus = "Searching the web…"
@@ -268,7 +272,8 @@ class ChatController(private val app: App) {
         replyUpdated()
         val query = searchQuery(user)
         // a few hundred tokens (Settings, Web search): the model reads all of it before it writes
-        val budget = app.settings.webBudget().coerceAtMost(model.nCtx)
+        // (Claude reads far more at once: three times as much for it)
+        val budget = if (online) app.settings.webBudget() * 3 else app.settings.webBudget().coerceAtMost(model?.nCtx ?: Int.MAX_VALUE)
         val engine = app.settings.webEngineNow()
         val sites = app.settings.webSites
         Thread({
@@ -325,10 +330,10 @@ class ChatController(private val app: App) {
         if (draftAttachments.remove(a)) app.chats.deleteFiles(conversation.id, listOf(a))
     }
 
-    /** Writes the last reply again. */
-    fun regenerate() {
-        val model = app.engine.loaded ?: return
-        if (generating) return
+    /** Writes the last reply again: by the model on the phone, or ([claude]) by Claude, online. */
+    fun regenerate(claude: Boolean = app.settings.claudeAlways && app.claudeReady) {
+        val model = app.engine.loaded
+        if (generating || (model == null && !claude) || (claude && !app.claudeReady)) return
         val msgs = conversation.messages
         // the reply written now joins the earlier versions of the one it replaces (flip back with ‹ ›)
         val old = msgs.lastOrNull()?.takeIf { it.role == "assistant" && !it.greeting }
@@ -341,8 +346,15 @@ class ChatController(private val app: App) {
         // (a character's greeting stays: it is not a reply)
         while (msgs.isNotEmpty() && msgs.last().role == "assistant" && !msgs.last().greeting) msgs.removeAt(msgs.size - 1)
         if (msgs.none { it.role == "user" }) return
-        startReply(model, earlier = earlier.takeLast(MAX_VERSIONS - 1))
+        startReply(model, earlier = earlier.takeLast(MAX_VERSIONS - 1), claude = claude)
     }
+
+    /** Claude writes the last reply again, online: kept next to the phone's (flip with ‹ ›). */
+    fun askClaude() = regenerate(claude = true)
+
+    /** Whether Claude can be asked for the last reply now. */
+    fun canAskClaude(m: ChatMessage): Boolean =
+        !generating && m.role == "assistant" && !m.greeting && conversation.messages.lastOrNull() === m
 
     /** Shows another version of the last reply ([delta] -1: the one before, +1: the one after). */
     fun flipVersion(m: ChatMessage, delta: Int) {
@@ -386,8 +398,19 @@ class ChatController(private val app: App) {
             dropReply()
             return
         }
+        val claude = claudeCancel
+        if (claude != null) {
+            claude.set(true)
+            Claude.stop()
+            return
+        }
         if (generating) app.engine.stop()
     }
+
+    /** Set while Claude writes a reply: stops it. */
+    private var claudeCancel: AtomicBoolean? = null
+    /** The reply being written comes from Claude (an unsure one is searched and asked again there). */
+    private var byClaude = false
 
     /**
      * Has the model read, ahead of your next message, what that reply's prompt will start with:
@@ -429,14 +452,19 @@ class ChatController(private val app: App) {
         return if (content.startsWith(before)) content else before + content
     }
 
-    private fun startReply(model: LoadedModel, continuing: ChatMessage? = null, earlier: List<Version> = emptyList(),
-                           searchFor: ChatMessage? = null) {
-        val team = if (continuing != null) 0 else teamSize()
-        val partner = app.engine.partner?.takeIf { team > 0 && it.key == app.settings.teamPartner && it.key != model.key }
+    private fun startReply(model: LoadedModel?, continuing: ChatMessage? = null, earlier: List<Version> = emptyList(),
+                           searchFor: ChatMessage? = null, claude: Boolean = false) {
+        // (Claude carries on nothing: a reply cut short is carried on by the model on the phone)
+        val online = claude && continuing == null
+        if (!online && model == null) return
+        val team = if (continuing != null || online) 0 else teamSize()
+        val partner = app.engine.partner?.takeIf { team > 0 && it.key == app.settings.teamPartner && it.key != model?.key }
+        val name = if (online) Claude.label(app.settings.claudeModel) else model!!.displayName
         val reply = continuing?.apply { partial = true } ?: ChatMessage(
             role = "assistant", content = "", partial = true, team = team,
-            model = if (partner != null) "${model.displayName} + ${partner.displayName}" else model.displayName,
+            model = if (partner != null) "$name + ${partner.displayName}" else name,
         )
+        byClaude = online
         continuedFrom = continuing?.let { it.content to it.reasoning }
         if (continuing == null && earlier.isNotEmpty()) {
             reply.versions.addAll(earlier)
@@ -458,10 +486,65 @@ class ChatController(private val app: App) {
         changed()
         status()
         if (app.settings.backgroundWriting) GenerationService.start(app)
-        if (searchFor != null) {
-            searchThen(model, searchFor) { ask(model, reply) }
-        } else {
-            ask(model, reply)
+        val go = { if (online) askClaude(reply) else ask(model!!, reply) }
+        if (searchFor != null) searchThen(model, searchFor, online, go) else go()
+    }
+
+    /** Hands the conversation to Claude, online, the reply [reply] streaming into it. */
+    private fun askClaude(reply: ChatMessage) {
+        val key = app.claudeKey
+        val claudeModel = app.settings.claudeModel
+        val system = systemPrompt()
+        val turns = claudeTurns()
+        val hard = app.settings.thinking
+        val cancel = AtomicBoolean(false)
+        claudeCancel = cancel
+        Thread({
+            val r = Claude.reply(key, claudeModel, system, turns, hard, cancel) { reasoning, content ->
+                main.post {
+                    if (streaming !== reply) return@post
+                    if (genStartedAt == 0L) genStartedAt = SystemClock.uptimeMillis()
+                    reply.reasoning = reasoning
+                    reply.content = content
+                    // (about four characters a token: for the speed shown while it writes)
+                    generated = (reasoning.length + content.length) / 4
+                    replyUpdated()
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastPartialSave > 3000) {
+                        lastPartialSave = now
+                        replyConversation?.let { app.chats.saveAsync(it) }
+                    }
+                }
+            }
+            main.post {
+                if (claudeCancel === cancel) claudeCancel = null
+                val gen = (r.totalMs - r.firstMs).toDouble()
+                finish(reply, ChatOutcome(r.ok, r.content, r.reasoning, r.error, 0, 0, 0, r.outputTokens.toInt(),
+                    0.0, if (r.firstMs > 0) gen else 0.0, r.firstMs.toDouble(), 0, if (r.ok) r.stop else "error"))
+            }
+        }, "claude").start()
+    }
+
+    /**
+     * The conversation as Claude reads it: failed replies and greetings left out, your last
+     * message with what its web search found, and the pictures (and video frames) of your last
+     * message; a recording cannot go (Claude does not hear sound).
+     */
+    private fun claudeTurns(): List<Claude.Turn> {
+        val msgs = conversation.messages.filter { !it.error && !it.greeting && !(it.role == "assistant" && it.content.isBlank()) }
+        val lastUser = msgs.lastOrNull { it.role == "user" }
+        return msgs.map { m ->
+            var text = if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content
+            val pictures = if (m === lastUser) {
+                m.attachments.filter { it.kind != "audio" }.flatMap { a -> a.files.take(if (a.kind == "video") 8 else 1) }
+                    .map { java.io.File(it) }.filter { it.isFile }.take(20)
+            } else {
+                emptyList()
+            }
+            if (m.role == "user" && m.attachments.any { it.kind == "audio" }) {
+                text = (text + "\n\n(A recording was attached here; it cannot be sent to Claude, which does not hear sound.)").trim()
+            }
+            Claude.Turn(m.role, text, pictures)
         }
     }
 
@@ -561,13 +644,15 @@ class ChatController(private val app: App) {
         // its training, is searched and written again
         val user = convo?.messages?.let { m -> m.getOrNull(m.indexOf(reply) - 1) }?.takeIf { it.role == "user" }
         val model = app.engine.loaded
-        if (o.ok && unsureCarried == null && reply.versions.isEmpty() && o.stopReason != "stopped" && model != null &&
+        val wasClaude = byClaude
+        byClaude = false
+        if (o.ok && unsureCarried == null && reply.versions.isEmpty() && o.stopReason != "stopped" && (model != null || wasClaude) &&
             convo === conversation && user != null && user.content.isNotBlank() && user.sources.isEmpty() &&
             user.webError.isEmpty() && app.settings.webSearch && !app.settings.webAlways && WebSearch.unsure(reply.content)
         ) {
             convo.messages.remove(reply)
             changed()
-            startReply(model, searchFor = user)
+            startReply(model, searchFor = user, claude = wasClaude)
             return
         }
         // into the chat it was written for, which may not be the one open now

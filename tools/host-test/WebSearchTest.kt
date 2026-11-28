@@ -140,6 +140,15 @@ fun main() {
     val task = WebSearch.prompt("Web results:\n[1] a.example: snake tutorial", "Make a html game snake game where it eats apples to grow")
     check(task.contains("Do what the message below asks") && !task.contains("[1]-style") && !task.contains("answer itself first"),
         "prompt: a request to make something gets it made")
+    val tear = WebSearch.ownDevice("Give me a tearout video about the phone on youtube", "Samsung Galaxy S24 FE")
+    check(tear.contains("Samsung Galaxy S24 FE"), "ownDevice: $tear")
+    val vq = WebSearch.videoQuery(tear)
+    check(vq.contains("teardown") && vq.contains("Galaxy S24 FE") && !vq.contains("youtube", true) && !vq.contains("video", true), "videoQuery: $vq")
+    check(WebSearch.keywords("tearout dubstep mix").contains("tearout"), "tearout music stays tearout")
+    check(WebSearch.isVideo(tear) && WebSearch.isFind("find me a website for free fonts") && !WebSearch.isFind("what is a font?"), "isVideo / isFind")
+    check(WebSearch.needsSearch("give me a video of a cat", false), "auto: a video request is searched")
+    val vp = WebSearch.prompt(WebSearch.VIDEOS + " (searched today):\n[1] \"A\" by B (1:00) https://www.youtube.com/watch?v=x", tear)
+    check(vp.contains("[its title](its link)") && vp.endsWith(tear), "prompt: a video request lists links")
     check(WebSearch.isTask("can you make me a snake game") && WebSearch.isTask("Write a poem") && !WebSearch.isTask("What is a snake game?") &&
         !WebSearch.isTask("how do i make bread"), "isTask")
     check(WebSearch.unsure("As of my last update in 2024, GTA 6 was set for late 2025."), "unsure: knowledge cut-off")
@@ -191,6 +200,18 @@ fun main() {
     check(pickedBig.isNotEmpty() && ms < 4000, "rank: 20,000 passages in $ms ms")
     val p2 = WebSearch.prompt("Web results:\n[1] a.example: text", "The amazing world gum ball")
     check(p2.contains("in your own words") && p2.contains("Do not copy or list") && !p2.contains("direct answer"), "prompt: asks for an explanation, not a list")
+    val yt = runCatching { WebSearch.youtube("samsung galaxy s24 fe teardown") }
+    if (yt.isSuccess && yt.getOrThrow().isNotEmpty()) {
+        val v = yt.getOrThrow()
+        println("      YouTube: " + v.take(3).joinToString(" | ") { "${it.title} (${it.channel}, ${it.length})" })
+        check(v.size >= 5 && v.any { it.title.contains("teardown", true) } && v.all { it.url.startsWith("https://www.youtube.com/watch?v=") },
+            "youtube: ${v.size} videos")
+        val r = WebSearch.run(tear, 1500, WebSearch.Engine.DuckDuckGo, java.util.concurrent.atomic.AtomicBoolean(false), 8) {}
+        check(r.context.startsWith(WebSearch.VIDEOS) && r.sources.size >= 5 && r.sources[0].url.contains("watch?v="), "run: a video request gives videos")
+        println("      " + r.context.lines().take(3).joinToString("\n      "))
+    } else {
+        println("  (YouTube not reachable here: ${yt.exceptionOrNull()?.message})")
+    }
     val live = runCatching { WebSearch.pageText(WebSearch.fetch("https://example.com/")) }
     if (live.isSuccess) {
         val t = live.getOrThrow()

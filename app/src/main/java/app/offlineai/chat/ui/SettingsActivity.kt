@@ -3,6 +3,7 @@ package app.offlineai.chat.ui
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.os.Bundle
+import app.offlineai.chat.data.Claude
 import app.offlineai.chat.data.Disguise
 import android.text.InputType
 import android.view.Gravity
@@ -351,8 +352,48 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
+        section("Claude, online")
+        group.addView(note("When the model on this phone is not enough, Claude (Anthropic's AI) can write a reply instead: " +
+            "tap ⋯ under a reply, then Ask Claude, or let it write every reply. It needs your own API key from " +
+            "console.anthropic.com (billed by Anthropic for what you use). Only then does the chat leave the phone: the " +
+            "messages, and the pictures in your last one, go to Anthropic."))
+        val key = app.claudeKey
+        row("API key", when {
+            s.offlineOnly -> "Off while Offline only is on (below)."
+            key.isEmpty() -> "Not set: tap to paste it."
+            else -> "Set (ending ${key.takeLast(4)}), kept encrypted on this phone."
+        }) {
+            editText("Claude API key", "", multiLine = false) { v ->
+                if (v.isNotBlank()) app.claudeKey = v
+                rebuild()
+            }
+        }
+        if (key.isNotEmpty()) {
+            row("Forget the API key", "Claude can no longer be asked until a key is set again.") {
+                app.claudeKey = ""
+                s.claudeAlways = false
+                rebuild()
+            }
+        }
+        choice("Claude model", "Opus writes the best replies; Sonnet is quicker and costs about half; Haiku is the " +
+            "quickest and costs the least.", Claude.MODELS.map { it.second },
+            Claude.MODELS.indexOfFirst { it.first == s.claudeModel }.coerceAtLeast(0)) { s.claudeModel = Claude.MODELS[it].first }
+        switch("Claude writes every reply",
+            if (key.isEmpty()) "Set an API key first." else "Every message goes to Claude instead of the model on this phone " +
+                "(Think in the message box makes it think longer). Off: only when you tap Ask Claude.",
+            s.claudeAlways && key.isNotEmpty()) { on ->
+            if (on && (key.isEmpty() || s.offlineOnly)) {
+                Toast.makeText(this, if (s.offlineOnly) "Offline only is on, so Nyx does not go online." else "Set an API key first.",
+                    Toast.LENGTH_SHORT).show()
+            } else {
+                s.claudeAlways = on
+            }
+            rebuild()
+        }
+
         section("Privacy and data")
-        group.addView(note("Chats and models never leave this phone (with web search on, the searches and page downloads go online, nothing else). Chats, Memory, characters and paired phones are " +
+        group.addView(note("Chats and models never leave this phone (with web search on, the searches and page downloads go online; " +
+            "with Claude, the chats you ask it about go to Anthropic; nothing else). Chats, Memory, characters and paired phones are " +
             "encrypted by the app (AES-256) with a key kept in this phone's Keystore, on top of Android's own encryption" +
             (if (app.crypto.enabled) "." else ": this phone's Keystore could not be used, so they are kept as before.")))
         switch("Offline only", "Turns off model downloads and web search too, so the app never goes online.", s.offlineOnly) {

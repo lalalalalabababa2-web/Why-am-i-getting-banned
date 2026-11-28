@@ -114,9 +114,10 @@ class TypingDots(context: Context) : Animated(context, 1100) {
 }
 
 /**
- * Frosted glass: draws whatever of [source] is behind it, blurred (Android 12 and later; on older
- * phones it stays empty and the translucent surface on top does the work alone). It is redrawn
- * only when [source] changed, so a still screen stays idle.
+ * Frosted glass: draws whatever of [source] is behind it, blurred (Android 12 and later). Where it
+ * cannot blur it is solid, so nothing behind it (the empty screen's buttons, under the keyboard)
+ * shows through the translucent surface on top. It is redrawn only when [source] changed, so a
+ * still screen stays idle.
  */
 class Backdrop(context: Context, private val source: View, radiusDp: Int = 22) : View(context) {
     private val node: android.graphics.RenderNode? =
@@ -151,8 +152,11 @@ class Backdrop(context: Context, private val source: View, radiusDp: Int = 22) :
     }
 
     override fun onDraw(canvas: Canvas) {
-        val n = node ?: return
-        if (broken || width == 0 || height == 0 || !canvas.isHardwareAccelerated || android.os.Build.VERSION.SDK_INT < 31) return
+        val n = node
+        if (n == null || broken || width == 0 || height == 0 || !canvas.isHardwareAccelerated || android.os.Build.VERSION.SDK_INT < 31) {
+            canvas.drawColor(Palette.bg)
+            return
+        }
         try {
             getLocationInWindow(here)
             source.getLocationInWindow(there)
@@ -164,8 +168,9 @@ class Backdrop(context: Context, private val source: View, radiusDp: Int = 22) :
             n.endRecording()
             canvas.drawRenderNode(n)
         } catch (e: Exception) {
-            // never worth a crash: the surface on top is translucent enough on its own
+            // never worth a crash: solid from now on
             broken = true
+            canvas.drawColor(Palette.bg)
         }
     }
 }

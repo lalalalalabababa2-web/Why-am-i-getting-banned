@@ -319,6 +319,19 @@ class Settings(context: Context) {
     var webConsent: Boolean
         get() = bool("web_consent", false)
         set(v) = put("web_consent", v)
+    // ---- Claude, online (Claude.kt)
+    /** Your Claude API key as stored: sealed with the app's Keystore key (App.claudeKey opens it). */
+    var claudeKeyStored: String
+        get() = str("claude_key", "")
+        set(v) = put("claude_key", v)
+    var claudeModel: String
+        get() = str("claude_model", Claude.DEFAULT_MODEL).takeIf { m -> Claude.MODELS.any { it.first == m } } ?: Claude.DEFAULT_MODEL
+        set(v) = put("claude_model", v)
+    /** Claude writes every reply (else only when you tap Ask Claude on one). */
+    var claudeAlways: Boolean
+        get() = bool("claude_always", false)
+        set(v) = put("claude_always", v)
+
     /** "ddg" (DuckDuckGo), "brave" (Brave Search with [braveKey]) or "searx" (the SearXNG server at [searxUrl]). */
     var webEngine: String
         get() = str("web_engine", "ddg")
@@ -432,6 +445,18 @@ class Settings(context: Context) {
 
 /** What this phone's CPU, memory and temperature look like. */
 object Device {
+    /**
+     * This phone as people call it ("Samsung Galaxy S24 FE"), for searches about "my phone": the
+     * name in Settings, About phone, unless it was made personal ("Sam's phone"), else its model.
+     */
+    fun name(context: Context): String {
+        val set = runCatching { android.provider.Settings.Global.getString(context.contentResolver, "device_name") }
+            .getOrNull()?.trim().orEmpty()
+        val maker = (Build.MANUFACTURER ?: "").replaceFirstChar { it.titlecase(java.util.Locale.ROOT) }
+        val base = if (set.any { it.isDigit() } && !set.contains('\'') && !set.contains('’')) set else (Build.MODEL ?: "")
+        return if (maker.isEmpty() || base.startsWith(maker, ignoreCase = true)) base else "$maker $base"
+    }
+
     /**
      * Pages this app has had to read back from storage so far (/proc/self/stat, majflt). A model
      * that fits in memory is read once while loading; one that does not is read again on every

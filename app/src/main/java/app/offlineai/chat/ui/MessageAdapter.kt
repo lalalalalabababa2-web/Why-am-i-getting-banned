@@ -14,6 +14,7 @@ import androidx.recyclerview.widget.RecyclerView
 import app.offlineai.chat.App
 import app.offlineai.chat.R
 import app.offlineai.chat.data.ChatMessage
+import app.offlineai.chat.data.Claude
 
 /**
  * The messages of the open conversation. Changes are applied precisely: a reply that grows is
@@ -371,6 +372,15 @@ class MessageAdapter(
                     runCatching { v.context.startActivity(android.content.Intent.createChooser(send, "Share the reply")) }
                 }
             }
+            if (app.chat.canAskClaude(m) && !app.settings.offlineOnly) {
+                val ready = app.claudeReady
+                sheet.item("Ask Claude", R.drawable.ic_spark,
+                    if (ready) "${Claude.label(app.settings.claudeModel)} writes this reply again, online (the chat goes to Anthropic)"
+                    else "Claude, online, with your API key: set it up in Settings, Claude") {
+                    if (ready) app.chat.askClaude()
+                    else v.context.startActivity(android.content.Intent(v.context, SettingsActivity::class.java))
+                }
+            }
             if (!app.chat.generating) {
                 sheet.item("Delete", R.drawable.ic_close, danger = true) {
                     if (ReadAloud.isReading(m.id)) ReadAloud.stop()
@@ -474,7 +484,8 @@ class MessageAdapter(
                 note.visibility = if (warn.isEmpty()) View.GONE else View.VISIBLE
                 copy.visibility = if (m.error || m.content.isBlank()) View.GONE else View.VISIBLE
                 copy.setOnClickListener { ctx.copyText("reply", m.content) }
-                again.visibility = if (isLast && !m.greeting && !app.chat.generating && app.engine.loaded != null) View.VISIBLE else View.GONE
+                val writer = app.engine.loaded != null || (app.settings.claudeAlways && app.claudeReady)
+                again.visibility = if (isLast && !m.greeting && !app.chat.generating && writer) View.VISIBLE else View.GONE
                 again.setOnClickListener { app.chat.regenerate() }
                 cont.visibility = if (isLast && app.chat.canContinue(m)) View.VISIBLE else View.GONE
                 val many = isLast && m.versions.size > 1 && !app.chat.generating

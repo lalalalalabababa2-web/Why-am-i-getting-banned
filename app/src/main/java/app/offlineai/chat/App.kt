@@ -46,6 +46,16 @@ class App : Application() {
     /** Encrypts what the app keeps on the phone (see DataCrypto). */
     val crypto by lazy { app.offlineai.chat.data.DataCrypto(this) }
 
+    /** Your Claude API key (Settings, Claude), or "" when none is set or it cannot be opened. */
+    var claudeKey: String
+        get() = runCatching { crypto.openString(settings.claudeKeyStored) }.getOrDefault("").trim()
+        set(v) {
+            settings.claudeKeyStored = if (v.isBlank()) "" else crypto.sealString(v.trim())
+        }
+
+    /** Claude can be asked: a key is set and the app may go online. */
+    val claudeReady: Boolean get() = !settings.offlineOnly && claudeKey.isNotEmpty()
+
     /** The pictures made on this phone. */
     val pictures by lazy { PictureStore(this) }
     /** The pictures being made, carrying on in the background. */
