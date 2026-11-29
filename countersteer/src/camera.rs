@@ -1,11 +1,8 @@
 //! Chase camera that swings toward the direction of travel in a slide, widens
 //! its field of view with speed and shakes on impacts.
 
-use bevy::core_pipeline::bloom::Bloom;
-use bevy::core_pipeline::experimental::taa::TemporalAntiAliasing;
-use bevy::core_pipeline::motion_blur::MotionBlur;
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::pbr::{Atmosphere, AtmosphereSettings, DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion};
+use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::render::camera::Exposure;
 use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
@@ -78,9 +75,8 @@ pub fn spawn_camera(mut commands: Commands, car: Res<PlayerCar>, looks: Res<Look
             Transform::from_translation(pos).looking_at(to3(car.state.pos, 1.0), Vec3::Y),
             ChaseCam { mode: start_mode(), dir: fwd, pos, fov: 62.0, clock: 0.0 },
         ),
-        // Physically based sky and real sunlight exposure.
-        // Earth's atmosphere with less dust and haze: a clear summer day.
-        (Atmosphere { mie_scattering: Atmosphere::EARTH.mie_scattering * 0.35, ..Atmosphere::EARTH }, AtmosphereSettings::default(), exposure(), tonemapping()),
+        // Sky, anti-aliasing and the heavier effects are set by the quality preset.
+        (exposure(), tonemapping()),
         // The paint, glass and road reflect the sky.
         EnvironmentMapLight {
             diffuse_map: looks.sky_diffuse.clone(),
@@ -89,9 +85,6 @@ pub fn spawn_camera(mut commands: Commands, car: Res<PlayerCar>, looks: Res<Look
             ..default()
         },
         DistanceFog { color: SKY, falloff: FogFalloff::Linear { start: 450.0, end: 3200.0 }, ..default() },
-        // Contact shadows, clean edges, a touch of speed blur, glow on bright lights.
-        (Msaa::Off, ScreenSpaceAmbientOcclusion::default(), TemporalAntiAliasing::default(), MotionBlur { shutter_angle: 0.3, samples: 3 }),
-        Bloom::NATURAL,
         // A light grade: a little more colour and midtone contrast.
         ColorGrading {
             global: ColorGradingGlobal { post_saturation: 1.18, ..default() },

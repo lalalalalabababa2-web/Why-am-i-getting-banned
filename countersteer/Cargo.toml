@@ -5,6 +5,10 @@ edition = "2024"
 description = "An original arcade drift game built with Bevy."
 license = "MIT"
 
+[lib]
+# rlib for the desktop binary, cdylib for Android (loaded by GameActivity).
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 bevy = "=0.16.1"
 
@@ -19,3 +23,8 @@ opt-level = 3
 [profile.release]
 codegen-units = 1
 lto = "thin"
+
+# Phone builds: release, with symbols stripped to keep the APK small.
+[profile.android]
+inherits = "release"
+strip = true

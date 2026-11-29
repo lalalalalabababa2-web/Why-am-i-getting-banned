@@ -272,8 +272,13 @@ fn start_audio(mut commands: Commands, mut sounds: ResMut<Assets<CarSound>>) {
     commands.insert_resource(CarAudio(shared));
 }
 
+/// Whether sound is muted (for the pause menu label).
+pub fn is_muted(audio: &CarAudio) -> bool {
+    audio.0.muted.load(Ordering::Relaxed) != 0
+}
+
 /// Feed the synth from the simulation. Runs before damage consumes impacts.
-pub fn feed_audio(car: Res<PlayerCar>, contacts: Res<Contacts>, keys: Res<ButtonInput<KeyCode>>, audio: Option<Res<CarAudio>>) {
+pub fn feed_audio(car: Res<PlayerCar>, contacts: Res<Contacts>, mut actions: ResMut<crate::Actions>, audio: Option<Res<CarAudio>>) {
     let Some(audio) = audio else { return };
     let s = &car.state;
     let a = &audio.0;
@@ -285,7 +290,7 @@ pub fn feed_audio(car: Res<PlayerCar>, contacts: Res<Contacts>, keys: Res<Button
     if hit > 0.0 {
         a.impact.store(hit.to_bits(), Ordering::Relaxed);
     }
-    if keys.just_pressed(KeyCode::KeyM) {
+    if actions.take(crate::Action::Mute) {
         a.muted.fetch_xor(1, Ordering::Relaxed);
     }
 }

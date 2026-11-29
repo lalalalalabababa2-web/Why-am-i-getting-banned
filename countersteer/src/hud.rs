@@ -5,6 +5,8 @@ use bevy::prelude::*;
 
 use crate::physics::REDLINE_RPM;
 use crate::damage::Damage;
+use crate::touch::TouchMode;
+use bevy::window::PrimaryWindow;
 use crate::{Help, PlayerCar, Session, Tuning, TUNABLES};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,7 +93,7 @@ fn text(value: &str, size: f32, color: Color, field: Option<Field>) -> impl Bund
     )
 }
 
-pub fn spawn_hud(mut commands: Commands) {
+pub fn spawn_hud(mut commands: Commands, touch: Res<TouchMode>) {
     let dim = Color::srgba(1.0, 1.0, 1.0, 0.7);
 
     // Top left: scores.
@@ -151,9 +153,21 @@ pub fn spawn_hud(mut commands: Commands) {
             p.spawn(text("", 34.0, Color::WHITE, Some(Field::Popup)));
         });
 
-    // Bottom right: speedo, gear, rev bar.
-    commands
-        .spawn(Node {
+    // Speedo, gear, rev bar: bottom right, or bottom centre between the
+    // steering area and the pedals on a phone.
+    let speedo = if touch.enabled {
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Vw(50.0),
+            width: Val::Vw(23.0),
+            bottom: Val::Vh(3.0),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            row_gap: Val::Px(4.0),
+            ..default()
+        }
+    } else {
+        Node {
             position_type: PositionType::Absolute,
             right: Val::Px(28.0),
             bottom: Val::Px(22.0),
@@ -161,7 +175,10 @@ pub fn spawn_hud(mut commands: Commands) {
             align_items: AlignItems::FlexEnd,
             row_gap: Val::Px(4.0),
             ..default()
-        })
+        }
+    };
+    commands
+        .spawn(speedo)
         .with_children(|p| {
             p.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Baseline, column_gap: Val::Px(10.0), ..default() })
                 .with_children(|row| {
@@ -188,11 +205,13 @@ pub fn spawn_hud(mut commands: Commands) {
         })
         .with_children(|p| {
             p.spawn(text("", 17.0, GREEN, Some(Field::Toast)));
-            p.spawn((
-                Text::new("H help   F1 tune   C camera   P paint   R reset   F repair   T autopilot"),
-                TextFont { font_size: 13.0, ..default() },
-                TextColor(Color::srgba(1.0, 1.0, 1.0, 0.55)),
-            ));
+            if !touch.enabled {
+                p.spawn((
+                    Text::new("H help   Tab menu   F1 tune   C camera   P paint   R reset   F repair   T autopilot"),
+                    TextFont { font_size: 13.0, ..default() },
+                    TextColor(Color::srgba(1.0, 1.0, 1.0, 0.55)),
+                ));
+            }
         });
 
     // Right: tuning panel.
@@ -234,10 +253,26 @@ pub fn spawn_hud(mut commands: Commands) {
             ))
             .with_children(|card| {
                 card.spawn((Text::new("COUNTERSTEER"), TextFont { font_size: 34.0, ..default() }, TextColor(ORANGE)));
-                card.spawn((Text::new(HELP), TextFont { font_size: 16.0, ..default() }, TextColor(Color::WHITE)));
+                let help = if touch.enabled { HELP_TOUCH } else { HELP };
+                card.spawn((Text::new(help), TextFont { font_size: 16.0, ..default() }, TextColor(Color::WHITE)));
             });
         });
 }
+
+const HELP_TOUCH: &str = "\
+Left half of the screen: put a thumb down and drag to steer.
+Right side: GAS, BRAKE and HAND BRAKE. Hold BRAKE at a stop to reverse.
+II pauses: camera, paint, repair, gearbox, assists, graphics, sound.
+
+Slide to score: more angle and more speed score faster.
+Keep sliding to build the multiplier, link slides within the
+orange bar, and sweep past the glowing posts for a CLIP bonus.
+Walls and spins lose the chain. Beat your best lap to set a ghost.
+
+Drift tip: slide your thumb from GAS onto HAND BRAKE (the revs stay
+up), let go, then countersteer and hold GAS to keep the angle.
+
+Tap anywhere to start.";
 
 const HELP: &str = "\
 W / Up         throttle            Gamepad: RT throttle, LT brake
@@ -264,6 +299,7 @@ pub fn update_hud(
     tuning: Res<Tuning>,
     help: Res<Help>,
     damage: Res<Damage>,
+    touch: Res<TouchMode>,
     mut popup: ResMut<Popup>,
     mut toast: ResMut<Toast>,
     mut punch: ResMut<Punch>,
@@ -326,7 +362,8 @@ pub fn update_hud(
                 let d = damage.total();
                 if d > 0.005 {
                     color.0 = if d > 0.5 { RED } else { ORANGE };
-                    format!("DAMAGE {:.0}%   F to repair", d * 100.0)
+                    let how = if touch.enabled { "repair in the menu" } else { "F to repair" };
+                    format!("DAMAGE {:.0}%   {how}", d * 100.0)
                 } else {
                     String::new()
                 }
@@ -365,6 +402,15 @@ pub fn update_hud(
     for (mut vis, is_tuning) in &mut panels {
         let show = if is_tuning { tuning.open } else { help.open };
         *vis = if show { Visibility::Visible } else { Visibility::Hidden };
+    }
+}
+
+/// Shrink the HUD on small screens (designed for 1280x720 logical pixels).
+pub fn fit_ui_scale(windows: Query<&Window, With<PrimaryWindow>>, mut scale: ResMut<UiScale>) {
+    let Ok(w) = windows.single() else { return };
+    let fit = (w.width() / 1280.0).min(w.height() / 720.0).clamp(0.55, 1.0);
+    if (scale.0 - fit).abs() > 0.01 {
+        scale.0 = fit;
     }
 }
 

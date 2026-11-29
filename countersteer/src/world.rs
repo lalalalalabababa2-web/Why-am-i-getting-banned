@@ -9,6 +9,7 @@ use bevy::prelude::*;
 use bevy::render::mesh::{Indices, PrimitiveTopology};
 
 use crate::looks::{Looks, SUN_TRAVEL, terrain_noise};
+use crate::quality::Quality;
 use crate::track::{SAMPLE_SPACING, Track};
 
 /// Horizon haze colour (also the fog colour).
@@ -58,6 +59,7 @@ pub fn setup_world(
     mut commands: Commands,
     course: Res<Course>,
     looks: Res<Looks>,
+    quality: Res<Quality>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -77,7 +79,7 @@ pub fn setup_world(
 
     // Terrain.
     commands.spawn((
-        Mesh3d(meshes.add(terrain_mesh(mid))),
+        Mesh3d(meshes.add(terrain_mesh(mid, quality.terrain_cells()))),
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color_texture: Some(looks.grass.clone()),
             perceptual_roughness: 0.95,
@@ -195,7 +197,7 @@ pub fn setup_world(
         ));
     }
 
-    spawn_scenery(&mut commands, track, mid, &looks, &mut meshes, &mut materials);
+    spawn_scenery(&mut commands, track, mid, quality.trees(), &looks, &mut meshes, &mut materials);
 }
 
 /// A flat strip between two lateral offsets (`left` > `right`), optionally only
@@ -296,8 +298,8 @@ fn checker_line(track: &Track) -> Mesh {
 }
 
 /// A square grid of ground around the circuit, with hills toward the edge.
-fn terrain_mesh(mid: Vec2) -> Mesh {
-    let (size, cells) = (2600.0, 220u32);
+fn terrain_mesh(mid: Vec2, cells: u32) -> Mesh {
+    let size = 2600.0;
     let step = size / cells as f32;
     let mut pos = Vec::new();
     let mut uv = Vec::new();
@@ -348,6 +350,7 @@ fn spawn_scenery(
     commands: &mut Commands,
     track: &Track,
     mid: Vec2,
+    trees: usize,
     looks: &Looks,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -375,7 +378,7 @@ fn spawn_scenery(
 
     let mut placed = 0;
     let mut tries = 0;
-    while placed < 420 && tries < 9000 {
+    while placed < trees && tries < 9000 {
         tries += 1;
         let p = Vec2::new(rng.range(min.x - 180.0, max.x + 180.0), rng.range(min.y - 180.0, max.y + 180.0));
         if track.project_global(p).lateral.abs() < wall + 8.0 {

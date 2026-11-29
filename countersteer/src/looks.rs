@@ -234,6 +234,11 @@ fn sky(dir: Vec3, blur: f32) -> Vec3 {
     c
 }
 
+/// Sky colour for the painted dome (slightly softened sun).
+pub fn sky_color(dir: Vec3) -> Vec3 {
+    sky(dir, 0.15).min(Vec3::splat(4.0))
+}
+
 /// Diffuse light arriving at a surface facing `n`, from the same sky.
 fn irradiance(n: Vec3) -> Vec3 {
     let sky_avg = Vec3::new(0.42, 0.52, 0.7);
