@@ -1,0 +1,21 @@
+[package]
+name = "countersteer"
+version = "0.1.0"
+edition = "2024"
+description = "An original arcade drift game built with Bevy."
+license = "MIT"
+
+[dependencies]
+bevy = "=0.16.1"
+
+# Bevy is slow unoptimized: optimize dependencies fully, our crate a little,
+# so `cargo run` is smooth while rebuilds stay fast.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
