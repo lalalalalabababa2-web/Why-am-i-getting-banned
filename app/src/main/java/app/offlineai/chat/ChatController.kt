@@ -410,6 +410,9 @@ class ChatController(private val app: App) {
         if (generating) app.engine.stop()
     }
 
+    /** Why Gemini could not write the reply being written on the phone instead (null: it was not asked). */
+    private var onlineFallback: String? = null
+
     /** Set while Gemini writes a reply: stops it. */
     private var onlineCancel: AtomicBoolean? = null
     /** The reply being written comes from Gemini (an unsure one is searched and asked again there). */
@@ -489,12 +492,17 @@ class ChatController(private val app: App) {
         changed()
         status()
         if (app.settings.backgroundWriting) GenerationService.start(app)
-        val go = { if (online) askOnline(reply) else ask(model!!, reply) }
-        if (searchFor != null) searchThen(model, searchFor, online, go) else go()
+        when {
+            // Gemini searches with Google itself: fresher and better than the pages read here
+            online && searchFor != null -> askOnline(reply, googleFor = searchFor)
+            searchFor != null -> searchThen(model, searchFor, online) { if (online) askOnline(reply) else ask(model!!, reply) }
+            online -> askOnline(reply)
+            else -> ask(model!!, reply)
+        }
     }
 
     /** Hands the conversation to Gemini, online, the reply [reply] streaming into it. */
-    private fun askOnline(reply: ChatMessage) {
+    private fun askOnline(reply: ChatMessage, googleFor: ChatMessage? = null) {
         val key = app.geminiKey
         val geminiModel = app.settings.geminiModel
         val system = systemPrompt()
@@ -503,7 +511,7 @@ class ChatController(private val app: App) {
         val cancel = AtomicBoolean(false)
         onlineCancel = cancel
         Thread({
-            val r = Gemini.reply(key, geminiModel, system, turns, hard, cancel) { reasoning, content ->
+            val r = Gemini.reply(key, geminiModel, system, turns, hard, cancel, google = googleFor != null) { reasoning, content ->
                 main.post {
                     if (streaming !== reply) return@post
                     if (genStartedAt == 0L) genStartedAt = SystemClock.uptimeMillis()
@@ -521,6 +529,35 @@ class ChatController(private val app: App) {
             }
             main.post {
                 if (onlineCancel === cancel) onlineCancel = null
+                // Google busy, out of free uses for now, or out of reach: the model on the phone answers instead
+                val local = app.engine.loaded
+                if (r.busy && !cancel.get() && local != null && streaming === reply && replyConversation === conversation) {
+                    byGemini = false
+                    reply.model = local.displayName
+                    reply.reasoning = ""
+                    reply.content = ""
+                    onlineFallback = when (r.code) {
+                        -1 -> "Gemini could not be reached"
+                        429 -> "Gemini's free uses are spent for now"
+                        else -> "Gemini was busy"
+                    }
+                    // (a message that was to be searched by Google is searched here first)
+                    if (googleFor != null && r.code != -1) searchThen(local, googleFor, false) { ask(local, reply) } else ask(local, reply)
+                    return@post
+                }
+                // Google Search not offered to the key (or its free uses spent): the pages are read here instead
+                if (r.noSearch && googleFor != null && !cancel.get() && streaming === reply) {
+                    reply.reasoning = ""
+                    reply.content = ""
+                    searchThen(local, googleFor, true) { askOnline(reply) }
+                    return@post
+                }
+                if (r.ok && googleFor != null && r.sources.isNotEmpty()) {
+                    googleFor.sources = r.sources
+                    googleFor.webError = ""
+                    googleFor.webRead = 0
+                }
+                if (r.ok && r.model.isNotEmpty() && r.model != geminiModel) reply.model = Gemini.label(r.model)
                 val gen = (r.totalMs - r.firstMs).toDouble()
                 finish(reply, ChatOutcome(r.ok, r.content, r.reasoning, r.error, 0, 0, 0, r.tokens,
                     0.0, if (r.firstMs > 0) gen else 0.0, r.firstMs.toDouble(), 0, if (r.ok) r.stop else "error"))
@@ -630,7 +667,8 @@ class ChatController(private val app: App) {
                 // stopped before a word: the earlier version stays, or the empty reply goes
                 if (reply.versions.isNotEmpty()) reply.show(reply.versions.size - 1) else convo?.messages?.remove(reply)
             } else {
-                reply.stats = describe(o) + (if (carried != null) " · continued" else "")
+                reply.stats = describe(o) + (if (carried != null) " · continued" else "") +
+                    (onlineFallback?.let { " · $it: written on the phone" } ?: "")
                 if (o.team > 0) reply.team = o.team
                 when {
                     reply.versions.isEmpty() -> {}
@@ -644,6 +682,7 @@ class ChatController(private val app: App) {
         }
         val unsureCarried = continuedFrom
         continuedFrom = null
+        onlineFallback = null
         // Auto search: a reply that was not searched and says it does not know, or knows only up to
         // its training, is searched and written again
         val user = convo?.messages?.let { m -> m.getOrNull(m.indexOf(reply) - 1) }?.takeIf { it.role == "user" }

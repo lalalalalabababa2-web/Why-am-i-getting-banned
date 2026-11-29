@@ -7,9 +7,14 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 18
+    const val VERSION = 19
 
     private val ITEMS = listOf(
+        "Kestrel 4B Coder" to "The best fast coder for this phone: writes working code nearly as often as a 9B model at " +
+            "the speed of a 4B one, and drafts ahead to write faster still. In the list of models.",
+        "Gemini keeps going" to "When Google's servers are busy (503) or a model's free uses are spent, Nyx tries again, " +
+            "then another free Gemini model, then lets the model on this phone answer instead of giving up. With Search " +
+            "on, Gemini now searches with Google itself: fresher, better results, listed under your message.",
         "Bigger coding models" to "Qwen3 Coder 25B-A3B runs on one 8 GB phone: 25B of coding knowledge, only 3B at work on " +
             "each word, so it writes quickly (squeezed hard to fit, so check its code). Qwopus3.8 27B Coder, the " +
             "strongest coder here, runs across two phones (Phones together).",

@@ -30,7 +30,7 @@ object Gemini {
     /** One turn of the chat: "user" or "assistant", its words, and (yours) its pictures. */
     class Turn(val role: String, val text: String, val pictures: List<File> = emptyList())
 
-    class Reply(
+    data class Reply(
         val ok: Boolean,
         val content: String,
         val reasoning: String,
@@ -40,7 +40,24 @@ object Gemini {
         val stop: String,
         val firstMs: Long,
         val totalMs: Long,
-    )
+        /** Its answer's HTTP status when it failed (-1: Google could not be reached). */
+        val code: Int = 0,
+        /** The model that wrote it (another free one when the one asked for was busy). */
+        val model: String = "",
+        /** The pages Google Search found for it, when it searched ([reply] with google). */
+        val sources: List<WebSource> = emptyList(),
+        /** Google Search could not be used for it (not offered to the key, or its free uses spent). */
+        val noSearch: Boolean = false,
+    ) {
+        /** Failed for now, not for good: busy, out of free uses for now, or no network. */
+        val busy: Boolean get() = !ok && (code == -1 || code == 429 || code >= 500)
+    }
+
+    /**
+     * Other free models, asked in turn when the one asked for is busy (Google's servers answer
+     * 503 at busy times) or has used its free requests for now (each model has its own).
+     */
+    private val FALLBACKS = listOf("gemini-3.6-flash", "gemini-3.5-flash-lite")
 
     /** A model the key can use: its name for the API, and what Google calls it. */
     class Model(val id: String, val name: String)
@@ -87,22 +104,53 @@ object Gemini {
      */
     fun reply(
         key: String, model: String, system: String, turns: List<Turn>, hard: Boolean, cancelled: AtomicBoolean,
-        update: (reasoning: String, content: String) -> Unit,
+        google: Boolean = false, update: (reasoning: String, content: String) -> Unit,
     ): Reply {
         val started = System.currentTimeMillis()
         val chat = merged(turns)
         if (chat.isEmpty()) return failed("There is no message to answer.", started)
-        val first = send(key, model, body(system, chat, hard, thinking = true), cancelled, update, started)
-        // a model that does not take the thinking settings: asked again without them
-        if (!first.ok && first.error.startsWith(THINKING_REFUSED)) {
-            return send(key, model, body(system, chat, hard, thinking = false), cancelled, update, started)
+        var last: Reply? = null
+        for (m in (listOf(model) + FALLBACKS).distinct()) {
+            // a busy server gets a second try after a moment before the next model is asked
+            for (attempt in 0..1) {
+                if (cancelled.get()) return done("", "", 0, "stopped", 0, started).copy(model = m)
+                var r = send(key, m, body(system, chat, hard, thinking = true, google = google), cancelled, update, started)
+                // Google Search not offered to this key or model (or its free uses spent): said so, the app searches instead
+                if (google && !r.ok && r.code in setOf(400, 403, 429) && SEARCH_REFUSED.containsMatchIn(r.error)) {
+                    return r.copy(model = m, noSearch = true)
+                }
+                // a model that does not take the thinking settings: asked again without them
+                if (!r.ok && r.error.startsWith(THINKING_REFUSED)) {
+                    r = send(key, m, body(system, chat, hard, thinking = false, google = google), cancelled, update, started)
+                }
+                if (r.ok || cancelled.get()) return r.copy(model = m)
+                // (a stand-in Google no longer offers says nothing worth showing)
+                if (m == model || r.code != 404) last = r.copy(model = m)
+                if (r.code >= 500 && attempt == 0 && pause(1500, cancelled)) continue
+                break
+            }
+            // only a busy model, one out of free uses or one Google no longer offers makes way for another
+            val l = last ?: break
+            if (!(l.code == 429 || l.code >= 500 || l.code == 404)) return l
         }
-        return first
+        return last ?: failed("Gemini did not answer.", started)
+    }
+
+    /** Waits [ms] unless stopped meanwhile; true when it waited it all. */
+    private fun pause(ms: Long, cancelled: AtomicBoolean): Boolean {
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end) {
+            if (cancelled.get()) return false
+            Thread.sleep(100)
+        }
+        return true
     }
 
     private const val THINKING_REFUSED = "\u0000thinking"
 
-    fun body(system: String, chat: List<Turn>, hard: Boolean, thinking: Boolean): JSONObject {
+    private val SEARCH_REFUSED = Regex("(?i)google.?search|grounding|tool")
+
+    fun body(system: String, chat: List<Turn>, hard: Boolean, thinking: Boolean, google: Boolean = false): JSONObject {
         val contents = JSONArray()
         for (t in chat) {
             val parts = JSONArray()
@@ -114,6 +162,8 @@ object Gemini {
             contents.put(JSONObject().put("role", if (t.role == "assistant") "model" else "user").put("parts", parts))
         }
         val body = JSONObject().put("contents", contents)
+        // Google's own search, run by Google for the reply: fresher and better than pages read on the phone
+        if (google) body.put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
         if (system.isNotBlank()) body.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
         if (thinking) {
             // a summary of its thinking shows while it thinks, instead of a long pause
@@ -135,6 +185,7 @@ object Gemini {
         var first = 0L
         var shown = 0L
         var blocked = ""
+        val found = ArrayList<WebSource>()
         val c = (URL("$API/models/${model.removePrefix("models/")}:streamGenerateContent?alt=sse").openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             // thinking can take a while before the first words
@@ -151,7 +202,7 @@ object Gemini {
             val code = c.responseCode
             if (code != 200) {
                 val err = runCatching { c.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
-                return failed(why(code, err, body.has("generationConfig")), started)
+                return failed(why(code, err, body.has("generationConfig")), started).copy(code = code)
             }
             c.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 for (line in lines) {
@@ -170,6 +221,15 @@ object Gemini {
                         }
                     }
                     cand?.optString("finishReason")?.takeIf { it.isNotEmpty() && it != "FINISH_REASON_UNSPECIFIED" }?.let { stop = it }
+                    cand?.optJSONObject("groundingMetadata")?.optJSONArray("groundingChunks")?.let { chunks ->
+                        for (k in 0 until chunks.length()) {
+                            val web = chunks.optJSONObject(k)?.optJSONObject("web") ?: continue
+                            val uri = web.optString("uri")
+                            if (uri.startsWith("http") && found.none { it.url == uri }) {
+                                found += WebSource(web.optString("title").ifBlank { uri }, uri)
+                            }
+                        }
+                    }
                     j.optJSONObject("usageMetadata")?.let { u ->
                         tokens = u.optInt("candidatesTokenCount") + u.optInt("thoughtsTokenCount")
                     }
@@ -184,16 +244,17 @@ object Gemini {
             }
             update(thinking.toString(), content.toString())
             when {
-                cancelled.get() -> done(content, thinking, tokens, "stopped", first, started)
+                cancelled.get() -> done(content, thinking, tokens, "stopped", first, started).copy(sources = found)
                 content.isBlank() && blocked.isNotEmpty() -> failed("Google's filter would not let Gemini answer this ($blocked).", started)
                 content.isBlank() && stop in setOf("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION") ->
                     failed("Google's filter stopped Gemini's reply (${stop.lowercase(Locale.ROOT)}).", started)
-                else -> done(content, thinking, tokens, if (stop == "MAX_TOKENS") "length" else "", first, started)
+                else -> done(content, thinking, tokens, if (stop == "MAX_TOKENS") "length" else "", first, started).copy(sources = found)
             }
         } catch (e: Exception) {
             if (cancelled.get()) done(content, thinking, tokens, "stopped", first, started)
-            else failed(if (e is java.net.UnknownHostException || e is java.net.ConnectException || e is java.net.SocketTimeoutException)
-                "Could not reach Gemini. Is the phone online?" else "Gemini failed: " + (e.message ?: e.toString()), started)
+            else if (e is java.net.UnknownHostException || e is java.net.ConnectException || e is java.net.SocketTimeoutException)
+                failed("Could not reach Gemini. Is the phone online?", started).copy(code = -1)
+            else failed("Gemini failed: " + (e.message ?: e.toString()), started)
         } finally {
             open = null
             c.disconnect()

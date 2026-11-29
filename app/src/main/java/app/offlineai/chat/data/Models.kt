@@ -266,8 +266,17 @@ object Catalog {
         // ---- community fine-tunes of Qwen3.5 4B
         CatalogModel(
             "qwopus35-4b-v3", "Qwopus3.5 4B v3", "Jackrong (community)",
-            "Qwen3.5 4B tuned for shorter, steadier reasoning, so less waiting on a phone. Best community pick for code.",
+            "Qwen3.5 4B tuned for shorter, steadier reasoning, so less waiting on a phone. Good at code (Kestrel 4B Coder is better).",
             "Jackrong/Qwopus3.5-4B-v3-GGUF", "Qwen3.5-4B.Q4_K_M.gguf", 2_708_800_320L, Family.QWEN, false,
+        ),
+        CatalogModel(
+            "kestrel-4b-coder", "Kestrel 4B Coder", "Jackrong (community)",
+            "The best fast coder for this phone: Qwen3.5 4B trained on 150,000 coding and tool-use examples from much " +
+                "larger models. In its maker's tests it writes working code nearly as often as Qwen3.5 9B (84% of HumanEval " +
+                "first time, against 85%) at the speed of a 4B model, and drafts ahead with its own MTP head. Keeps its " +
+                "thinking short; sees pictures.",
+            "Jackrong/Kestrel-4B-Coder-GGUF", "Kestrel-4B-Coder-Q4_K_M.gguf", 2_783_446_976L, Family.QWEN, false, mtp = true,
+            pictures = ExtraFile("mmproj-F16.gguf", 672_423_520L, "Jackrong/Kestrel-4B-Coder-GGUF"),
         ),
         CatalogModel(
             "qwopus35-4b-coder", "Qwopus3.5 4B Coder", "Jackrong (community)",

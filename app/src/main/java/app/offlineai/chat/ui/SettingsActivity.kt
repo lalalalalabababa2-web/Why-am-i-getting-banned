@@ -357,7 +357,8 @@ class SettingsActivity : AppCompatActivity() {
             "under a reply, then Ask Gemini, or let it write every reply. It needs your own API key, free at " +
             "aistudio.google.com (Get API key): the free tier has a daily limit, and Google may use what is sent on " +
             "it to improve its products. Only then does the chat leave the phone: the messages, and the pictures in " +
-            "your last one, go to Google."))
+            "your last one, go to Google. With Search on, Gemini searches with Google itself (the pages it used show " +
+            "under your message); if Google will not, the pages are read here as usual."))
         val key = app.geminiKey
         row("API key", when {
             s.offlineOnly -> "Off while Offline only is on (below)."

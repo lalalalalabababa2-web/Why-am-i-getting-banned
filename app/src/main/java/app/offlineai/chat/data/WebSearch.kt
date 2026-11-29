@@ -16,7 +16,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** A page the web search found: shown under your message, and numbered [1], [2]... for the model. */
 data class WebSource(val title: String, val url: String) {
-    val domain: String get() = runCatching { URL(url).host.removePrefix("www.") }.getOrDefault(url)
+    // (Google Search's links for Gemini go through Google, and their title is the site's name)
+    val domain: String get() = if (url.contains("grounding-api-redirect")) title.removePrefix("www.") else
+        runCatching { URL(url).host.removePrefix("www.") }.getOrDefault(url)
 }
 
 /**

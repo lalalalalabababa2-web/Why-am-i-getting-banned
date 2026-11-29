@@ -388,7 +388,12 @@ a recording does not go. Plain HTTPS to `streamGenerateContent` (`data/Gemini.kt
 header, never in the address; Gemini's thought summaries show in the thinking panel while it
 works, and Think in the message box asks it to think harder. The model is Google's newest Flash
 (`gemini-flash-latest`) unless you pick another from the list Google gives for the key. The free
-tier has daily limits, and Google may use what is sent on it to improve its products. The key is
+tier has daily limits, and Google may use what is sent on it to improve its products. A message
+to be searched goes to Gemini with Google Search as its tool (`google_search`) instead of the
+pages read here, and the pages it used (its grounding chunks) are listed under the message; if
+the key may not use it, the app's own search runs as usual. When Google is busy (503) or a
+model's free uses are spent (429), the request is tried again, then on other free models
+(`gemini-3.6-flash`, `gemini-3.5-flash-lite`), then the model on the phone answers instead. The key is
 kept sealed with the app's Keystore key, like the chats. Offline only keeps it off.
 
 ## Tests

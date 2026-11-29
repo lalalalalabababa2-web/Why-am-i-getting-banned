@@ -238,6 +238,9 @@ fun main() {
         gb.getJSONObject("systemInstruction").toString().contains("Be brief.") &&
         gb.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getString("thinkingLevel") == "HIGH", "gemini: request body")
     check(app.offlineai.chat.data.Gemini.why(429, "{}", false).startsWith("The free limit"), "gemini: free limit said plainly")
+    check(app.offlineai.chat.data.Gemini.Reply(false, "", "", "x", 0, "error", 0, 0, code = 503).busy &&
+        app.offlineai.chat.data.Gemini.Reply(false, "", "", "x", 0, "error", 0, 0, code = -1).busy &&
+        !app.offlineai.chat.data.Gemini.Reply(false, "", "", "x", 0, "error", 0, 0, code = 400).busy, "gemini: busy or out of reach")
     val gr = app.offlineai.chat.data.Gemini.reply("AIza-not-a-real-key-000000000000000000", app.offlineai.chat.data.Gemini.DEFAULT_MODEL,
         "", listOf(app.offlineai.chat.data.Gemini.Turn("user", "hi")), false, java.util.concurrent.atomic.AtomicBoolean(false)) { _, _ -> }
     check(!gr.ok && (gr.error.startsWith("Google did not accept the API key") || gr.error.startsWith("Could not reach Gemini")),

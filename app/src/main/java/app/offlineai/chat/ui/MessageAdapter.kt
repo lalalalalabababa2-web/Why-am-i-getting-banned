@@ -524,7 +524,8 @@ class MessageAdapter(
 
 /** Parts of a reply's stats line that need the reader's attention. */
 private fun isWarning(part: String): Boolean =
-    part.startsWith("slow because") || part.startsWith("slow:") || part.endsWith("left out to fit") || part == "context full"
+    part.startsWith("slow because") || part.startsWith("slow:") || part.endsWith("left out to fit") || part == "context full" ||
+        part.endsWith(": written on the phone")
 
 private fun warningText(part: String): String = when {
     // replies saved before the wording changed
