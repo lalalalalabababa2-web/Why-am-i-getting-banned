@@ -15,7 +15,7 @@ import kotlin.concurrent.thread
 /** One reading for the overlay. Anything the phone wouldn't tell us is null. */
 data class Stats(
     val fps: Float? = null,
-    /** "frames" from Roblox's own surface, "display" from the screen's refresh counter. */
+    /** "frames" from the frame history of Roblox's layer, "timestats" from SurfaceFlinger's per-layer counts. */
     val fpsSource: String? = null,
     val low1: Float? = null,
     /** Recent frame times in ms, oldest first, for the graph. */
@@ -107,8 +107,9 @@ class StatsSampler(
     @Volatile private var stopped = false
     @Volatile private var proc: Process? = null
     private val fps = FpsMath()
-    private var prevFlip = -1L
-    private var prevFlipUptime = 0.0
+    private var prevTsUptime = 0.0
+    @Volatile private var udpIp: String? = null
+    private val robloxUid: Int = runCatching { ctx.packageManager.getApplicationInfo(Roblox.PKG, 0).uid }.getOrDefault(-1)
     private var prevCpu: Pair<Long, Long>? = null
     private var prevRoblox: Long? = null
     private var temps = Triple<Float?, Float?, Float?>(null, null, null)
@@ -130,8 +131,8 @@ class StatsSampler(
             val m = Writer.resolve(Prefs(ctx))
             val p = runCatching {
                 when (m) {
-                    Method.SHIZUKU -> Shiz.spawn(script(android.os.Process.myPid()))
-                    Method.ROOT -> Root.spawn(script(android.os.Process.myPid()))
+                    Method.SHIZUKU -> Shiz.spawn(script(android.os.Process.myPid(), robloxUid))
+                    Method.ROOT -> Root.spawn(script(android.os.Process.myPid(), robloxUid))
                     else -> null
                 }
             }.getOrNull()
@@ -148,7 +149,7 @@ class StatsSampler(
             readBlocks(p)
             runCatching { p.destroy() }
             fps.reset()
-            prevFlip = -1
+            prevTsUptime = 0.0
             if (!stopped) Thread.sleep(1000)
         }
     }
@@ -171,12 +172,13 @@ class StatsSampler(
     }
 
     /** One tick of the shell loop, everything between two "@E" lines. */
-    private fun parse(lines: List<String>): Stats {
+    internal fun parse(lines: List<String>): Stats {
         var uptime = 0.0
         var layer = ""
         val present = ArrayList<Long>()
-        var flip: Long? = null
         var rss: Int? = null
+        var tsLines: MutableList<String>? = null
+        var udpLines: MutableList<String>? = null
         var robloxTicks: Long? = null
         var cpuLine: String? = null
         var thermalLines: MutableList<String>? = null
@@ -189,7 +191,8 @@ class StatsSampler(
                     val parts = l.substring(3).trim().split(Regex("\\s+"))
                     if (parts.size >= 3) parts[1].toLongOrNull()?.let { present += it }
                 }
-                l.startsWith("@P ") -> flip = Regex("Parcel\\(([0-9a-fA-F]+)").find(l)?.groupValues?.get(1)?.toLongOrNull(16)
+                l.startsWith("@X ") -> (tsLines ?: ArrayList<String>().also { tsLines = it }) += l.substring(3)
+                l.startsWith("@U ") -> (udpLines ?: ArrayList<String>().also { udpLines = it }) += l.substring(3)
                 l.startsWith("@M ") -> rss = Regex("(\\d+)").find(l.substring(3))?.groupValues?.get(1)?.toIntOrNull()?.div(1024)
                 l.startsWith("@C ") -> {
                     running = true
@@ -204,7 +207,7 @@ class StatsSampler(
         }
         thermalLines?.let { temps = parseThermal(it) }
 
-        // Frame rate: Roblox's own surface first, the display's flip counter if that says nothing.
+        // Frame rate: Roblox's own frame history first, SurfaceFlinger's TimeStats if that is empty.
         var f: Float? = null
         var source: String? = null
         if (layer.isNotEmpty()) {
@@ -212,14 +215,30 @@ class StatsSampler(
             if (usable) {
                 f = v; source = "frames"
             }
+        } else {
+            fps.reset()
         }
-        val fl = flip
-        if (source == null && fl != null) {
-            if (prevFlip >= 0 && uptime > prevFlipUptime) f = ((fl - prevFlip) / (uptime - prevFlipUptime)).toFloat()
-            source = "display"
+        val ts = tsLines
+        if (source == null && ts != null) {
+            val frames = timeStatsFrames(ts)
+            if (prevTsUptime > 0 && uptime > prevTsUptime && frames != null) {
+                f = (frames / (uptime - prevTsUptime)).toFloat(); source = "timestats"
+            }
+            prevTsUptime = uptime
+        } else if (ts == null) {
+            prevTsUptime = 0.0
         }
-        if (fl != null) {
-            prevFlip = fl; prevFlipUptime = uptime
+
+        // Server from Roblox's sockets, when its log said nothing.
+        udpLines?.let { u ->
+            val ip = serverFromUdp(u, robloxUid)
+            if (ip != null && ip != udpIp && (join == null || isPrivate(join!!.ip))) {
+                udpIp = ip
+                thread(isDaemon = true) {
+                    val w = Roblox.geo(ip) ?: return@thread
+                    if (udpIp == ip && (join == null || isPrivate(join!!.ip))) where = w
+                }
+            }
         }
 
         // CPU: /proc/stat totals across all cores, Roblox's own ticks against the same total.
@@ -244,7 +263,7 @@ class StatsSampler(
         }
         prevRoblox = robloxTicks
         if (running == false) {
-            join = null; where = null
+            join = null; where = null; udpIp = null
         }
 
         return Stats(
@@ -304,22 +323,52 @@ class StatsSampler(
          * The shell loop. It ends by itself when this app's process is gone, so it can't outlive
          * Nightstrap even if Shizuku keeps it. Each tick prints tagged lines and then "@E".
          */
-        fun script(appPid: Int): String = """
-            ( logcat -v raw -T 1 2>/dev/null | grep --line-buffered -F -e 'Joining game' -e 'Connecting to UDMUX' | while IFS= read -r l; do [ -d /proc/$appPid ] || break; echo "@J ${'$'}l"; done ) &
-            n=0; L=""
+        /**
+         * The candidate layers: every SurfaceFlinger layer of Roblox's, by the name `--latency`
+         * takes. Android 15 lists layers as "RequestedLayerState{<name> parentId=… z=…}", so the
+         * name is cut out of that (up to its "#id"); older versions list the bare name.
+         */
+        private const val LAYERS =
+            "dumpsys SurfaceFlinger --list 2>/dev/null | grep -F 'com.roblox.client' | sed -e 's/^RequestedLayerState{//' -e 's/\\(#[0-9][0-9]*\\).*${'$'}/\\1/'"
+
+        /** Lines of a `--latency` dump that are real frames: not the refresh line, no zeros, no pending fences. */
+        private const val REAL_FRAMES = "grep -c -v -E '^[0-9]+${'$'}|(^|[[:space:]])0([[:space:]]|${'$'})|9223372036854775807'"
+
+        /**
+         * The shell loop. It ends by itself when this app's process is gone, so it can't outlive
+         * Nightstrap even if Shizuku keeps it. Each tick prints tagged lines and then "@E".
+         * FPS: the Roblox layer with the most real frames in its `--latency` history, picked again
+         * every 3 s; if none has any, SurfaceFlinger's TimeStats (switched on only then, off at the end).
+         * Server: Roblox's join lines from logcat, and its UDP sockets from /proc/net.
+         */
+        fun script(appPid: Int, robloxUid: Int): String = """
+            ( logcat -v raw -T 1 --regex='Joining game|Connecting to UDMUX' 2>/dev/null | while IFS= read -r l; do [ -d /proc/$appPid ] || break; echo "@J ${'$'}l"; done ) &
+            n=0; L=""; TS=0
             while [ -d /proc/$appPid ]; do
+              R=${'$'}(pidof ${Roblox.PKG} 2>/dev/null | cut -d' ' -f1)
               if [ ${'$'}((n % 3)) -eq 0 ]; then
-                L=${'$'}(dumpsys SurfaceFlinger --list 2>/dev/null | grep -F 'SurfaceView[${Roblox.PKG}' | grep -F 'BLAST' | head -n 1)
-                [ -z "${'$'}L" ] && L=${'$'}(dumpsys SurfaceFlinger --list 2>/dev/null | grep -F 'SurfaceView[${Roblox.PKG}' | head -n 1)
+                L=""
+                if [ -n "${'$'}R" ]; then
+                  B=${'$'}($LAYERS | while IFS= read -r c; do k=${'$'}(dumpsys SurfaceFlinger --latency "${'$'}c" 2>/dev/null | $REAL_FRAMES); echo "${'$'}k ${'$'}c"; done | sort -rn | head -n 1)
+                  K=${'$'}{B%% *}
+                  [ -n "${'$'}K" ] && [ "${'$'}K" -gt 0 ] 2>/dev/null && L=${'$'}{B#* }
+                fi
               fi
               echo "@T ${'$'}(cat /proc/uptime)"
               echo "@L ${'$'}L"
-              [ -n "${'$'}L" ] && dumpsys SurfaceFlinger --latency "${'$'}L" 2>/dev/null | sed 's/^/@F /'
-              echo "@P ${'$'}(service call SurfaceFlinger 1013 2>/dev/null | tr '\n' ' ')"
-              R=${'$'}(pidof ${Roblox.PKG} 2>/dev/null | cut -d' ' -f1)
+              if [ -n "${'$'}L" ]; then
+                dumpsys SurfaceFlinger --latency "${'$'}L" 2>/dev/null | sed 's/^/@F /'
+              elif [ -n "${'$'}R" ]; then
+                if [ ${'$'}TS -eq 0 ]; then dumpsys SurfaceFlinger --timestats -enable >/dev/null 2>&1; TS=1; fi
+                dumpsys SurfaceFlinger --timestats -dump -clear 2>/dev/null | grep -E '^(layerName|packageName|totalFrames) = ' | sed 's/^/@X /'
+                echo "@X end"
+              fi
               if [ -n "${'$'}R" ]; then
                 echo "@M ${'$'}(grep VmRSS /proc/${'$'}R/status 2>/dev/null)"
                 echo "@C ${'$'}(cut -d' ' -f14,15 /proc/${'$'}R/stat 2>/dev/null)"
+                if [ ${'$'}((n % 3)) -eq 1 ]; then
+                  cat /proc/net/udp /proc/net/udp6 2>/dev/null | grep " $robloxUid " | sed 's/^/@U /'
+                fi
               fi
               echo "@S ${'$'}(head -n 1 /proc/stat)"
               if [ ${'$'}((n % 2)) -eq 0 ]; then
@@ -332,7 +381,72 @@ class StatsSampler(
               n=${'$'}((n + 1))
               sleep 1
             done
+            [ ${'$'}TS -eq 1 ] && dumpsys SurfaceFlinger --timestats -disable >/dev/null 2>&1
+            true
         """.trimIndent()
+
+        /** Prints "<real frames> <layer>" for Roblox's busiest layer. */
+        const val BEST_LAYER = "$LAYERS | while IFS= read -r c; do k=${'$'}(dumpsys SurfaceFlinger --latency \"${'$'}c\" 2>/dev/null | $REAL_FRAMES); echo \"${'$'}k ${'$'}c\"; done | sort -rn | head -n 1"
+
+        /** One-off report of what the phone gives for FPS and the server, to copy and send. */
+        fun diagnostics(robloxUid: Int): String = """
+            echo "== Android ${'$'}(getprop ro.build.version.release) (SDK ${'$'}(getprop ro.build.version.sdk)), ${'$'}(getprop ro.product.manufacturer) ${'$'}(getprop ro.product.model)"
+            R=${'$'}(pidof ${Roblox.PKG} 2>/dev/null | cut -d' ' -f1)
+            echo "== Roblox pid: ${'$'}{R:-not running}, uid $robloxUid"
+            echo "== Roblox layers as listed"
+            dumpsys SurfaceFlinger --list 2>&1 | grep -F 'com.roblox.client' | head -n 12
+            echo "== Real frames per layer (name as passed to --latency)"
+            $LAYERS | while IFS= read -r c; do k=${'$'}(dumpsys SurfaceFlinger --latency "${'$'}c" 2>/dev/null | $REAL_FRAMES); echo "${'$'}k  ${'$'}c"; done
+            echo "== TimeStats (Roblox layers)"
+            dumpsys SurfaceFlinger --timestats -dump -maxlayers 30 2>&1 | grep -E '^(layerName|packageName|totalFrames) = ' | grep -B1 -A1 -F 'com.roblox.client' | head -n 12
+            echo "== Roblox UDP sockets"
+            cat /proc/net/udp /proc/net/udp6 2>&1 | grep " $robloxUid " | head -n 10
+            echo "== Join lines in logcat: ${'$'}(logcat -d -v raw -t 200000 --regex='Joining game|Connecting to UDMUX' 2>/dev/null | grep -c .)"
+            [ -n "${'$'}R" ] && { echo "== Roblox's last log lines"; logcat -d -v brief --pid=${'$'}R -t 400 2>/dev/null | tail -n 8; }
+            echo "== Foreground: ${'$'}(dumpsys activity activities 2>/dev/null | grep -m 1 -E 'topResumedActivity|mResumedActivity')"
+        """.trimIndent()
+
+        /** "0301A8C0:E2F1"-style /proc/net address to "192.168.1.3"; IPv6 too (v4-mapped become v4). */
+        fun procNetIp(hex: String): String? {
+            val h = hex.substringBefore(':')
+            fun v4(w: String): String? {
+                if (w.length != 8) return null
+                val b = (0 until 4).map { w.substring(it * 2, it * 2 + 2).toIntOrNull(16) ?: return null }
+                return "${b[3]}.${b[2]}.${b[1]}.${b[0]}"
+            }
+            return when (h.length) {
+                8 -> v4(h)
+                32 -> {
+                    val words = (0 until 4).map { h.substring(it * 8, it * 8 + 8) }
+                    if (words[0] == "00000000" && words[1] == "00000000" && words[2].equals("FFFF0000", true)) v4(words[3])
+                    else {
+                        // each 32-bit word is little-endian
+                        val bytes = words.flatMap { w -> (0 until 4).map { w.substring(it * 2, it * 2 + 2) }.reversed() }
+                        bytes.chunked(2).joinToString(":") { (it[0] + it[1]).trimStart('0').ifEmpty { "0" } }.lowercase()
+                    }
+                }
+                else -> null
+            }
+        }
+
+        /**
+         * The game server from Roblox's UDP sockets: connected sockets to a public address on a high
+         * port (not DNS, NTP or QUIC on 443). The most common one wins.
+         */
+        fun serverFromUdp(lines: List<String>, uid: Int): String? {
+            val hits = HashMap<String, Int>()
+            for (l in lines) {
+                val c = l.trim().split(Regex("\\s+"))
+                if (c.size < 8 || c[7] != uid.toString()) continue
+                val rem = c[2]
+                val port = rem.substringAfter(':', "").toIntOrNull(16) ?: continue
+                if (port < 1024 || port == 443) continue
+                val ip = procNetIp(rem) ?: continue
+                if (ip == "0.0.0.0" || ip == "::" || ip == "0:0:0:0:0:0:0:0" || isPrivate(ip)) continue
+                hits[ip] = (hits[ip] ?: 0) + 1
+            }
+            return hits.maxByOrNull { it.value }?.key
+        }
 
         fun isPrivate(ip: String): Boolean {
             if (ip.contains(':')) return ip.startsWith("fd") || ip.startsWith("fe80") || ip == "::1"
@@ -340,6 +454,30 @@ class StatsSampler(
             if (p.size != 4) return true
             return p[0] == 10 || p[0] == 127 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && p[1] in 16..31) ||
                 (p[0] == 100 && p[1] in 64..127) || (p[0] == 169 && p[1] == 254)
+        }
+
+        /**
+         * Frames Roblox's busiest layer presented since the last TimeStats clear. Records are
+         * "layerName = …", "packageName = …", "totalFrames = …"; the display's own totalFrames
+         * comes before the first layer and is skipped. Null when no Roblox layer is listed.
+         */
+        fun timeStatsFrames(lines: List<String>): Int? {
+            var best: Int? = null
+            var name = ""
+            var pkg = ""
+            for (l in lines) {
+                when {
+                    l.startsWith("layerName = ") -> { name = l.substringAfter("= "); pkg = "" }
+                    l.startsWith("packageName = ") -> pkg = l.substringAfter("= ")
+                    l.startsWith("totalFrames = ") && name.isNotEmpty() -> {
+                        if (pkg == Roblox.PKG || name.contains(Roblox.PKG)) {
+                            val n = l.substringAfter("= ").trim().toIntOrNull() ?: continue
+                            if (n > (best ?: -1)) best = n
+                        }
+                    }
+                }
+            }
+            return best
         }
 
         /** Hottest CPU, GPU and skin sensor from the thermal HAL (types 0, 1 and 3). */
@@ -467,7 +605,7 @@ class SessionTracker(
             }
             s.serverWhere?.let { where = it }
             lastSeen = now
-            if (s.fpsSource == "frames") s.fps?.let { fpsSum += it; fpsN++ }
+            if (s.fpsSource != null) s.fps?.let { fpsSum += it; fpsN++ }
             s.low1?.let { lowSum += it; lowN++ }
             s.cpuTemp?.let { t -> if (t > (maxTemp ?: Float.NEGATIVE_INFINITY)) maxTemp = t }
             batteryLast = s.batteryPct

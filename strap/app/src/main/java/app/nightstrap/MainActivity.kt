@@ -35,6 +35,14 @@ interface Page {
 }
 
 class MainActivity : AppCompatActivity() {
+    companion object {
+        const val TAB_FLAGS = 0
+        const val TAB_LAUNCH = 1
+        const val TAB_ROBLOX = 2
+        const val TAB_OVERLAY = 3
+        const val TAB_SETUP = 4
+    }
+
     lateinit var ui: Ui
     lateinit var store: FlagStore
     lateinit var prefs: Prefs
@@ -80,7 +88,7 @@ class MainActivity : AppCompatActivity() {
         titles.addView(ui.caption("Roblox flags, launcher and overlay for Android"))
         header.addView(titles, LinearLayout.LayoutParams(0, WRAP, 1f))
         modePill = ui.badge("", C.text3)
-        modePill.setOnClickListener { showTab(3) }
+        modePill.setOnClickListener { showTab(TAB_SETUP) }
         header.addView(modePill)
         root.addView(header)
 
@@ -91,6 +99,7 @@ class MainActivity : AppCompatActivity() {
         listOf(
             "Flags" to R.drawable.ic_tab_flags,
             "Launch" to R.drawable.ic_tab_launch,
+            "Roblox" to R.drawable.ic_tab_roblox,
             "Overlay" to R.drawable.ic_tab_overlay,
             "Setup" to R.drawable.ic_tab_setup,
         ).forEachIndexed { index, (label, icon) ->
@@ -121,7 +130,7 @@ class MainActivity : AppCompatActivity() {
             WindowInsetsCompat.CONSUMED
         }
 
-        pages = listOf(FlagsPage(this), LaunchPage(this), OverlayPage(this), SetupPage(this))
+        pages = listOf(FlagsPage(this), LaunchPage(this), RobloxPage(this), OverlayPage(this), SetupPage(this))
 
         Shizuku.addBinderReceivedListenerSticky(binderReceived)
         Shizuku.addBinderDeadListener(binderDead)

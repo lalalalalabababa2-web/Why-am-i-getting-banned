@@ -262,7 +262,6 @@ internal class Panel(
         val head = StringBuilder()
         if ("fps" in shown) head.append(if (f != null) "${f.roundToInt()} FPS" else "– FPS")
         if ("low" in shown && s.low1 != null) head.append(if (head.isEmpty()) "" else "  ").append("1%: ${s.low1.roundToInt()}")
-        if (s.fpsSource == "display" && "fps" in shown) head.append(" ·scr")
         fpsText.text = head
         fpsText.setTextColor(if (f != null) OC.fps(f) else OC.dim)
         graph?.set(s.frameTimes)
@@ -518,7 +517,7 @@ class OverlayService : Service() {
 
     private fun notify(id: Int, title: String, text: String) {
         val open = PendingIntent.getActivity(
-            this, id, Intent(this, MainActivity::class.java).putExtra("tab", 2),
+            this, id, Intent(this, MainActivity::class.java).putExtra("tab", MainActivity.TAB_OVERLAY),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         runCatching {
@@ -600,7 +599,7 @@ class OverlayService : Service() {
                     }
                 }
                 "wait" -> {
-                    val inGame = s.robloxOnScreen == true && s.fpsSource == "frames" && (s.fps ?: 0f) > 1f
+                    val inGame = s.robloxOnScreen == true && s.fpsSource != null && (s.fps ?: 0f) > 1f
                     onScreenTicks = if (inGame) onScreenTicks + 1 else 0
                     val joined = joinSeenAt > launchedAt
                     if ((joined && inGame) || onScreenTicks >= 20) {
@@ -618,7 +617,7 @@ class OverlayService : Service() {
                         record("Roblox left the screen during the test")
                         return
                     }
-                    if (s.fpsSource == "frames") s.fps?.let { fpsSum += it; fpsN++ }
+                    if (s.fpsSource != null) s.fps?.let { fpsSum += it; fpsN++ }
                     s.low1?.let { low = it }
                     s.cpu?.let { cpuSum += it; cpuN++ }
                     s.cpuTemp?.let { t -> if (t > (maxTemp ?: Float.NEGATIVE_INFINITY)) maxTemp = t }
@@ -704,7 +703,7 @@ class OverlayService : Service() {
                 rebuildPanel()
             },
             onHold = {
-                startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("tab", 2))
+                startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("tab", MainActivity.TAB_OVERLAY))
             },
             onMove = { dx, dy ->
                 params?.let { lpp ->
@@ -729,7 +728,7 @@ class OverlayService : Service() {
 
     private fun notification(): Notification {
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).putExtra("tab", 2), flags)
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).putExtra("tab", MainActivity.TAB_OVERLAY), flags)
         val stop = PendingIntent.getService(this, 1, Intent(this, OverlayService::class.java).setAction(ACTION_STOP), flags)
         val restart = PendingIntent.getService(this, 2, Intent(this, OverlayService::class.java).setAction(ACTION_RESTART_ROBLOX), flags)
         return NotificationCompat.Builder(this, CHANNEL)

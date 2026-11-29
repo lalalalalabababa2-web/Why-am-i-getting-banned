@@ -1,0 +1,35 @@
+@T 657.60 2424.97
+@L 
+@X totalFrames = 100
+@X layerName = SurfaceView[com.roblox.client/x](BLAST)#4321
+@X packageName = com.roblox.client
+@X totalFrames = 59
+@X end
+@M 
+@C 
+@S cpu  18561 0 1143 242499 233 0 167 54 0 0
+@A   topResumedActivity=ActivityRecord{abc u0 com.roblox.client/.startup.MainGameActivity t12}
+@E
+@T 658.61 2429.00
+@L 
+@X totalFrames = 100
+@X layerName = SurfaceView[com.roblox.client/x](BLAST)#4321
+@X packageName = com.roblox.client
+@X totalFrames = 59
+@X end
+@M 
+@C 
+@S cpu  18564 0 1144 242902 233 0 167 54 0 0
+@E
+@T 659.62 2433.02
+@L 
+@X totalFrames = 100
+@X layerName = SurfaceView[com.roblox.client/x](BLAST)#4321
+@X packageName = com.roblox.client
+@X totalFrames = 59
+@X end
+@M 
+@C 
+@S cpu  18564 0 1145 243304 233 0 168 54 0 0
+@A   topResumedActivity=ActivityRecord{abc u0 com.roblox.client/.startup.MainGameActivity t12}
+@E

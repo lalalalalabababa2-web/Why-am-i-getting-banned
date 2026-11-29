@@ -15,7 +15,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /** Minutes played per day, as bars, with the day under each. */
-private class PlayChart(ctx: Context, private val minutes: List<Int>) : View(ctx) {
+internal class PlayChart(ctx: Context, private val minutes: List<Int>) : View(ctx) {
     private val d = ctx.resources.displayMetrics.density
     private val bar = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = C.accent }
     private val empty = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = C.surface3 }
@@ -84,6 +84,29 @@ class OverlayPage(private val a: MainActivity) : Page {
             settings.showPanel = it; OverlayService.refresh(a)
         })
         c.addView(ui.caption("Also in Quick Settings: edit your tiles and add \"Nightstrap overlay\".").apply { setPadding(0, ui.dp(4), 0, 0) })
+
+        val dc = ui.card(list, "FPS or server missing?", "Collects what your phone reports: Roblox's layers and their frames, TimeStats, its network sockets and log lines. Run it while a game is on screen, then copy it.")
+        val diag = ui.output().apply { visibility = View.GONE }
+        dc.addView(ui.row(
+            ui.button("Run diagnostics", Ui.Kind.Secondary) {
+                val m = a.method()
+                diag.visibility = View.VISIBLE
+                if (m == Method.MANUAL) {
+                    diag.text = "Needs Shizuku or root (Setup tab)."
+                    return@button
+                }
+                diag.text = "Collecting…"
+                val uid = runCatching { a.packageManager.getApplicationInfo(Roblox.PKG, 0).uid }.getOrDefault(-1)
+                a.background({ Writer.exec(m, StatsSampler.diagnostics(uid), timeoutSec = 60) }) { r ->
+                    diag.text = r.getOrNull()?.text?.ifBlank { null } ?: "No answer: ${r.exceptionOrNull()?.message}"
+                }
+            },
+            ui.button("Copy", Ui.Kind.Ghost) {
+                if (diag.visibility == View.VISIBLE) a.copy("Nightstrap diagnostics", diag.text.toString()) else a.toast("Run it first")
+            },
+        ))
+        dc.addView(ui.space(8))
+        dc.addView(diag)
 
         val sc = ui.card(list, "Show")
         sc.addView(ui.space(8))

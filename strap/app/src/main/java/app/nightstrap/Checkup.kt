@@ -124,14 +124,14 @@ object Checkup {
                 else "No join lines in the log yet. Join a game with the overlay on, then check again.",
             )
 
-            val list = Writer.exec(m, "dumpsys SurfaceFlinger --list 2>/dev/null | grep -F 'SurfaceView[${Roblox.PKG}' | head -n 1")
-            val flip = Writer.exec(m, "service call SurfaceFlinger 1013 2>&1")
-            val flipOk = flip.out.contains("Parcel(") && !flip.out.contains("rror")
+            val running = Writer.exec(m, "pidof ${Roblox.PKG}").out.isNotBlank()
+            val best = Writer.exec(m, StatsSampler.BEST_LAYER).out.trim()
+            val frames = best.substringBefore(' ').toIntOrNull() ?: 0
             out += Item(
-                "FPS for the overlay", if (list.out.isNotBlank() || flipOk) true else null,
+                "FPS for the overlay", if (frames > 0) true else null,
                 when {
-                    list.out.isNotBlank() -> "Roblox's surface is visible, so FPS comes from its own frames."
-                    flipOk -> "Roblox isn't on screen now; the screen's refresh counter works as a fallback."
+                    frames > 0 -> "Reading Roblox's frames from ${best.substringAfter(' ').take(60)}."
+                    running -> "Roblox is running but no layer of it has frames right now. Run this while a game is on screen, or use Diagnostics on the Overlay tab."
                     else -> "Open a game and run this again to check Roblox's frames."
                 },
             )

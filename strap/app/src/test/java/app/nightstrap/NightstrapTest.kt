@@ -218,6 +218,95 @@ class NightstrapTest {
         s.clear()
     }
 
+    @Test
+    fun timeStatsAndSocketsParse() {
+        val ts = listOf(
+            "totalFrames = 7200",
+            "layerName = StatusBar#12",
+            "packageName = com.android.systemui",
+            "totalFrames = 3",
+            "layerName = SurfaceView[com.roblox.client/com.roblox.client.startup.MainGameActivity](BLAST)#4321",
+            "packageName = com.roblox.client",
+            "totalFrames = 59",
+            "layerName = com.roblox.client/com.roblox.client.startup.MainGameActivity#4300",
+            "packageName = com.roblox.client",
+            "totalFrames = 2",
+            "end",
+        )
+        assertEquals(59, StatsSampler.timeStatsFrames(ts))
+        assertNull(StatsSampler.timeStatsFrames(listOf("totalFrames = 100", "layerName = StatusBar#1", "packageName = x", "totalFrames = 5")))
+
+        assertEquals("128.116.97.3", StatsSampler.procNetIp("03617480:E2F1"))
+        assertEquals("128.116.97.3", StatsSampler.procNetIp("0000000000000000FFFF000003617480:E2F1"))
+        val uid = 10234
+        val udp = listOf(
+            "  12: 0100A8C0:C5A2 03617480:E2F1 01 00000000:00000000 00:00000000 00000000 10234        0 54321 2 0000000000000000 0",
+            "  13: 0100A8C0:C5A3 08080808:0035 01 00000000:00000000 00:00000000 00000000 10234        0 54322 2 0000000000000000 0",
+            "  14: 0100A8C0:C5A4 0A0A0A0A:E2F1 01 00000000:00000000 00:00000000 00000000 10234        0 54323 2 0000000000000000 0",
+            "  15: 0100A8C0:C5A5 05050505:E2F1 01 00000000:00000000 00:00000000 00000000 10999        0 54324 2 0000000000000000 0",
+            "  16: 00000000:C5A6 00000000:0000 07 00000000:00000000 00:00000000 00000000 10234        0 54325 2 0000000000000000 0",
+        )
+        // Only the public game server: not DNS (port 53), a private address, another app, or unconnected.
+        assertEquals("128.116.97.3", StatsSampler.serverFromUdp(udp, uid))
+    }
+
+    /** Output of the real loop script, run under mksh against mock Android 15 tools, through the real parser. */
+    private fun replay(resource: String): List<Stats> {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val sampler = StatsSampler(ctx) { }
+        val text = javaClass.classLoader!!.getResource(resource).readText()
+        val out = ArrayList<Stats>()
+        val block = ArrayList<String>()
+        for (l in text.lines()) {
+            if (l == "@E") {
+                out += sampler.parse(block); block.clear()
+            } else block += l
+        }
+        return out
+    }
+
+    @Test
+    fun replayAndroid15FrameHistory() {
+        val stats = replay("loop-android15.txt")
+        assertTrue(stats.size >= 3)
+        assertNull(stats[0].fps) // the first reading only sets the baseline
+        for (s in stats.drop(1)) {
+            assertEquals("frames", s.fpsSource)
+            assertTrue("fps ${s.fps}", s.fps!! in 50f..70f)
+        }
+        assertEquals(true, stats[0].robloxOnScreen)
+    }
+
+    @Test
+    fun replayTimeStatsFallback() {
+        val stats = replay("loop-timestats.txt")
+        assertTrue(stats.size >= 2)
+        assertNull(stats[0].fps)
+        assertEquals("timestats", stats[1].fpsSource)
+        assertTrue("fps ${stats[1].fps}", stats[1].fps!! in 40f..70f)
+    }
+
+    /** Writes the generated shell scripts out, so they can be run against a mock Android shell. */
+    @Test
+    fun writeScripts() {
+        val out = File("build/scripts").apply { mkdirs() }
+        File(out, "loop.sh").writeText(StatsSampler.script(999999, 10234))
+        File(out, "diag.sh").writeText(StatsSampler.diagnostics(10234))
+        File(out, "best.sh").writeText(StatsSampler.BEST_LAYER)
+        File(out, "gamemode.sh").writeText(GameMode.script(50, 60, 1))
+    }
+
+    @Test
+    fun scriptCutsAndroid15LayerNames() {
+        // The sed in the layer list turns Android 15's RequestedLayerState{...} into the bare name.
+        val script = StatsSampler.script(1234, 10234)
+        assertTrue(script.contains("sed -e 's/^RequestedLayerState{//' -e 's/\\(#[0-9][0-9]*\\).*$/\\1/'"))
+        assertTrue(!script.contains("1013"))
+        val line = "RequestedLayerState{SurfaceView[com.roblox.client/com.roblox.client.startup.MainGameActivity](BLAST)#4321 parentId=4320 z=-2}"
+        val cut = line.removePrefix("RequestedLayerState{").replace(Regex("(#[0-9]+).*$"), "$1")
+        assertEquals("SurfaceView[com.roblox.client/com.roblox.client.startup.MainGameActivity](BLAST)#4321", cut)
+    }
+
     /** Starts the real activity and draws every tab, viewport and full length, to build/screens. */
     @Test
     fun everyTabDraws() {
@@ -244,7 +333,7 @@ class NightstrapTest {
         ))
         val a = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         val out = File("build/screens").apply { mkdirs() }
-        for ((i, name) in listOf("flags", "launch", "overlay", "setup").withIndex()) {
+        for ((i, name) in listOf("flags", "launch", "roblox", "overlay", "setup").withIndex()) {
             a.showTab(i)
             shadowOf(Looper.getMainLooper()).idle()
             val root = a.window.decorView

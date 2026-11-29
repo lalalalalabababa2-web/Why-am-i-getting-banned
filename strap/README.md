@@ -36,6 +36,13 @@ never modifies the Roblox app itself.
   - recent games and servers, with *Rejoin server* and the server's city, including games
     joined inside Roblox (from its log)
   - optional restart of Roblox before each join
+- **Roblox** (the app itself, through Shizuku or root)
+  - status, screen time per day from Android's usage records (Nightstrap grants itself usage
+    access through Shizuku), storage split into app, data and cache
+  - Roblox's permissions (microphone, camera, notifications, nearby devices…) on and off
+  - unrestricted battery, running in the background, standby bucket
+  - compile Roblox's app code for speed, or reset it; clear its cache or all of its data
+  - Roblox's own log lines, live, to read or copy
 - **Overlay**
   - a floating panel: FPS, 1% low, a frame-time graph, CPU, Roblox CPU and RAM, free RAM, CPU, GPU
     and battery temperature, battery, clock, session time
@@ -91,12 +98,19 @@ Rooted phones can skip Shizuku: **Setup** → *Check for root*.
   writes it but labels it *ignored*, because Roblox skips it.
 - The FPS-unlock flag (`DFIntTaskSchedulerTargetFps`) is not on the allowlist. Use Roblox's own
   Settings → Maximum Frame Rate instead.
-- The overlay's FPS comes from `dumpsys SurfaceFlinger --latency` on Roblox's own surface: the
-  present times of its last 127 frames, sampled once a second through a single long-running
-  Shizuku shell loop, which also reads `/proc` (CPU, Roblox's RSS) and the thermal HAL
-  (`dumpsys thermalservice`). If the surface reports nothing, it falls back to the display's
-  refresh counter (marked "scr"). Without Shizuku or root, the panel still shows battery, RAM,
-  thermal status and the clock. The loop stops by itself when Nightstrap's process is gone.
+- The overlay's FPS comes from `dumpsys SurfaceFlinger --latency`: the present times of the last
+  127 frames of Roblox's busiest layer, sampled once a second by a single long-running Shizuku
+  shell loop. Every 3 s it lists Roblox's layers and keeps the one with real frames. On Android 15
+  `--list` prints `RequestedLayerState{<name> parentId=… z=…}` while `--latency` wants the bare
+  `<name>`, so the name is cut out first. If no layer has a frame history, SurfaceFlinger's
+  TimeStats (per-layer frame counts, switched on only then) takes over. The old `service call
+  SurfaceFlinger 1013` counter is unused on Android 15 and isn't used. The same loop reads
+  `/proc` (CPU, Roblox's RSS, its UDP sockets) and the thermal HAL. Without Shizuku or root, the
+  panel still shows battery, RAM, thermal status and the clock. The loop stops by itself when
+  Nightstrap's process is gone. *Run diagnostics* on the Overlay tab prints all of it.
+- The server: Roblox's "Joining game" and "Connecting to UDMUX server" log lines when they reach
+  logcat, and otherwise the public address of Roblox's connected UDP socket in `/proc/net/udp`,
+  located through ipinfo.io.
 - Launch tab: accepts a place ID, any roblox.com game link, share or private-server links (handed
   to Roblox as they are), and an optional server (job) ID through
   `roblox://experiences/start?placeId=…&gameInstanceId=…`. Game names and icons come from
@@ -110,6 +124,13 @@ treats a modified client as tampering.
 
 ```
 ./gradlew -p strap :app:testDebugUnitTest   # Robolectric: parsing, FPS maths, backup, every tab and the overlay panel drawn to strap/app/build/screens
+```
+
+`src/test/resources/loop-*.txt` are the real stats loop's output, run under `mksh` (Android's
+shell) against mock `dumpsys`, `pidof` and `logcat` that print Android 15's formats; the tests
+replay them through the parser. `strap/app/build/scripts/` gets the generated shell scripts.
+
+```
 ./gradlew -p strap :app:assembleRelease     # strap/app/build/outputs/apk/release/app-release.apk
 ```
 
