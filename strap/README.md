@@ -27,7 +27,8 @@ never modifies the Roblox app itself.
   - presets from *Lowest possible* to *Highest possible* (every allowlisted flag at its limit)
   - **flag library**: the 18 flags Roblox uses plus the well-known performance and graphics flags
     still present in current Roblox (checked against the app's own flag names), each with a
-    performance value and/or a quality value, marked *works* or *ignored*; categories, search,
+    performance value and/or a quality value, marked *confirmed* (on Roblox's allowlist) or
+    *extra* (written too; Roblox currently reads only allowlisted flags from this file); categories, search,
     and one-tap *Max FPS* / *Max looks* sets. Network flags are left out on purpose: no flag
     lowers ping, and the ones that changed anything were desync tricks Roblox blocked.
   - **Android Game Mode** (Android 13+): render Roblox at 30–90% resolution, cap its frame
@@ -58,7 +59,26 @@ never modifies the Roblox app itself.
   - Roblox's permissions (microphone, camera, notifications, nearby devices…) on and off
   - unrestricted battery, running in the background, standby bucket
   - compile Roblox's app code for speed, or reset it; clear its cache or all of its data
-  - Roblox's own log lines, live, to read or copy
+  - **in-game settings**: Roblox's own GlobalBasicSettings file (graphics quality, frame rate
+    cap, volume, camera sensitivity, every value in it) edited directly, Roblox closed first,
+    a copy of the old file kept. Roblox keeps it in its private folder on most phones, so this
+    one needs root
+  - Roblox's own log lines, live, to read or copy; **crashes**: Android's records of Roblox's
+    crashes, freezes and kills with the reason, and *Rejoin last*
+- **The phone** (Roblox tab, read in one shell call; no root unless marked)
+  - display: render resolution 50–100% (size and density together, layout kept), zoom,
+    refresh rate pinned to any rate the screen has, Android's refresh-rate counter
+  - colour: vibrance (saturation, like digital vibrance on PC) and colour correction
+  - rendering: system animations off, Force 4x MSAA, hardware overlays off
+  - power and heat: battery saver, fixed performance mode (Android 12+, some phones), hide heat
+    from apps (Android's reported thermal status; the kernel still throttles), the cached-apps
+    freezer that drops Roblox's connection when you switch apps
+  - process and memory: free RAM with what it gained; with root: every Roblox thread to top
+    priority, drop kernel caches, CPU governor
+  - network: Private DNS, background Wi-Fi/Bluetooth scanning (a cause of ping spikes),
+    low-latency Wi-Fi (root on most phones)
+  - notifications and screen: pop-up banners, screen timeout, brightness, auto-rotate
+  - device details, temperatures (sensors and kernel zones), Roblox's data use per week
 - **Overlay**
   - a floating panel: FPS, 1% low, a frame-time graph, CPU, Roblox CPU and RAM, free RAM, CPU, GPU
     and battery temperature, battery, clock, session time
@@ -67,8 +87,12 @@ never modifies the Roblox app itself.
   - a Quick Settings tile and a notification with Stop and Restart Roblox
   - **server location**: Roblox logs the server it joins; Nightstrap reads that line and looks
     the IP up (ipinfo.io), like the PC bootstrappers
-  - **while playing**: clear background apps, Do Not Disturb, the top refresh rate held, heat
-    warnings, a summary notification after each session; works with the panel hidden too
+  - **while playing**: clear background apps, Do Not Disturb, no pop-up banners, the top
+    refresh rate held, background scans off, animations off, battery saver off, screen kept on,
+    a lower resolution, priority boost (root); each undone when Roblox leaves, and saved before
+    it's made so a killed Nightstrap puts the phone back next time it starts. Heat warnings, a
+    summary after each session, and **rejoin after a crash** (Roblox gone while on screen: the
+    same server reopens). Works with the panel hidden too
   - **automatic benchmark**: 2–4 setups (stock, your flags, profiles, presets) applied in turn,
     Roblox relaunched into a saved game, FPS measured after loading; winner applied in one tap
   - **session history**, a 7-day play-time chart, average FPS per graphics API

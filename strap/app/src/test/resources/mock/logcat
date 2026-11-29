@@ -1,0 +1,4 @@
+case "$*" in
+  *events*) [ -f "$MOCK_STATE.events" ] && cat "$MOCK_STATE.events" ;;
+esac
+true

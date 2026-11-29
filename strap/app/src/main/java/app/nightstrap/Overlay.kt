@@ -109,8 +109,6 @@ class OverlaySettings(ctx: Context) {
         get() = p.getBoolean("hideOutsideRoblox", true)
         set(v) = p.edit().putBoolean("hideOutsideRoblox", v).apply()
 
-    // ---- extra while-playing automations (Performance.kt / expanded PlayAutomations)
-
     var disableAnimations: Boolean
         get() = p.getBoolean("disableAnimations", false)
         set(v) = p.edit().putBoolean("disableAnimations", v).apply()
@@ -131,6 +129,21 @@ class OverlaySettings(ctx: Context) {
     var keepScreenOn: Boolean
         get() = p.getBoolean("keepScreenOn", false)
         set(v) = p.edit().putBoolean("keepScreenOn", v).apply()
+
+    /** Heads-up notifications sliding over the game. */
+    var blockHeadsUp: Boolean
+        get() = p.getBoolean("blockHeadsUp", false)
+        set(v) = p.edit().putBoolean("blockHeadsUp", v).apply()
+
+    /** Background Wi-Fi and Bluetooth scanning, a source of ping spikes. */
+    var noScans: Boolean
+        get() = p.getBoolean("noScans", false)
+        set(v) = p.edit().putBoolean("noScans", v).apply()
+
+    /** Reopens the last server when Roblox's process vanishes while it was on screen. */
+    var rejoinAfterCrash: Boolean
+        get() = p.getBoolean("rejoinAfterCrash", false)
+        set(v) = p.edit().putBoolean("rejoinAfterCrash", v).apply()
 
     var compact: Boolean
         get() = p.getBoolean("compact", false)
@@ -361,6 +374,7 @@ class OverlayService : Service() {
         private const val NOTE_SUMMARY = 9
         private const val NOTE_HEAT = 10
         private const val NOTE_BENCH = 11
+        private const val NOTE_CRASH = 12
         const val ACTION_STOP = "app.nightstrap.overlay.STOP"
         const val ACTION_REFRESH = "app.nightstrap.overlay.REFRESH"
         const val ACTION_RESTART_ROBLOX = "app.nightstrap.overlay.RESTART_ROBLOX"
@@ -414,6 +428,10 @@ class OverlayService : Service() {
     private var heatWarned = false
     private var bench: BenchRunner? = null
     private var notedServer: String? = null
+    /** Automations run here one at a time, in order, so an end can't overtake its begin. */
+    private val autoThread = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var wasPlaying = false
+    private var lastRejoin = 0L
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
@@ -458,6 +476,8 @@ class OverlayService : Service() {
         sampler = StatsSampler(this, onJoin = { j, where -> main.post { joined(j, where) } }) { s -> main.post { onStats(s) } }
             .also { it.start() }
         thread { Writer.ensureApplied(this, Prefs(this)) }
+        // A previous run killed mid-game leaves its changes; put them back before anything else.
+        autoThread.execute { automations.recover(Writer.resolve(Prefs(this))) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -482,6 +502,7 @@ class OverlayService : Service() {
         bench?.cancel()
         sampler?.stop()
         tracker.finish()
+        autoThread.shutdown()
         removePanel()
         runCatching { unregisterReceiver(packageReceiver) }
         super.onDestroy()
@@ -491,6 +512,7 @@ class OverlayService : Service() {
         last = s
         tracker.onStats(s)
         bench?.tick(s)
+        watchForCrash(s)
 
         // Heat: one warning per session after 15 s at or over the limit.
         val limit = settings.heatLimit
@@ -522,7 +544,7 @@ class OverlayService : Service() {
         notedServer = null
         if (bench != null) return
         val m = Writer.resolve(Prefs(this))
-        thread {
+        autoThread.execute {
             val msg = automations.begin(m)
             if (msg != null) main.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
         }
@@ -530,7 +552,7 @@ class OverlayService : Service() {
 
     private fun sessionEnded(s: Session?) {
         val m = Writer.resolve(Prefs(this))
-        thread { automations.end(m) }
+        runCatching { autoThread.execute { automations.end(m) } }.onFailure { thread { automations.end(m) } }
         if (s == null || !settings.summaryNotice || bench != null) return
         val parts = buildList {
             add(if (s.seconds >= 3600) "${s.seconds / 3600} h ${s.seconds / 60 % 60} min" else "${(s.seconds + 30) / 60} min")
@@ -540,6 +562,27 @@ class OverlayService : Service() {
             s.batteryUsed?.let { add("-$it% battery") }
         }
         notify(NOTE_SUMMARY, "Session over" + if (s.where.isNotBlank()) " · ${s.where}" else "", parts.joinToString(" · "))
+    }
+
+    /**
+     * Roblox's process gone while it was on screen is a crash: leaving it goes through the home
+     * screen or recents first, and Nightstrap's own force-stops are noted. Rejoins the last server.
+     */
+    private fun watchForCrash(s: Stats) {
+        val running = s.robloxRunning ?: return
+        val playing = running && s.robloxOnScreen == true
+        val now = System.currentTimeMillis()
+        if (wasPlaying && !running && bench == null && settings.rejoinAfterCrash &&
+            now - Writer.lastForceStop > 15_000 && now - lastRejoin > 90_000
+        ) {
+            lastRejoin = now
+            val r = Recents(this).all().firstOrNull()?.takeIf { now - it.at < 3 * 3_600_000L }
+            notify(NOTE_CRASH, "Roblox closed unexpectedly", if (r != null) "Rejoining ${r.name.ifBlank { "your last game" }}…" else "Opening Roblox again…")
+            main.postDelayed({
+                if (r == null || !Roblox.open(this, Roblox.placeUri(r.placeId, r.jobId))) Roblox.launch(this)
+            }, 2500)
+        }
+        wasPlaying = playing
     }
 
     private fun notify(id: Int, title: String, text: String) {

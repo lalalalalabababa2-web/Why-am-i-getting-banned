@@ -1,0 +1,9 @@
+D="$MOCK_STATE"
+if [ "$1" = size ]; then
+  if [ -z "$2" ]; then echo "Physical size: 1080x2400"; [ -f "$D/wm.size" ] && echo "Override size: $(cat "$D/wm.size")"
+  elif [ "$2" = reset ]; then rm -f "$D/wm.size"; else echo "$2" > "$D/wm.size"; fi
+elif [ "$1" = density ]; then
+  if [ -z "$2" ]; then echo "Physical density: 420"; [ -f "$D/wm.density" ] && echo "Override density: $(cat "$D/wm.density")"
+  elif [ "$2" = reset ]; then rm -f "$D/wm.density"; else echo "$2" > "$D/wm.density"; fi
+fi
+true

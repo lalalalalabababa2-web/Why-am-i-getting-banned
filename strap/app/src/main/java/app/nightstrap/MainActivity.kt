@@ -186,6 +186,8 @@ class MainActivity : AppCompatActivity() {
             if (!Shiz.granted() && Adb.paired(this) && !Adb.connected()) {
                 if (Adb.connect(this)) runOnUiThread { refreshAll() }
             }
+            // Changes a killed overlay left behind; while it runs, it owns them.
+            if (!OverlayService.running) PlayAutomations(this).recover(Writer.resolve(prefs))
             Writer.ensureApplied(this, prefs)
         }) { r ->
             r.getOrNull()?.let { toast(it); refreshAll() }

@@ -1,0 +1,2 @@
+[ "$1" = debug.egl.force_msaa ] && cat "$MOCK_STATE/prop.msaa" 2>/dev/null
+true

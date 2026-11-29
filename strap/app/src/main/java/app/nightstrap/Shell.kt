@@ -243,7 +243,18 @@ object Writer {
             if (privileged(m)) "; echo; echo '--- Roblox folder'; ls -lZ $DATA 2>&1" else "",
     )
 
-    fun forceStop(m: Method): Exec = exec(m, "am force-stop ${Roblox.PKG}")
+    /** When Nightstrap last closed Roblox itself, so that isn't taken for a crash. */
+    @Volatile var lastForceStop = 0L
+        private set
+
+    fun noteForceStop() {
+        lastForceStop = System.currentTimeMillis()
+    }
+
+    fun forceStop(m: Method): Exec {
+        noteForceStop()
+        return exec(m, "am force-stop ${Roblox.PKG}")
+    }
 
     /**
      * Puts the last applied flags back if the file is gone or different, or (with root) Roblox

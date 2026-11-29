@@ -1,0 +1,2 @@
+[ "$1" = thermalservice ] && echo "IsStatusOverride: true"
+true

@@ -479,6 +479,233 @@ class NightstrapTest {
         }
     }
 
+    /** Runs [script] under mksh with the mock Android tools in test resources; null when mksh isn't installed. */
+    private fun mksh(script: String, state: File): String? {
+        val sh = listOf("/usr/bin/mksh", "/bin/mksh", "/system/bin/sh").firstOrNull { File(it).canExecute() } ?: return null
+        val bin = java.nio.file.Files.createTempDirectory("mockbin").toFile()
+        for (tool in listOf("settings", "wm", "cmd", "getprop", "dumpsys", "id", "logcat", "pidof")) {
+            val body = javaClass.classLoader!!.getResource("mock/$tool").readText()
+            File(bin, tool).apply { writeText("#!$sh\n$body"); setExecutable(true) }
+        }
+        val pb = ProcessBuilder(sh, "-c", script).redirectErrorStream(true)
+        pb.environment()["PATH"] = bin.absolutePath + ":" + System.getenv("PATH")
+        pb.environment()["MOCK_STATE"] = state.absolutePath
+        val p = pb.start()
+        val out = p.inputStream.bufferedReader().readText()
+        p.waitFor()
+        return out
+    }
+
+    private fun stateOf(dir: File) = dir.listFiles()!!.associate { it.name to it.readText().trim() }
+
+    private fun sampleSnapshot() = Perf.Snapshot.parse(
+        """
+        system.screen_off_timeout=30000
+        system.min_refresh_rate=60.0
+        system.screen_brightness_mode=1
+        global.window_animation_scale=0.0
+        global.transition_animation_scale=0.0
+        global.animator_duration_scale=0.0
+        global.low_power=1
+        global.private_dns_mode=hostname
+        global.private_dns_specifier=dns.google
+        global.cached_apps_freezer=disabled
+        secure.accessibility_display_daltonizer_enabled=1
+        secure.accessibility_display_daltonizer=13
+        wm.size.physical=1080x2400
+        wm.size.override=756x1680
+        wm.density.physical=420
+        wm.density.override=294
+        prop.msaa=true
+        thermal.override=IsStatusOverride: true
+        id=2000
+        cpu.gov=schedutil
+        cpu.govs=schedutil performance powersave bad;name
+        """.trimIndent(),
+    )
+
+    @Test
+    fun snapshotReadsThePhone() {
+        val s = sampleSnapshot()
+        assertEquals(Perf.Resolution(1080, 2400), s.physicalSize)
+        assertEquals(70, s.scale)
+        assertEquals(100, s.zoom)
+        assertTrue(s.animationsOff)
+        assertTrue(s.batterySaver)
+        assertTrue(!s.freezer)
+        assertTrue(s.msaa)
+        assertTrue(s.thermalOverride)
+        assertTrue(!s.root)
+        assertEquals(13, s.daltonizer)
+        assertEquals(3, Perf.dnsIndex(s))
+        assertEquals(listOf("schedutil", "performance", "powersave"), s.governors)
+        assertNull(Perf.pinnedRate(s))
+        // Render resolution scales size and density together, to even pixel counts.
+        assertEquals("wm size 864x1920 && wm density 336", Perf.scaleCommand(s, 80))
+        assertEquals("wm size reset; wm density reset", Perf.scaleCommand(s, 100))
+        assertEquals("wm size 756x1680; wm density 294", Perf.undoScaleCommand(s))
+        assertEquals("wm density 235", Perf.zoomCommand(s, 80))
+        assertTrue(Perf.sfOk("Result: Parcel(NULL)"))
+        assertTrue(!Perf.sfOk("Result: Parcel(ffffffb5 '....')"))
+        assertTrue(!Perf.sfOk("service: not found"))
+    }
+
+    /** The real snapshot script against mock tools, then every automation applied and undone: the phone ends as it began. */
+    @Test
+    fun automationsUndoExactly() {
+        val state = java.nio.file.Files.createTempDirectory("phone").toFile()
+        val start = mapOf(
+            "system.screen_off_timeout" to "30000", "system.min_refresh_rate" to "60.0",
+            "global.window_animation_scale" to "1.0", "global.transition_animation_scale" to "1.0",
+            "global.low_power" to "1", "global.heads_up_notifications_enabled" to "1",
+            "global.wifi_scan_always_enabled" to "1", "global.ble_scan_always_enabled" to "0",
+            "global.zen_mode" to "0", "global.private_dns_mode" to "opportunistic",
+        )
+        start.forEach { (k, v) -> File(state, k).writeText("$v\n") }
+        val snapOut = mksh(Perf.SNAPSHOT, state)
+        org.junit.Assume.assumeTrue("mksh not installed", snapOut != null)
+        val s = Perf.Snapshot.parse(snapOut!!)
+        assertEquals("30000", s["system.screen_off_timeout"])
+        assertEquals(Perf.Resolution(1080, 2400), s.physicalSize)
+        assertNull(s.overrideSize)
+        assertEquals(420, s.physicalDensity)
+        assertEquals(100, s.scale)
+        assertTrue(s.batterySaver)
+        assertTrue(s.thermalOverride)
+        assertEquals("2000", s["id"])
+
+        val o = OverlaySettings(ApplicationProvider.getApplicationContext()).apply {
+            dnd = true; maxRefresh = true; disableAnimations = true; performanceMode = true
+            lowerResolution = 70; keepScreenOn = true; blockHeadsUp = true; noScans = true; boostPriority = true
+        }
+        val plan = PlayAutomations.plan(o, s, 120f, root = false)
+        assertEquals(8, plan.size) // no priority boost without root
+        mksh(plan.joinToString("\n") { it.second }, state)
+        val during = stateOf(state)
+        assertEquals(Int.MAX_VALUE.toString(), during["system.screen_off_timeout"])
+        assertEquals("0", during["global.animator_duration_scale"])
+        assertEquals("0", during["global.low_power"])
+        assertEquals("756x1680", during["wm.size"])
+        assertEquals("294", during["wm.density"])
+        assertEquals("120.0", during["system.peak_refresh_rate"])
+        assertEquals("1", during["global.zen_mode"])
+        // Undo newest first, as PlayAutomations does.
+        mksh(plan.reversed().joinToString("\n") { it.third }, state)
+        assertEquals(start, stateOf(state))
+
+        // Already in the wanted state: nothing to do, nothing to undo.
+        val again = Perf.Snapshot.parse(mksh(Perf.SNAPSHOT, state)!!)
+        o.performanceMode = true
+        File(state, "global.low_power").writeText("0\n")
+        assertTrue(PlayAutomations.plan(o, Perf.Snapshot.parse(mksh(Perf.SNAPSHOT, state)!!), 120f, false).none { it.first == "battery saver off" })
+        assertTrue(again.values.isNotEmpty())
+    }
+
+    @Test
+    fun crashReportAndScripts() {
+        val state = java.nio.file.Files.createTempDirectory("phone").toFile()
+        val none = mksh(Perf.CRASHES, state)
+        org.junit.Assume.assumeTrue("mksh not installed", none != null)
+        assertEquals("No crashes, freezes or kills of Roblox in the system log.", none!!.trim())
+        File(state.absolutePath + ".events").writeText(
+            "11-29 05:10:01.000 I/am_kill ( 1234): [0,8812,com.roblox.client,900,excessive cpu]\n" +
+                "11-29 05:10:02.000 I/am_kill ( 1234): [0,9000,com.other.app,900,empty]\n",
+        )
+        val some = mksh(Perf.CRASHES, state)!!
+        assertTrue(some.contains("excessive cpu"))
+        assertTrue(!some.contains("com.other.app"))
+        assertTrue(mksh(Perf.boostScript(), state)!!.contains("@none"))
+        // Through the built-in ADB wrapper too: the exit-code marker must survive every script.
+        for (script in listOf(Perf.boostScript(), Perf.SNAPSHOT, Perf.CRASHES, Perf.freeRamScript(), GameSettings.FIND)) {
+            val e = Adb.unwrap(mksh(Adb.wrap(script, null), state)!!)
+            assertEquals(script.take(40), 0, e.code)
+        }
+    }
+
+    @Test
+    fun thermalReadsNicely() {
+        val t = Perf.formatThermal(
+            """
+            @Z cpu-0-0-usr 45200
+            @Z battery 31000
+            @Z bogus 0
+            @H Thermal Status: 1
+            @H Temperature{mValue=44.5, mType=0, mName=CPU0, mStatus=1}
+            """.trimIndent(),
+        )
+        assertTrue(t, t.startsWith("Android's thermal status: light"))
+        assertTrue(t, t.contains("CPU0") && t.contains("44.5 °C"))
+        assertTrue(t, t.contains("cpu-0-0-usr") && t.contains("45.2 °C"))
+        assertTrue(t, !t.contains("bogus"))
+    }
+
+    @Test
+    fun gameSettingsEditInPlace() {
+        val xml = """
+            <roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" version="4">
+            	<External>null</External>
+            	<Item class="UserGameSettings" referent="RBX0">
+            		<Properties>
+            			<bool name="AllTutorialsDisabled">false</bool>
+            			<int name="FramerateCap">-1</int>
+            			<float name="MasterVolume">0.8</float>
+            			<token name="SavedQualityLevel">3</token>
+            			<string name="StartScreenPosition">a &amp; b</string>
+            			<Vector2 name="MouseSensitivityFirstPerson"><X>1</X><Y>1</Y></Vector2>
+            		</Properties>
+            	</Item>
+            </roblox>
+        """.trimIndent()
+        val props = GameSettings.parse(xml)
+        assertEquals(listOf("AllTutorialsDisabled", "FramerateCap", "MasterVolume", "SavedQualityLevel", "StartScreenPosition"), props.map { it.name })
+        assertEquals("a & b", props.last().value)
+        val q = GameSettings.set(xml, "SavedQualityLevel", "10")
+        assertEquals("10", GameSettings.parse(q).first { it.name == "SavedQualityLevel" }.value)
+        assertEquals(xml.replace(">3</token>", ">10</token>"), q)
+        val sTxt = GameSettings.set(xml, "StartScreenPosition", "x<y")
+        assertTrue(sTxt.contains(">x&lt;y</string>"))
+        assertEquals(xml, GameSettings.set(xml, "NoSuchThing", "1"))
+        assertTrue(GameSettings.valid("token", "10"))
+        assertTrue(!GameSettings.valid("int", "ten"))
+        assertTrue(!GameSettings.valid("bool", "yes"))
+        assertTrue(GameSettings.valid("float", "0.25"))
+        assertTrue(GameSettings.FIND.contains("GlobalBasicSettings_*.xml"))
+    }
+
+    /** The Roblox tab's phone controls filled from a snapshot, drawn full length. */
+    @Test
+    fun robloxTabWithAccessDraws() {
+        val a = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val page = RobloxPage(a)
+        page.showSnapshot(Method.SHIZUKU, sampleSnapshot())
+        page.showGameSettings(
+            "/data/data/com.roblox.client/files/appData/LocalStorage/GlobalBasicSettings_13.xml",
+            "<roblox version=\"4\"><Item class=\"UserGameSettings\"><Properties>" +
+                "<int name=\"FramerateCap\">-1</int><float name=\"MasterVolume\">0.5</float>" +
+                "<token name=\"SavedQualityLevel\">7</token><bool name=\"ReducedMotion\">false</bool>" +
+                "</Properties></Item></roblox>",
+        )
+        val content = (page.view as ScrollView).getChildAt(0)
+        val w = 1233
+        content.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        content.layout(0, 0, w, content.measuredHeight)
+        val b = Bitmap.createBitmap(w, content.measuredHeight, Bitmap.Config.ARGB_8888)
+        Canvas(b).apply { drawColor(C.bg); content.draw(this) }
+        save(b, File(File("build/screens").apply { mkdirs() }, "roblox-access.png"))
+        fun texts(v: View): List<String> = when (v) {
+            is android.widget.TextView -> listOf(v.text.toString())
+            is ViewGroup -> (0 until v.childCount).flatMap { texts(v.getChildAt(it)) }
+            else -> emptyList()
+        }
+        val all = texts(content)
+        assertTrue(all.none { it.startsWith("Couldn't show this") })
+        assertTrue("Screen 756 × 1680" in all)
+        assertTrue("Graphics quality" in all && "Current: -1" in all && "4 values in the file" in all)
+        // Without root the governor chips stay hidden and a "needs root" row stands in.
+        assertTrue("schedutil" !in all)
+        assertTrue(all.any { it.startsWith("Priority boost") })
+    }
+
     private fun draw(v: View, w: Int, h: Int): Bitmap {
         val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         v.draw(Canvas(b))

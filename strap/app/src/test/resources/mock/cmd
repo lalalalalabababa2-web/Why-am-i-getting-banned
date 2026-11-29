@@ -1,0 +1,7 @@
+D="$MOCK_STATE"
+echo "$*" >> "$D.log"
+case "$1 $2" in
+  "power set-mode") printf '%s\n' "$3" > "$D/global.low_power" ;;
+  "notification set_dnd") if [ "$3" = off ]; then echo 0 > "$D/global.zen_mode"; else echo 1 > "$D/global.zen_mode"; fi ;;
+esac
+true

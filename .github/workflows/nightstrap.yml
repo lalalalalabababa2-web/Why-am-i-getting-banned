@@ -36,6 +36,10 @@ jobs:
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" --install "platforms;android-37.2" > /dev/null
 
+      # Android's shell, so the generated scripts run against mock Android tools in the tests.
+      - name: mksh
+        run: sudo apt-get install -y -qq mksh > /dev/null
+
       # Robolectric: link parsing, the flag file, and every tab started and drawn on the JVM.
       - name: Tests
         run: ci/gradle.sh -p strap :app:testDebugUnitTest
@@ -73,7 +77,7 @@ jobs:
 
           A Roblox flag manager and launcher for Android. Install: open Nightstrap.apk on the phone and allow installs from your browser when Android asks. Each new build installs over the last one.
 
-          Writes flags with Shizuku (no root) or root; see strap/README.md for setup.
+          No root needed: it pairs with Android's own Wireless debugging (Shizuku and root work too); see strap/README.md for setup.
           EOF
           gh release delete nightstrap-latest --cleanup-tag --yes 2>/dev/null || true
           gh release create nightstrap-latest Nightstrap.apk --target "$GITHUB_SHA" --title "Nightstrap $VERSION" --notes-file notes.md --latest=false

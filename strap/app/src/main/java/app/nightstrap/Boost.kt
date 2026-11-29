@@ -1,8 +1,6 @@
 package app.nightstrap
 
 import android.content.Context
-import android.hardware.display.DisplayManager
-import android.view.Display
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -60,16 +58,94 @@ object GameMode {
     fun status(m: Method): Exec = Writer.exec(m, "cmd game list-modes ${Roblox.PKG} 2>&1; cmd game list-configs ${Roblox.PKG} 2>&1 | head -n 20")
 }
 
-/** Things done for you while Roblox is in front, undone when it leaves. Needs Shizuku or root. */
+/**
+ * Things done for you while Roblox is in front, undone when it leaves. Each change's undo is saved
+ * before the change is made, so if Nightstrap is killed mid-game the phone is put back the next
+ * time it starts ([recover]), instead of staying on "screen never off" or a lowered resolution.
+ */
 class PlayAutomations(private val ctx: Context) {
     private val o = OverlaySettings(ctx)
-    private var restore = ArrayList<String>()
+    private val store = ctx.getSharedPreferences("automations", Context.MODE_PRIVATE)
+
+    companion object {
+        private val LOCK = Any()
+
+        private fun quote(v: String) = "'" + v.replace("'", "'\\''") + "'"
+
+        private fun restoreSetting(ns: String, key: String, old: String?) =
+            if (old.isNullOrEmpty() || old == "null") "settings delete $ns $key" else "settings put $ns $key ${quote(old)}"
+
+        /** The changes for [o] against the phone as [s] has it: (what's done, apply, undo). */
+        internal fun plan(o: OverlaySettings, s: Perf.Snapshot, maxHz: Float, root: Boolean): List<Triple<String, String, String>> {
+            val out = ArrayList<Triple<String, String, String>>()
+            if (o.dnd) {
+                val zen = s["global.zen_mode"]
+                if (zen == null || zen == "0") out += Triple("Do Not Disturb on", "cmd notification set_dnd priority", "cmd notification set_dnd off")
+            }
+            if (o.maxRefresh && maxHz > 60f) {
+                val v = "%.1f".format(java.util.Locale.US, maxHz)
+                out += Triple(
+                    "${maxHz.toInt()} Hz locked",
+                    "settings put system peak_refresh_rate $v && settings put system min_refresh_rate $v",
+                    restoreSetting("system", "peak_refresh_rate", s["system.peak_refresh_rate"]) + "; " +
+                        restoreSetting("system", "min_refresh_rate", s["system.min_refresh_rate"]),
+                )
+            }
+            if (o.disableAnimations && !s.animationsOff) {
+                val keys = listOf("window_animation_scale", "transition_animation_scale", "animator_duration_scale")
+                out += Triple(
+                    "animations off",
+                    keys.joinToString(" && ") { "settings put global $it 0" },
+                    keys.joinToString("; ") { restoreSetting("global", it, s["global.$it"]) },
+                )
+            }
+            if (o.performanceMode && s.batterySaver) {
+                out += Triple("battery saver off", "cmd power set-mode 0 2>/dev/null || settings put global low_power 0", "cmd power set-mode 1 2>/dev/null || settings put global low_power 1")
+            }
+            if (o.lowerResolution in 30..95 && s.scale == 100) {
+                Perf.scaleCommand(s, o.lowerResolution)?.let { out += Triple("${o.lowerResolution}% resolution", it, Perf.undoScaleCommand(s)) }
+            }
+            if (o.keepScreenOn && s.int("system.screen_off_timeout") != Int.MAX_VALUE) {
+                out += Triple("screen stays on", "settings put system screen_off_timeout ${Int.MAX_VALUE}", restoreSetting("system", "screen_off_timeout", s["system.screen_off_timeout"]))
+            }
+            if (o.blockHeadsUp && s.headsUp) {
+                out += Triple("pop-ups off", "settings put global heads_up_notifications_enabled 0", restoreSetting("global", "heads_up_notifications_enabled", s["global.heads_up_notifications_enabled"]))
+            }
+            if (o.noScans && (s.wifiScans || s.bleScans)) {
+                out += Triple(
+                    "background scans off",
+                    "settings put global wifi_scan_always_enabled 0 && settings put global ble_scan_always_enabled 0",
+                    restoreSetting("global", "wifi_scan_always_enabled", s["global.wifi_scan_always_enabled"]) + "; " +
+                        restoreSetting("global", "ble_scan_always_enabled", s["global.ble_scan_always_enabled"]),
+                )
+            }
+            if (o.boostPriority && root) out += Triple("priority boosted", Perf.boostScript(), "true")
+            return out
+        }
+    }
+
+    private var pending: List<String>
+        get() = store.getString("restore", "")!!.split("\n@@\n").filter { it.isNotBlank() }
+        set(v) {
+            store.edit().putString("restore", v.joinToString("\n@@\n")).commit()
+        }
+
+    /** Undoes what a run that never ended left behind. Blocking. */
+    fun recover(m: Method) = synchronized(LOCK) { if (m != Method.MANUAL) runRestore(m) }
+
+    private fun runRestore(m: Method) {
+        val p = pending
+        if (p.isEmpty()) return
+        // Newest change first, so the oldest saved value is the one that sticks.
+        val r = Writer.exec(m, p.reversed().joinToString("; ") + "; echo @restored")
+        if (r.out.contains("@restored")) pending = emptyList()
+    }
 
     /** Blocking. */
-    fun begin(m: Method): String? {
+    fun begin(m: Method): String? = synchronized(LOCK) {
         if (m == Method.MANUAL) return null
+        runRestore(m)
         val done = ArrayList<String>()
-        restore.clear()
         if (o.killBackground) {
             val before = freeMb()
             Writer.exec(m, "am kill-all")
@@ -77,98 +153,24 @@ class PlayAutomations(private val ctx: Context) {
             val gained = freeMb() - before
             done += if (gained > 50) "freed $gained MB" else "cleared background apps"
         }
-        if (o.dnd) {
-            val zen = Writer.exec(m, "settings get global zen_mode").out.trim()
-            if (zen == "0" || zen == "null" || zen.isEmpty()) {
-                if (Writer.exec(m, "cmd notification set_dnd priority").ok) {
-                    restore += "cmd notification set_dnd off"
-                    done += "Do Not Disturb on"
-                }
-            }
+        val s = Perf.snapshot(m) ?: return done.summary()
+        for ((what, apply, undo) in plan(o, s, Perf.maxRefreshRate(ctx), Writer.privileged(m))) {
+            pending = pending + undo
+            if (Writer.exec(m, apply).ok) done += what else pending = pending.dropLast(1)
         }
-        if (o.maxRefresh) {
-            val max = maxRefresh()
-            if (max > 60f) {
-                val peak = Writer.exec(m, "settings get system peak_refresh_rate").out.trim()
-                val min = Writer.exec(m, "settings get system min_refresh_rate").out.trim()
-                val v = "%.1f".format(java.util.Locale.US, max)
-                if (Writer.exec(m, "settings put system peak_refresh_rate $v && settings put system min_refresh_rate $v").ok) {
-                    restore += back("peak_refresh_rate", peak)
-                    restore += back("min_refresh_rate", min)
-                    done += "${max.toInt()} Hz locked"
-                }
-            }
-        }
-        if (o.disableAnimations) {
-            val wa = Writer.exec(m, "settings get global window_animation_scale").out.trim()
-            val ta = Writer.exec(m, "settings get global transition_animation_scale").out.trim()
-            val aa = Writer.exec(m, "settings get global animator_duration_scale").out.trim()
-            if (Writer.exec(m, "settings put global window_animation_scale 0 && settings put global transition_animation_scale 0 && settings put global animator_duration_scale 0").ok) {
-                restore += backGlobal("window_animation_scale", wa)
-                restore += backGlobal("transition_animation_scale", ta)
-                restore += backGlobal("animator_duration_scale", aa)
-                done += "animations off"
-            }
-        }
-        if (o.boostPriority) {
-            Perf.boostProcess(m).let { if (it.ok) done += "process boosted" }
-        }
-        if (o.performanceMode) {
-            val low = Writer.exec(m, "settings get global low_power").out.trim()
-            if (low != "0") {
-                if (Writer.exec(m, "settings put global low_power 0").ok) {
-                    restore += backGlobal("low_power", low)
-                    done += "performance mode"
-                }
-            }
-        }
-        if (o.lowerResolution in 30..90) {
-            val phys = Perf.physicalResolution(m)
-            if (phys != null) {
-                val scale = o.lowerResolution / 100f
-                val newW = (phys.width * scale).toInt()
-                val newH = (phys.height * scale).toInt()
-                if (Perf.setResolution(m, newW, newH).ok) {
-                    restore += "wm size reset"
-                    done += "${o.lowerResolution}% resolution"
-                }
-            }
-        }
-        if (o.keepScreenOn) {
-            val old = Writer.exec(m, "settings get system screen_off_timeout").out.trim()
-            if (Writer.exec(m, "settings put system screen_off_timeout 2147483647").ok) {
-                restore += backSystem("screen_off_timeout", old)
-                done += "screen stays on"
-            }
-        }
-        return done.takeIf { it.isNotEmpty() }?.joinToString(", ")?.replaceFirstChar { it.uppercase() }
+        done.summary()
     }
 
     /** Blocking. */
-    fun end(m: Method) {
-        if (m == Method.MANUAL || restore.isEmpty()) return
-        Writer.exec(m, restore.joinToString("; "))
-        restore.clear()
-    }
+    fun end(m: Method) = synchronized(LOCK) { if (m != Method.MANUAL) runRestore(m) }
 
-    private fun back(key: String, old: String) =
-        if (old.isEmpty() || old == "null") "settings delete system $key" else "settings put system $key $old"
-
-    private fun backGlobal(key: String, old: String) =
-        if (old.isEmpty() || old == "null") "settings delete global $key" else "settings put global $key $old"
-
-    private fun backSystem(key: String, old: String) =
-        if (old.isEmpty() || old == "null") "settings delete system $key" else "settings put system $key $old"
+    private fun List<String>.summary() = takeIf { it.isNotEmpty() }?.joinToString(", ")?.replaceFirstChar { it.uppercase() }
 
     private fun freeMb(): Int {
         val am = ctx.getSystemService(android.app.ActivityManager::class.java)
         val mi = android.app.ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
         return (mi.availMem / 1048576).toInt()
     }
-
-    private fun maxRefresh(): Float = runCatching {
-        ctx.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY).supportedModes.maxOf { it.refreshRate }
-    }.getOrDefault(60f)
 }
 
 /** One automatic comparison: each setup applied in turn, Roblox relaunched into a game, FPS measured. */

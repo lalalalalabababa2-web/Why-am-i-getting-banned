@@ -1,0 +1,8 @@
+D="$MOCK_STATE"
+case "$1" in
+  get) if [ -f "$D/$2.$3" ]; then cat "$D/$2.$3"; else echo null; fi ;;
+  put) printf '%s\n' "$4" > "$D/$2.$3" ;;
+  delete) rm -f "$D/$2.$3" ;;
+  list) for f in "$D/$2".*; do [ -f "$f" ] || continue; k=${f##*/}; echo "${k#"$2".}=$(cat "$f")"; done ;;
+esac
+true
