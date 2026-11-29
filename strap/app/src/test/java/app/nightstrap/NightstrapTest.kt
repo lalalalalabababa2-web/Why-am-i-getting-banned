@@ -61,6 +61,94 @@ class NightstrapTest {
         assertEquals("hi", store["FStringX"])
     }
 
+    @Test
+    fun fpsFromFrameTimes() {
+        val m = FpsMath()
+        // First reading only sets the baseline.
+        val first = (1..60).map { it * 16_666_667L }
+        assertEquals(null, m.update("SurfaceView[x](BLAST)#1", first, 100.0).first)
+        // One second later, 60 more frames at 60 fps.
+        val second = (61..120).map { it * 16_666_667L }
+        val (fps, usable) = m.update("SurfaceView[x](BLAST)#1", first + second, 101.0)
+        assertTrue(usable)
+        assertEquals(60f, fps!!, 0.5f)
+        // All-zero history (the surface isn't reporting) is "unusable", not 0 fps.
+        assertEquals(false, m.update("SurfaceView[x](BLAST)#1", List(127) { 0L }, 102.0).second)
+    }
+
+    @Test
+    fun thermalParses() {
+        val (cpu, gpu, skin) = StatsSampler.parseThermal(listOf(
+            "@H \tTemperature{mValue=41.5, mType=0, mName=BIG, mStatus=0}",
+            "@H \tTemperature{mValue=47.25, mType=0, mName=MID, mStatus=0}",
+            "@H \tTemperature{mValue=39.0, mType=1, mName=G3D, mStatus=0}",
+            "@H \tTemperature{mValue=33.1, mType=3, mName=skin, mStatus=0}",
+        ))
+        assertEquals(47.25f, cpu!!, 0.01f)
+        assertEquals(39.0f, gpu!!, 0.01f)
+        assertEquals(33.1f, skin!!, 0.01f)
+    }
+
+    @Test
+    fun backupRoundTrips() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        FlagStore(ctx).apply { clear(); set(F.SKY, "True") }
+        Favorites(ctx).add(Roblox.Game(1, 2, "Test Game", "Me", 5, null))
+        Prefs(ctx).theme = 1
+        val text = Backup.export(ctx)
+        FlagStore(ctx).clear()
+        Favorites(ctx).remove(1)
+        Prefs(ctx).theme = 0
+        assertTrue(Backup.import(ctx, text) > 0)
+        assertEquals("True", FlagStore(ctx)[F.SKY])
+        assertEquals("Test Game", Favorites(ctx).all().first().name)
+        assertEquals(1, Prefs(ctx).theme)
+        Prefs(ctx).theme = 0
+    }
+
+    /** The overlay panel itself, expanded and folded, with a believable reading, over a mid-gray "game". */
+    @Test
+    fun overlayPanelDraws() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val settings = OverlaySettings(ctx).apply { shown = OverlaySettings.STATS.map { it.first }.toSet(); compact = false; size = 1 }
+        val frames = List(90) { i -> if (i % 23 == 0) 34f else if (i % 11 == 0) 20f else 16.6f }
+        val s = Stats(
+            fps = 58.6f, fpsSource = "frames", low1 = 41f, frameTimes = frames, robloxOnScreen = true, robloxRunning = true,
+            cpu = 47f, robloxCpu = 31f, robloxRamMb = 1384, ramFreeMb = 2950, ramTotalMb = 7420,
+            cpuTemp = 44.5f, gpuTemp = 41.2f, batteryTemp = 36.4f, batteryPct = 71, charging = false,
+        )
+        val out = File("build/screens").apply { mkdirs() }
+        for (compact in listOf(false, true)) {
+            settings.compact = compact
+            val p = Panel(ctx, settings, {}, {}, { _, _ -> }, {})
+            p.render(s, System.currentTimeMillis() - 754_000)
+            p.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+            p.layout(0, 0, p.measuredWidth, p.measuredHeight)
+            val pad = 40
+            val b = Bitmap.createBitmap(p.measuredWidth + pad * 2, p.measuredHeight + pad * 2, Bitmap.Config.ARGB_8888)
+            val c = Canvas(b)
+            c.drawColor(0xFF5A7A4A.toInt())
+            c.translate(pad.toFloat(), pad.toFloat())
+            p.draw(c)
+            save(b, File(out, if (compact) "panel-folded.png" else "panel.png"))
+        }
+        settings.compact = false
+    }
+
+    @Test
+    fun lightThemeDraws() {
+        Prefs(ApplicationProvider.getApplicationContext()).theme = 1
+        App.applyTheme(1)
+        val a = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        assertTrue(!C.dark)
+        shadowOf(Looper.getMainLooper()).idle()
+        val root = a.window.decorView
+        save(draw(root, root.width, root.height), File(File("build/screens").apply { mkdirs() }, "light.png"))
+        Prefs(ApplicationProvider.getApplicationContext()).theme = 0
+        App.applyTheme(0)
+        C.apply(true)
+    }
+
     /** Starts the real activity and draws every tab, viewport and full length, to build/screens. */
     @Test
     fun everyTabDraws() {
@@ -70,9 +158,16 @@ class NightstrapTest {
             set(F.VULKAN, "True")
             set("FFlagSomethingNotAllowed", "True")
         }
+        Favorites(ApplicationProvider.getApplicationContext()).add(Roblox.Game(920587237, 383310974, "Adopt Me!", "Uplift Games", 250000, null))
+        Recents(ApplicationProvider.getApplicationContext()).add(606849621, "8f2c41aa-1111-2222-3333-444455556666", "Jailbreak")
+        Sessions(ApplicationProvider.getApplicationContext()).apply {
+            clear()
+            add(Session(System.currentTimeMillis() - 3_600_000, 1260, 58.4f, 41f, 44.5f, 6, "Vulkan"))
+            add(Session(System.currentTimeMillis() - 7_200_000, 900, 51.2f, 33f, 46.0f, 5, "OpenGL"))
+        }
         val a = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         val out = File("build/screens").apply { mkdirs() }
-        for ((i, name) in listOf("flags", "launch", "setup").withIndex()) {
+        for ((i, name) in listOf("flags", "launch", "overlay", "setup").withIndex()) {
             a.showTab(i)
             shadowOf(Looper.getMainLooper()).idle()
             val root = a.window.decorView

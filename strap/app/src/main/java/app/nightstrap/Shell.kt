@@ -67,19 +67,43 @@ object Shiz {
         ).apply { isAccessible = true }
     }
 
+    /** A long-running shell process (the overlay's sampler). Throws when Shizuku can't start it. */
+    fun spawn(cmd: String): Process {
+        check(granted()) { "Shizuku isn't connected" }
+        try {
+            return newProcess.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            throw e.targetException
+        }
+    }
+
     fun exec(cmd: String, stdin: ByteArray? = null, timeoutSec: Long = 30): Exec {
         if (!granted()) return Exec.fail("Shizuku isn't running, or Nightstrap isn't allowed in it yet (Setup tab).")
         return try {
-            val p = newProcess.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
-            runProcess(p, stdin, timeoutSec)
-        } catch (e: Exception) {
-            val cause = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
-            Exec.fail("Shizuku: ${cause.message ?: cause.javaClass.simpleName}")
+            runProcess(spawn(cmd), stdin, timeoutSec)
+        } catch (e: Throwable) {
+            Exec.fail("Shizuku: ${e.message ?: e.javaClass.simpleName}")
         }
+    }
+
+    /**
+     * Shizuku hands its binder over shortly after the process starts. Something launched cold (a
+     * home-screen shortcut, the tile) waits for it here, at most [timeoutMs]. Blocking.
+     */
+    fun awaitBinder(ctx: Context, timeoutMs: Long = 1500): Boolean {
+        if (running() || !installed(ctx)) return running()
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            if (running()) return true
+            Thread.sleep(50)
+        }
+        return running()
     }
 }
 
 object Root {
+    fun spawn(cmd: String): Process = ProcessBuilder("su", "-c", cmd).start()
+
     fun exec(cmd: String, stdin: ByteArray? = null, timeoutSec: Long = 30): Exec = try {
         runProcess(ProcessBuilder("su", "-c", cmd).start(), stdin, timeoutSec)
     } catch (e: Exception) {
@@ -112,17 +136,44 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("restartBeforeJoin", false)
         set(v) = p.edit().putBoolean("restartBeforeJoin", v).apply()
 
+    /** 0 dark, 1 light, 2 follow the system. */
+    var theme: Int
+        get() = p.getInt("theme", 0)
+        set(v) = p.edit().putInt("theme", v).apply()
+
+    /** Re-write the last applied flags when the file goes missing or Roblox updates. */
+    var keepApplied: Boolean
+        get() = p.getBoolean("keepApplied", true)
+        set(v) = p.edit().putBoolean("keepApplied", v).apply()
+
     val appliedAt: Long get() = p.getLong("appliedAt", 0)
     val appliedFingerprint: String? get() = p.getString("appliedFingerprint", null)
     val appliedRobloxVersion: Long get() = p.getLong("appliedRobloxVersion", 0)
+    /** The exact file last written, so it can be put back as it was. */
+    val appliedJson: String? get() = p.getString("appliedJson", null)
 
-    fun markApplied(fingerprint: String, robloxVersion: Long) = p.edit()
+    /** The graphics API the applied flags ask for, for comparing FPS between them. */
+    val appliedApi: String
+        get() {
+            val o = appliedJson?.let { runCatching { org.json.JSONObject(it) }.getOrNull() } ?: return "Default"
+            return when {
+                o.optString(F.VULKAN).equals("True", true) -> "Vulkan"
+                o.optString(F.OPENGL).equals("True", true) -> "OpenGL"
+                else -> "Default"
+            }
+        }
+
+    fun markApplied(fingerprint: String, robloxVersion: Long, json: String) = p.edit()
         .putLong("appliedAt", System.currentTimeMillis())
         .putString("appliedFingerprint", fingerprint)
         .putLong("appliedRobloxVersion", robloxVersion)
+        .putString("appliedJson", json)
         .apply()
 
-    fun clearApplied() = p.edit().remove("appliedAt").remove("appliedFingerprint").remove("appliedRobloxVersion").apply()
+    fun noteRobloxVersion(v: Long) = p.edit().putLong("appliedRobloxVersion", v).apply()
+
+    fun clearApplied() = p.edit().remove("appliedAt").remove("appliedFingerprint")
+        .remove("appliedRobloxVersion").remove("appliedJson").apply()
 }
 
 /**
@@ -185,6 +236,33 @@ object Writer {
     )
 
     fun forceStop(m: Method): Exec = exec(m, "am force-stop ${Roblox.PKG}")
+
+    /**
+     * Puts the last applied flags back if the file is gone or different, or (with root) Roblox
+     * updated and cleared its own folder. Blocking; returns what it did, or null if nothing.
+     */
+    fun ensureApplied(ctx: Context, prefs: Prefs): String? {
+        if (!prefs.keepApplied) return null
+        val json = prefs.appliedJson ?: return null
+        val m = resolve(prefs)
+        if (m == Method.MANUAL) return null
+        val version = Roblox.versionCode(ctx)
+        if (version == 0L) return null
+        val updated = version != prefs.appliedRobloxVersion
+        val priv = privileged(m)
+        val r = exec(m, "cat $TMP 2>/dev/null; echo @@; " + (if (priv) "cat $DATA 2>/dev/null" else "true"))
+        if (!r.out.contains("@@")) return null
+        val (tmp, data) = r.out.split("@@").let { it[0] to it.getOrElse(1) { "" } }
+        val needs = tmp.trim() != json.trim() || (priv && updated && data.trim() != json.trim())
+        if (!needs) {
+            if (updated) prefs.noteRobloxVersion(version)
+            return null
+        }
+        val w = write(m, json)
+        if (!w.ok) return null
+        prefs.markApplied(prefs.appliedFingerprint ?: "", version, json)
+        return if (updated) "Flags re-applied after the Roblox update" else "Flags re-applied"
+    }
 
     /** Roblox's settings lines from the system log, to see whether it picked the file up. */
     fun log(m: Method): Exec = exec(

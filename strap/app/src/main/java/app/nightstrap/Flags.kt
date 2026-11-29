@@ -34,6 +34,28 @@ object Allowlist {
     )
 
     operator fun contains(name: String) = name in names
+
+    /** What each allowlisted flag does, shown when you open it in the list. */
+    val about: Map<String, String> = mapOf(
+        "DFIntCSGLevelOfDetailSwitchingDistance" to "Distance (studs) at which meshes and unions drop from full detail to the next level. 0 drops them straight away; bigger keeps full detail further out.",
+        "DFIntCSGLevelOfDetailSwitchingDistanceL12" to "Distance for the second level-of-detail step. 0 = lowest detail at once.",
+        "DFIntCSGLevelOfDetailSwitchingDistanceL23" to "Distance for the third level-of-detail step. 0 = lowest detail at once.",
+        "DFIntCSGLevelOfDetailSwitchingDistanceL34" to "Distance for the last level-of-detail step. 0 = lowest detail at once.",
+        "FFlagHandleAltEnterFullscreenManually" to "PC only: how Alt+Enter switches fullscreen. Does nothing on a phone.",
+        "DFFlagTextureQualityOverrideEnabled" to "Turns on the texture quality override (DFIntTextureQualityOverride).",
+        "DFIntTextureQualityOverride" to "Texture quality from 0 (lowest) to 3 (highest). Needs DFFlagTextureQualityOverrideEnabled = True.",
+        "FIntDebugForceMSAASamples" to "Anti-aliasing samples: 1 is off, then 2, 4 or 8. More smooths edges and costs GPU time.",
+        "DFFlagDisableDPIScale" to "Renders without display scaling. On PC that means native resolution: sharper and heavier.",
+        "FFlagDebugGraphicsPreferD3D11" to "PC only: prefer Direct3D 11.",
+        "FFlagDebugSkyGray" to "Replaces the skybox with flat gray.",
+        "DFFlagDebugPauseVoxelizer" to "Stops the voxel lighting from updating. Saves GPU work; lighting stays as it was.",
+        "DFIntDebugFRMQualityLevelOverride" to "Forces the graphics level from 1 (lowest) to 21 (highest), over the in-game slider.",
+        "FIntFRMMaxGrassDistance" to "Distance (studs) where terrain grass fades out. 0 with the minimum at 0 removes grass.",
+        "FIntFRMMinGrassDistance" to "Distance (studs) where terrain grass starts fading.",
+        "FFlagDebugGraphicsPreferVulkan" to "Prefer Vulkan for rendering. Often smoother on recent phones.",
+        "FFlagDebugGraphicsPreferOpenGL" to "Prefer OpenGL ES for rendering. Can fix flicker or crashes on older GPUs.",
+        "FIntGrassMovementReducedMotionFactor" to "How much grass sways under reduced motion. 0 keeps it still.",
+    )
 }
 
 /** The flags the curated controls on the Flags tab drive. */
@@ -184,15 +206,19 @@ class FlagStore(ctx: Context) {
 object Presets {
     class Preset(val name: String, val about: String, val flags: Map<String, String>)
 
+    private val lowLod = F.LOD.associateWith { "0" }
+    // Full detail out to 10,000 studs, in rising steps so each level still comes after the last.
+    private val highLod = F.LOD.zip(listOf("2500", "5000", "7500", "10000")).toMap()
+
     val all = listOf(
         Preset(
-            "Potato",
-            "Everything at the bottom: lowest graphics level and textures, no MSAA, no grass, meshes at their lowest detail, frozen lighting, gray sky.",
+            "Lowest possible",
+            "Every allowlisted flag at its cheapest: graphics level 1, lowest textures, no MSAA, no grass, meshes at their lowest detail from the first stud, frozen lighting, gray sky.",
             mapOf(
                 F.MSAA to "1", F.QUALITY to "1", F.TEX_ON to "True", F.TEX to "0",
                 F.GRASS_MIN to "0", F.GRASS_MAX to "0", F.GRASS_MOTION to "0",
                 F.VOXEL to "True", F.SKY to "True",
-            ) + F.LOD.associateWith { "0" },
+            ) + lowLod,
         ),
         Preset(
             "Smooth",
@@ -207,9 +233,43 @@ object Presets {
             "For a phone with headroom: graphics level 21, highest textures, 4x MSAA.",
             mapOf(F.MSAA to "4", F.QUALITY to "21", F.TEX_ON to "True", F.TEX to "3"),
         ),
+        Preset(
+            "Highest possible",
+            "Every allowlisted flag at its best: graphics level 21, highest textures, 8x MSAA, no display scaling (full resolution), full mesh detail out to 10,000 studs. Expect heat.",
+            mapOf(
+                F.MSAA to "8", F.QUALITY to "21", F.TEX_ON to "True", F.TEX to "3", F.DPI to "True",
+            ) + highLod,
+        ),
         Preset("Defaults", "Clears every allowlisted flag, so Roblox decides.", emptyMap()),
     )
 
     fun apply(store: FlagStore, p: Preset) =
         store.setAll(Allowlist.names.associateWith<String, String?> { null } + p.flags)
+}
+
+/** Named flag sets you can switch between. */
+class Profiles(ctx: Context) {
+    private val prefs = ctx.getSharedPreferences("profiles", Context.MODE_PRIVATE)
+
+    private fun map(): JSONObject = runCatching { JSONObject(prefs.getString("map", "{}")!!) }.getOrDefault(JSONObject())
+
+    fun names(): List<String> = map().keys().asSequence().toList().sortedBy { it.lowercase() }
+
+    fun get(name: String): String? = map().optString(name).ifBlank { null }
+
+    fun save(name: String, json: String) {
+        val m = map().put(name, json)
+        prefs.edit().putString("map", m.toString()).putString("active", name).apply()
+    }
+
+    fun delete(name: String) {
+        val m = map().apply { remove(name) }
+        val e = prefs.edit().putString("map", m.toString())
+        if (active == name) e.remove("active")
+        e.apply()
+    }
+
+    var active: String?
+        get() = prefs.getString("active", null)?.takeIf { get(it) != null }
+        set(v) = prefs.edit().putString("active", v).apply()
 }

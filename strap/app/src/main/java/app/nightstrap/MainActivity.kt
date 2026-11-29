@@ -1,10 +1,15 @@
 package app.nightstrap
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -13,11 +18,15 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import rikka.shizuku.Shizuku
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.concurrent.thread
 
 interface Page {
@@ -37,13 +46,23 @@ class MainActivity : AppCompatActivity() {
     private val tabs = ArrayList<Pair<ImageView, TextView>>()
     private lateinit var pages: List<Page>
     private var current = 0
+    private var startOverlayWhenAllowed = false
 
     private val binderReceived = Shizuku.OnBinderReceivedListener { runOnUiThread { refreshAll() } }
     private val binderDead = Shizuku.OnBinderDeadListener { runOnUiThread { refreshAll() } }
     private val permissionResult = Shizuku.OnRequestPermissionResultListener { _, _ -> runOnUiThread { refreshAll() } }
 
+    private val exportLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) writeBackup(uri)
+    }
+    private val importLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) readBackup(uri)
+    }
+    private val notificationLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { refreshAll() }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        C.apply((resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_NO)
         enableEdgeToEdge()
         ui = Ui(this)
         store = FlagStore(this)
@@ -58,25 +77,23 @@ class MainActivity : AppCompatActivity() {
         val header = ui.hbox().apply { setPadding(ui.dp(20), ui.dp(14), ui.dp(16), ui.dp(8)) }
         val titles = ui.vbox()
         titles.addView(ui.text("Nightstrap", 22f, C.text, bold = true))
-        titles.addView(ui.caption("Roblox flags and launcher for Android"))
+        titles.addView(ui.caption("Roblox flags, launcher and overlay for Android"))
         header.addView(titles, LinearLayout.LayoutParams(0, WRAP, 1f))
         modePill = ui.badge("", C.text3)
-        modePill.setOnClickListener { showTab(2) }
+        modePill.setOnClickListener { showTab(3) }
         header.addView(modePill)
         root.addView(header)
 
         content = FrameLayout(this)
         root.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
-        tabBar = ui.hbox().apply {
-            setBackgroundColor(C.surface)
-            setPadding(0, ui.dp(6), 0, ui.dp(6))
-        }
+        tabBar = ui.hbox().apply { setBackgroundColor(C.surface) }
         listOf(
-            Triple("Flags", R.drawable.ic_tab_flags, 0),
-            Triple("Launch", R.drawable.ic_tab_launch, 1),
-            Triple("Setup", R.drawable.ic_tab_setup, 2),
-        ).forEach { (label, icon, index) ->
+            "Flags" to R.drawable.ic_tab_flags,
+            "Launch" to R.drawable.ic_tab_launch,
+            "Overlay" to R.drawable.ic_tab_overlay,
+            "Setup" to R.drawable.ic_tab_setup,
+        ).forEachIndexed { index, (label, icon) ->
             val tab = ui.vbox().apply {
                 gravity = Gravity.CENTER
                 background = ui.pressable(0x00000000, 14f)
@@ -104,13 +121,19 @@ class MainActivity : AppCompatActivity() {
             WindowInsetsCompat.CONSUMED
         }
 
-        pages = listOf(FlagsPage(this), LaunchPage(this), SetupPage(this))
+        pages = listOf(FlagsPage(this), LaunchPage(this), OverlayPage(this), SetupPage(this))
 
         Shizuku.addBinderReceivedListenerSticky(binderReceived)
         Shizuku.addBinderDeadListener(binderDead)
         Shizuku.addRequestPermissionResultListener(permissionResult)
 
-        showTab(savedInstanceState?.getInt("tab") ?: 0)
+        showTab(savedInstanceState?.getInt("tab") ?: intent.getIntExtra("tab", 0))
+        Shortcuts.update(this)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.hasExtra("tab")) showTab(intent.getIntExtra("tab", 0))
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -121,6 +144,14 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshAll()
+        if (startOverlayWhenAllowed && Settings.canDrawOverlays(this)) {
+            startOverlayWhenAllowed = false
+            startOverlay()
+        }
+        // Keep flags applied: puts the file back if it went missing or Roblox updated.
+        background({ Shiz.awaitBinder(this, 800); Writer.ensureApplied(this, prefs) }) { r ->
+            r.getOrNull()?.let { toast(it); refreshAll() }
+        }
     }
 
     override fun onDestroy() {
@@ -131,13 +162,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun showTab(i: Int) {
-        current = i
+        current = i.coerceIn(0, pages.size - 1)
         content.removeAllViews()
-        val page = pages[i]
+        val page = pages[current]
         (page.view.parent as? FrameLayout)?.removeView(page.view)
         content.addView(page.view, FrameLayout.LayoutParams(MATCH, MATCH))
         tabs.forEachIndexed { n, (img, txt) ->
-            val c = if (n == i) C.accent else C.text3
+            val c = if (n == current) C.accent else C.text3
             img.imageTintList = ColorStateList.valueOf(c)
             txt.setTextColor(c)
         }
@@ -213,7 +244,7 @@ class MainActivity : AppCompatActivity() {
         }) { r ->
             val w = r.getOrElse { Exec.fail(it.message ?: it.javaClass.simpleName) }
             if (w.ok) {
-                prefs.markApplied(store.fingerprint(), Roblox.versionCode(this))
+                prefs.markApplied(store.fingerprint(), Roblox.versionCode(this), json)
                 if (restart) {
                     if (!Roblox.launch(this)) toast("Flags written, but Roblox isn't installed")
                 } else {
@@ -261,5 +292,74 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("Share JSON") { _, _ -> share(json) }
             .setNegativeButton("Close", null)
             .show()
+    }
+
+    // ---- overlay
+
+    fun toggleOverlay() {
+        if (OverlayService.running) {
+            OverlayService.stop(this)
+            content.postDelayed({ refreshAll() }, 300)
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            startOverlayWhenAllowed = true
+            requestOverlayPermission()
+            return
+        }
+        startOverlay()
+    }
+
+    private fun startOverlay() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestNotifications()
+        }
+        OverlayService.start(this)
+        content.postDelayed({ refreshAll() }, 300)
+    }
+
+    fun requestOverlayPermission() {
+        toast("Allow Nightstrap to display over other apps")
+        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+    }
+
+    fun requestNotifications() {
+        if (Build.VERSION.SDK_INT >= 33) notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    // ---- backup
+
+    fun exportBackup() {
+        val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        exportLauncher.launch("nightstrap-backup-$day.json")
+    }
+
+    fun importBackup() = importLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+
+    private fun writeBackup(uri: Uri) {
+        val text = Backup.export(this)
+        background({ contentResolver.openOutputStream(uri)!!.use { it.write(text.toByteArray()) } }) { r ->
+            toast(if (r.isSuccess) "Backup saved" else "Couldn't save: ${r.exceptionOrNull()?.message}")
+        }
+    }
+
+    private fun readBackup(uri: Uri) {
+        background({ contentResolver.openInputStream(uri)!!.use { it.readBytes().toString(Charsets.UTF_8) } }) { r ->
+            val text = r.getOrElse {
+                toast("Couldn't read it: ${it.message}")
+                return@background
+            }
+            dialog("Restore this backup?", "Replaces your flags, profiles, saved games, sessions and settings with the ones in the file.")
+                .setPositiveButton("Restore") { _, _ ->
+                    runCatching { Backup.import(this, text) }
+                        .onSuccess {
+                            toast("Restored $it settings")
+                            App.applyTheme(Prefs(this).theme)
+                            recreate()
+                        }
+                        .onFailure { toast("Couldn't restore: ${it.message}") }
+                }
+                .setNegativeButton("Cancel", null).show()
+        }
     }
 }

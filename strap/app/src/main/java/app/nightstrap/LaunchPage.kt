@@ -2,6 +2,7 @@ package app.nightstrap
 
 import android.text.InputType
 import android.text.TextUtils
+import android.text.format.DateUtils
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.EditText
@@ -9,19 +10,22 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import java.text.NumberFormat
 
-/** Opening Roblox, joining a game or a specific server, and saved games. */
+/** Opening Roblox, joining games and servers, the server browser, saved and recent games. */
 class LaunchPage(private val a: MainActivity) : Page {
     private val ui = a.ui
     private val list = ui.vbox(16, 8)
     override val view: View = ScrollView(a).apply { clipToPadding = false; addView(list) }
+    private val recents = Recents(a)
 
     private lateinit var robloxLine: TextView
     private lateinit var input: EditText
     private lateinit var job: EditText
     private lateinit var result: LinearLayout
     private lateinit var favBox: LinearLayout
+    private lateinit var recentBox: LinearLayout
 
     init {
         build()
@@ -34,7 +38,7 @@ class LaunchPage(private val a: MainActivity) : Page {
         robloxLine = ui.body("").apply { setPadding(0, ui.dp(4), 0, 0) }
         rc.addView(robloxLine)
         rc.addView(ui.row(
-            ui.button("Open Roblox", Ui.Kind.Primary) { if (!Roblox.launch(a)) a.toast("Roblox isn't installed") },
+            ui.button("Open Roblox", Ui.Kind.Primary) { openRoblox() },
             ui.button("Restart Roblox", Ui.Kind.Secondary) { a.restartRoblox() },
         ))
         rc.addView(ui.space(4))
@@ -61,10 +65,17 @@ class LaunchPage(private val a: MainActivity) : Page {
         result = ui.vbox()
         jc.addView(result)
 
-        val fc = ui.card(list, "Saved games")
+        val fc = ui.card(list, "Saved games", "Tap to join. Hold for servers, a home-screen shortcut, or to remove it.")
         favBox = ui.vbox()
         fc.addView(favBox)
+
+        val rcn = ui.card(list, "Recent")
+        recentBox = ui.vbox()
+        rcn.addView(recentBox)
+        rcn.addView(ui.row(ui.button("Clear recent", Ui.Kind.Ghost) { recents.clear(); renderRecents() }, topGap = 4))
+
         renderFavorites()
+        renderRecents()
     }
 
     override fun refresh() {
@@ -73,6 +84,7 @@ class LaunchPage(private val a: MainActivity) : Page {
         robloxLine.text = if (info == null) "Not installed. Get it from the Play Store first."
         else "Version ${info.versionName}"
         robloxLine.setTextColor(if (info == null) C.bad else C.text2)
+        renderRecents()
     }
 
     private fun parsed(): Roblox.Target? {
@@ -83,27 +95,32 @@ class LaunchPage(private val a: MainActivity) : Page {
 
     private fun joinInput() {
         when (val t = parsed() ?: return) {
-            is Roblox.Target.Place -> join(t.placeId, job.text.toString().trim().ifBlank { t.jobId })
-            is Roblox.Target.Link -> openLink(t)
+            is Roblox.Target.Place -> join(t.placeId, job.text.toString().trim().ifBlank { t.jobId }, null)
+            is Roblox.Target.Link -> prepared { if (!Roblox.open(a, t.uri)) a.toast("Roblox didn't take that link. Is Roblox installed?") }
         }
     }
 
-    private fun openLink(t: Roblox.Target.Link) = beforeJoin {
-        if (!Roblox.open(a, t.uri)) a.toast("Roblox didn't take that link. Is Roblox installed?")
+    private fun openRoblox() = prepared { if (!Roblox.launch(a)) a.toast("Roblox isn't installed") }
+
+    fun join(placeId: Long, jobId: String?, name: String?) = prepared {
+        if (!Joiner.open(a, placeId, jobId, name)) a.toast("Roblox didn't take the link. Is Roblox installed?")
+        else if (name.isNullOrBlank()) fillName(placeId)
     }
 
-    fun join(placeId: Long, jobId: String?) = beforeJoin {
-        if (!Roblox.open(a, Roblox.placeUri(placeId, jobId))) a.toast("Roblox didn't take the link. Is Roblox installed?")
-    }
-
-    /** Closes Roblox first when that option is on and there is a way to do it. */
-    private fun beforeJoin(go: () -> Unit) {
-        val m = a.method()
-        if (!a.prefs.restartBeforeJoin || m == Method.MANUAL) {
+    /** Flags checked (and put back if needed), Roblox closed first if asked, then [go]. */
+    private fun prepared(go: () -> Unit) {
+        a.background({ Joiner.prepare(a) }) { r ->
+            r.getOrNull()?.let { a.toast(it) }
             go()
-            return
+            renderRecents()
         }
-        a.background({ Writer.forceStop(m).also { Thread.sleep(500) } }) { go() }
+    }
+
+    /** Recents joined by bare place ID get their name once the lookup answers. */
+    private fun fillName(placeId: Long) {
+        a.background({ Roblox.lookup(placeId) }) { r ->
+            r.getOrNull()?.let { recents.setName(placeId, it.name); renderRecents() }
+        }
     }
 
     private fun lookUp() {
@@ -118,25 +135,28 @@ class LaunchPage(private val a: MainActivity) : Page {
             result.removeAllViews()
             r.onSuccess { g ->
                 result.addView(ui.space(12))
-                result.addView(gameRow(g, compact = false))
+                result.addView(gameCard(g))
             }.onFailure {
                 result.addView(ui.text("Couldn't look it up: ${it.message}", 13f, C.bad).apply { setPadding(0, ui.dp(12), 0, 0) })
             }
         }
     }
 
-    private fun gameRow(g: Roblox.Game, compact: Boolean): View {
-        val r = ui.hbox().apply { setPadding(0, ui.dp(8), 0, ui.dp(8)) }
+    private fun iconView(g: Roblox.Game, sizeDp: Int): ImageView {
         val icon = ImageView(a).apply {
             background = ui.shape(C.surface2, 12f)
             outlineProvider = ViewOutlineProvider.BACKGROUND
             clipToOutline = true
             scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = LinearLayout.LayoutParams(ui.dp(sizeDp), ui.dp(sizeDp))
         }
-        val size = ui.dp(if (compact) 48 else 60)
-        r.addView(icon, LinearLayout.LayoutParams(size, size))
         a.background({ Roblox.icon(a, g) }) { b -> b.getOrNull()?.let { icon.setImageBitmap(it) } }
+        return icon
+    }
 
+    private fun gameHeader(g: Roblox.Game, compact: Boolean): LinearLayout {
+        val r = ui.hbox().apply { setPadding(0, ui.dp(8), 0, ui.dp(8)) }
+        r.addView(iconView(g, if (compact) 48 else 60))
         val t = ui.vbox().apply { setPadding(ui.dp(12), 0, ui.dp(8), 0) }
         t.addView(ui.text(g.name.ifBlank { "Place ${g.placeId}" }, 15f, C.text, bold = true).apply {
             maxLines = 2
@@ -149,27 +169,19 @@ class LaunchPage(private val a: MainActivity) : Page {
         }.joinToString(" · ")
         t.addView(ui.caption(sub).apply { setPadding(0, ui.dp(2), 0, 0) })
         r.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f))
+        return r
+    }
 
-        if (compact) {
-            r.background = ui.pressable(0x00000000, 12f)
-            r.setOnClickListener { join(g.placeId, null) }
-            r.setOnLongClickListener {
-                a.dialog("Remove ${g.name}?", "Takes it off your saved games.")
-                    .setPositiveButton("Remove") { _, _ -> a.favorites.remove(g.placeId); renderFavorites() }
-                    .setNegativeButton("Cancel", null).show()
-                true
-            }
-            r.addView(ui.text("Join", 14f, C.accent, bold = true))
-            return r
-        }
-
+    private fun gameCard(g: Roblox.Game): View {
         val box = ui.vbox()
-        box.addView(r)
+        box.addView(gameHeader(g, compact = false))
         val saved = a.favorites.contains(g.placeId)
         box.addView(ui.row(
-            ui.button("Join", Ui.Kind.Primary) { join(g.placeId, job.text.toString().trim().ifBlank { null }) },
+            ui.button("Join", Ui.Kind.Primary) { join(g.placeId, job.text.toString().trim().ifBlank { null }, g.name) },
+            ui.button("Servers", Ui.Kind.Secondary) { servers(g) },
             ui.button(if (saved) "Saved" else "Save", Ui.Kind.Secondary) { v ->
                 a.favorites.add(g)
+                Shortcuts.update(a)
                 (v as TextView).text = "Saved"
                 renderFavorites()
             },
@@ -178,18 +190,126 @@ class LaunchPage(private val a: MainActivity) : Page {
         return box
     }
 
+    private fun gameMenu(g: Roblox.Game) {
+        val items = arrayOf("Join", "Servers", "Add to home screen", "Remove from saved")
+        a.dialog(g.name.ifBlank { "Place ${g.placeId}" }).setItems(items) { _, i ->
+            when (i) {
+                0 -> join(g.placeId, null, g.name)
+                1 -> servers(g)
+                2 -> if (!Shortcuts.pin(a, g)) a.toast("Your launcher doesn't take pinned shortcuts")
+                3 -> {
+                    a.favorites.remove(g.placeId)
+                    Shortcuts.update(a)
+                    renderFavorites()
+                }
+            }
+        }.show()
+    }
+
+    /** Public servers, fullest or emptiest first, with ping and server FPS. */
+    private fun servers(g: Roblox.Game) {
+        val box = ui.vbox(20, 4)
+        val rows = ui.vbox()
+        val status = ui.caption("Loading…").apply { setPadding(0, ui.dp(8), 0, ui.dp(8)) }
+        var fullest = true
+        var cursor: String? = null
+        lateinit var more: TextView
+        lateinit var d: AlertDialog
+
+        fun load(reset: Boolean) {
+            if (reset) {
+                rows.removeAllViews(); cursor = null
+            }
+            status.text = "Loading…"
+            status.visibility = View.VISIBLE
+            more.visibility = View.GONE
+            a.background({ Roblox.servers(g.placeId, fullest, cursor) }) { r ->
+                r.onSuccess { page ->
+                    cursor = page.next
+                    status.visibility = if (page.servers.isEmpty() && rows.childCount == 0) View.VISIBLE else View.GONE
+                    status.text = "No open public servers right now."
+                    for (s in page.servers) {
+                        val sub = buildList {
+                            s.ping?.let { add("$it ms") }
+                            s.fps?.let { add("server %.0f fps".format(it)) }
+                            add(s.id.take(8))
+                        }.joinToString(" · ")
+                        rows.addView(ui.listRow(
+                            "${s.playing} / ${s.maxPlayers} players", sub,
+                            ui.text("Join", 14f, C.accent, bold = true),
+                            onClick = { d.dismiss(); join(g.placeId, s.id, g.name) },
+                            onLongClick = { a.copy("Server ID", s.id) },
+                        ))
+                    }
+                    more.visibility = if (cursor != null) View.VISIBLE else View.GONE
+                }.onFailure {
+                    status.text = "Couldn't load servers: ${it.message}"
+                    status.visibility = View.VISIBLE
+                }
+            }
+        }
+
+        box.addView(ui.segmented(listOf("Fullest first", "Emptiest first"), 0) { i ->
+            fullest = i == 0
+            load(true)
+        })
+        box.addView(status)
+        box.addView(rows)
+        more = ui.button("Load more", Ui.Kind.Ghost) { load(false) }
+        box.addView(more)
+        box.addView(ui.caption("Ping is the server's average for its players, a hint at its region. Hold a server to copy its ID.").apply {
+            setPadding(0, ui.dp(8), 0, 0)
+        })
+        d = a.dialog("Servers: ${g.name.ifBlank { "place ${g.placeId}" }}", view = ScrollView(a).apply { addView(box) })
+            .setNegativeButton("Close", null).create()
+        d.show()
+        load(true)
+    }
+
     private fun renderFavorites() {
         favBox.removeAllViews()
         val all = a.favorites.all()
         if (all.isEmpty()) {
-            favBox.addView(ui.body("Look a game up and tap Save. Tap a saved game to join it, hold it to remove it.").apply {
-                setPadding(0, ui.dp(6), 0, 0)
-            })
+            favBox.addView(ui.body("Look a game up and tap Save.").apply { setPadding(0, ui.dp(6), 0, 0) })
             return
         }
         all.forEachIndexed { i, g ->
             if (i > 0) favBox.addView(ui.divider())
-            favBox.addView(gameRow(g, compact = true))
+            val r = gameHeader(g, compact = true)
+            r.background = ui.pressable(0x00000000, 12f)
+            r.setOnClickListener { join(g.placeId, null, g.name) }
+            r.setOnLongClickListener { gameMenu(g); true }
+            r.addView(ui.text("Join", 14f, C.accent, bold = true))
+            favBox.addView(r)
+        }
+    }
+
+    private fun renderRecents() {
+        if (!::recentBox.isInitialized) return
+        recentBox.removeAllViews()
+        val all = recents.all()
+        if (all.isEmpty()) {
+            recentBox.addView(ui.body("Games you join from here show up here.").apply { setPadding(0, ui.dp(6), 0, 0) })
+            return
+        }
+        all.take(8).forEachIndexed { i, r ->
+            if (i > 0) recentBox.addView(ui.divider())
+            val now = System.currentTimeMillis()
+            val ago = if (now - r.at < 60_000) "Just now" else DateUtils.getRelativeTimeSpanString(r.at, now, DateUtils.MINUTE_IN_MILLIS)
+            val sub = if (r.jobId != null) "$ago · server ${r.jobId.take(8)}" else "$ago · place ${r.placeId}"
+            recentBox.addView(ui.listRow(
+                r.name.ifBlank { "Place ${r.placeId}" }, sub,
+                ui.text(if (r.jobId != null) "Rejoin server" else "Join", 14f, C.accent, bold = true),
+                onClick = { join(r.placeId, r.jobId, r.name) },
+                onLongClick = {
+                    a.dialog(r.name.ifBlank { "Place ${r.placeId}" }).setItems(arrayOf("Join a new server", "Copy place ID")) { _, i ->
+                        when (i) {
+                            0 -> join(r.placeId, null, r.name)
+                            1 -> a.copy("Place ID", r.placeId.toString())
+                        }
+                    }.show()
+                },
+            ))
         }
     }
 }

@@ -19,6 +19,7 @@ class SetupPage(private val a: MainActivity) : Page {
     private lateinit var rootState: TextView
     private lateinit var methodNote: TextView
     private lateinit var output: TextView
+    private lateinit var checkBox: android.widget.LinearLayout
 
     init {
         build()
@@ -50,6 +51,17 @@ class SetupPage(private val a: MainActivity) : Page {
         })
         methodNote = ui.caption("").apply { setPadding(0, ui.dp(8), 0, 0) }
         mc.addView(methodNote)
+        mc.addView(ui.space(4))
+        mc.addView(ui.toggle(
+            "Keep flags applied",
+            "When you open Nightstrap, join from it, or the overlay sees Roblox update, the last applied flags are put back if the file went missing or Roblox cleared it.",
+            a.prefs.keepApplied,
+        ) { a.prefs.keepApplied = it })
+
+        val cc = ui.card(list, "Checkup", "Goes through Roblox, access, the flag file, its permissions and the overlay, and offers a fix for what's wrong.")
+        checkBox = ui.vbox()
+        cc.addView(checkBox)
+        cc.addView(ui.row(ui.button("Run checkup", Ui.Kind.Primary) { runCheckup() }))
 
         val dc = ui.card(
             list, "Check it worked",
@@ -62,6 +74,19 @@ class SetupPage(private val a: MainActivity) : Page {
         output = ui.output().apply { visibility = View.GONE }
         dc.addView(ui.space(10))
         dc.addView(output)
+
+        val bc = ui.card(list, "Backup", "Flags, profiles, saved and recent games, sessions and settings, in one file.")
+        bc.addView(ui.row(
+            ui.button("Export", Ui.Kind.Secondary) { a.exportBackup() },
+            ui.button("Restore", Ui.Kind.Secondary) { a.importBackup() },
+        ))
+
+        val tc = ui.card(list, "Look")
+        tc.addView(ui.space(8))
+        tc.addView(ui.segmented(listOf("Dark", "Light", "System"), a.prefs.theme) { i ->
+            a.prefs.theme = i
+            App.applyTheme(i)
+        })
 
         val kc = ui.card(list, "Good to know")
         listOf(
@@ -117,6 +142,48 @@ class SetupPage(private val a: MainActivity) : Page {
             Method.SHIZUKU -> "Always Shizuku." + if (!granted) " It isn't connected yet, so Apply will fail until it is." else ""
             Method.ROOT -> "Always root (su)." + if (!a.prefs.rootOk) " Root hasn't passed the check yet." else ""
             Method.MANUAL -> "Apply saves the file and gives you an adb command to run from a computer."
+        }
+    }
+
+    private fun runCheckup() {
+        checkBox.removeAllViews()
+        checkBox.addView(ui.caption("Checking…").apply { setPadding(0, ui.dp(8), 0, 0) })
+        a.background({ Checkup.run(a, a.prefs, a.store) }) { r ->
+            checkBox.removeAllViews()
+            val items = r.getOrElse {
+                checkBox.addView(ui.text("Checkup failed: ${it.message}", 13f, C.bad))
+                return@background
+            }
+            val problems = items.count { it.ok == false }
+            checkBox.addView(ui.text(
+                if (problems == 0) "All good" else "$problems thing${if (problems == 1) "" else "s"} to fix",
+                15f, if (problems == 0) C.good else C.warn, bold = true,
+            ).apply { setPadding(0, ui.dp(10), 0, ui.dp(4)) })
+            for (item in items) {
+                val (mark, color) = when (item.ok) {
+                    true -> "✓" to C.good
+                    false -> "✗" to C.bad
+                    null -> "•" to C.text3
+                }
+                val row = ui.hbox().apply { setPadding(0, ui.dp(6), 0, ui.dp(6)) }
+                row.addView(ui.text(mark, 16f, color, bold = true), android.widget.LinearLayout.LayoutParams(ui.dp(24), WRAP))
+                val t = ui.vbox()
+                t.addView(ui.text(item.title, 14.5f, C.text, bold = true))
+                t.addView(ui.caption(item.detail).apply { setPadding(0, ui.dp(2), ui.dp(8), 0) })
+                row.addView(t, android.widget.LinearLayout.LayoutParams(0, WRAP, 1f))
+                item.fix?.let { f -> row.addView(ui.button("Fix", Ui.Kind.Ghost) { fix(f) }) }
+                checkBox.addView(row)
+            }
+        }
+    }
+
+    private fun fix(f: Checkup.Fix) {
+        when (f) {
+            Checkup.Fix.INSTALL_ROBLOX -> openStore(Roblox.PKG)
+            Checkup.Fix.SETUP_SHIZUKU -> shizukuAction()
+            Checkup.Fix.REAPPLY -> a.applyFlags(restart = false)
+            Checkup.Fix.OVERLAY_PERMISSION -> a.requestOverlayPermission()
+            Checkup.Fix.NOTIFICATIONS -> a.requestNotifications()
         }
     }
 

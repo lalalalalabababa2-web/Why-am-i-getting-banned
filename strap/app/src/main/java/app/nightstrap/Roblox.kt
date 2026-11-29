@@ -14,6 +14,7 @@ import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 object Roblox {
     const val PKG = "com.roblox.client"
@@ -117,6 +118,27 @@ object Roblox {
         return BitmapFactory.decodeFile(f.absolutePath)
     }
 
+    data class Server(val id: String, val playing: Int, val maxPlayers: Int, val ping: Int?, val fps: Double?)
+    class ServerPage(val servers: List<Server>, val next: String?)
+
+    /** Public servers of a place, fullest or emptiest first, 25 at a time. Blocking. */
+    fun servers(placeId: Long, fullestFirst: Boolean, cursor: String?): ServerPage {
+        val url = "https://games.roblox.com/v1/games/$placeId/servers/Public" +
+            "?sortOrder=${if (fullestFirst) "Desc" else "Asc"}&excludeFullGames=true&limit=25" +
+            (cursor?.let { "&cursor=" + URLEncoder.encode(it, "UTF-8") } ?: "")
+        val o = JSONObject(http(url))
+        val a = o.optJSONArray("data") ?: JSONArray()
+        val list = (0 until a.length()).mapNotNull { i ->
+            val s = a.optJSONObject(i) ?: return@mapNotNull null
+            Server(
+                s.optString("id"), s.optInt("playing"), s.optInt("maxPlayers"),
+                if (s.has("ping")) s.optInt("ping") else null,
+                if (s.has("fps")) s.optDouble("fps") else null,
+            )
+        }.filter { it.id.isNotBlank() }
+        return ServerPage(list, o.optString("nextPageCursor").takeIf { it.isNotBlank() && it != "null" })
+    }
+
     private fun connect(url: String): HttpURLConnection = (URL(url).openConnection() as HttpURLConnection).apply {
         connectTimeout = 10_000
         readTimeout = 15_000
@@ -163,6 +185,39 @@ class Favorites(ctx: Context) {
     private fun save(list: List<Roblox.Game>) {
         val a = JSONArray()
         list.forEach { a.put(it.toJson()) }
+        prefs.edit().putString("list", a.toString()).apply()
+    }
+}
+
+/** The last games and servers joined through Nightstrap, newest first. */
+class Recents(ctx: Context) {
+    data class Recent(val placeId: Long, val jobId: String?, val name: String, val at: Long)
+
+    private val prefs = ctx.getSharedPreferences("recents", Context.MODE_PRIVATE)
+
+    fun all(): List<Recent> = runCatching {
+        val a = JSONArray(prefs.getString("list", "[]"))
+        (0 until a.length()).map {
+            val o = a.getJSONObject(it)
+            Recent(o.optLong("placeId"), o.optString("jobId").ifBlank { null }, o.optString("name"), o.optLong("at"))
+        }
+    }.getOrDefault(emptyList())
+
+    fun add(placeId: Long, jobId: String?, name: String?) {
+        val known = name?.ifBlank { null } ?: all().firstOrNull { it.placeId == placeId && it.name.isNotBlank() }?.name ?: ""
+        val r = Recent(placeId, jobId?.ifBlank { null }, known, System.currentTimeMillis())
+        save((listOf(r) + all().filter { it.placeId != placeId || it.jobId != r.jobId }).take(15))
+    }
+
+    fun setName(placeId: Long, name: String) = save(all().map { if (it.placeId == placeId) it.copy(name = name) else it })
+
+    fun clear() = save(emptyList())
+
+    private fun save(list: List<Recent>) {
+        val a = JSONArray()
+        list.forEach {
+            a.put(JSONObject().put("placeId", it.placeId).put("jobId", it.jobId ?: "").put("name", it.name).put("at", it.at))
+        }
         prefs.edit().putString("list", a.toString()).apply()
     }
 }

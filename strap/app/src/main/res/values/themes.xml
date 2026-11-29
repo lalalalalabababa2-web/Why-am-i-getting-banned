@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- One dark look; the colours the code draws with are in Ui.kt (object C). -->
-    <style name="Theme.Nightstrap" parent="Theme.AppCompat.NoActionBar">
+    <!-- Follows the app's theme setting (dark, light or system) through AppCompat's night mode. -->
+    <style name="Theme.Nightstrap" parent="Theme.AppCompat.DayNight.NoActionBar">
         <item name="android:windowBackground">@color/bg</item>
         <item name="android:colorBackground">@color/bg</item>
         <item name="colorPrimary">@color/bg</item>
@@ -18,11 +18,17 @@
         <item name="android:alertDialogTheme">@style/Theme.Nightstrap.Dialog</item>
     </style>
 
-    <style name="Theme.Nightstrap.Dialog" parent="Theme.AppCompat.Dialog.Alert">
+    <style name="Theme.Nightstrap.Dialog" parent="Theme.AppCompat.DayNight.Dialog.Alert">
         <item name="android:windowBackground">@drawable/bg_dialog</item>
         <item name="colorAccent">@color/accent</item>
         <item name="colorControlActivated">@color/accent</item>
         <item name="android:textColorPrimary">@color/text_primary</item>
         <item name="android:textColorSecondary">@color/text_secondary</item>
+    </style>
+
+    <!-- For the activities that only start something and close (shortcuts, the tile). -->
+    <style name="Theme.Nightstrap.Invisible" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowNoDisplay">false</item>
     </style>
 </resources>

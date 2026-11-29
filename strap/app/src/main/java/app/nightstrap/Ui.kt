@@ -19,27 +19,91 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.appcompat.widget.SwitchCompat
+import kotlin.math.max
 
-/** The palette. One dark look; the XML theme only covers what the framework draws itself. */
+/** The palette, dark or light. Set once per activity (MainActivity) before any view is built. */
 object C {
-    const val bg = 0xFF0D0E12.toInt()
-    const val surface = 0xFF15171D.toInt()
-    const val surface2 = 0xFF1D2029.toInt()
-    const val surface3 = 0xFF2A2E3A.toInt()
-    const val border = 0xFF2A2E3A.toInt()
-    const val text = 0xFFECEEF4.toInt()
-    const val text2 = 0xFFA3A8B7.toInt()
-    const val text3 = 0xFF6D7384.toInt()
-    const val accent = 0xFF9B8CFF.toInt()
-    const val accentTrack = 0x669B8CFF
-    const val onAccent = 0xFF0D0E12.toInt()
-    const val good = 0xFF5EE0A0.toInt()
-    const val warn = 0xFFF5C451.toInt()
-    const val bad = 0xFFFF7A7A.toInt()
+    var dark = true; private set
+    var bg = 0; private set
+    var surface = 0; private set
+    var surface2 = 0; private set
+    var surface3 = 0; private set
+    var border = 0; private set
+    var text = 0; private set
+    var text2 = 0; private set
+    var text3 = 0; private set
+    var accent = 0; private set
+    var accentTrack = 0; private set
+    var onAccent = 0; private set
+    var good = 0; private set
+    var warn = 0; private set
+    var bad = 0; private set
+    var ripple = 0; private set
+
+    init {
+        apply(true)
+    }
+
+    fun apply(dark: Boolean) {
+        this.dark = dark
+        if (dark) {
+            bg = 0xFF0D0E12.toInt(); surface = 0xFF15171D.toInt(); surface2 = 0xFF1D2029.toInt()
+            surface3 = 0xFF2A2E3A.toInt(); border = 0xFF2A2E3A.toInt()
+            text = 0xFFECEEF4.toInt(); text2 = 0xFFA3A8B7.toInt(); text3 = 0xFF6D7384.toInt()
+            accent = 0xFF9B8CFF.toInt(); accentTrack = 0x669B8CFF; onAccent = 0xFF0D0E12.toInt()
+            good = 0xFF5EE0A0.toInt(); warn = 0xFFF5C451.toInt(); bad = 0xFFFF7A7A.toInt()
+            ripple = 0x26FFFFFF
+        } else {
+            bg = 0xFFF2F3F7.toInt(); surface = 0xFFFFFFFF.toInt(); surface2 = 0xFFF3F4F8.toInt()
+            surface3 = 0xFFD9DCE5.toInt(); border = 0xFFE1E3EA.toInt()
+            text = 0xFF15171D.toInt(); text2 = 0xFF4A4F5C.toInt(); text3 = 0xFF7C8293.toInt()
+            accent = 0xFF6A57F0.toInt(); accentTrack = 0x666A57F0; onAccent = 0xFFFFFFFF.toInt()
+            good = 0xFF12A867.toInt(); warn = 0xFFB7791F.toInt(); bad = 0xFFD64545.toInt()
+            ripple = 0x1F000000
+        }
+    }
 }
 
 const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+/** Lays children out left to right and wraps to a new row when one is full. */
+class FlowLayout(ctx: Context, private val hGap: Int, private val vGap: Int) : ViewGroup(ctx) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val maxW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+        var x = 0
+        var y = 0
+        var rowH = 0
+        for (i in 0 until childCount) {
+            val c = getChildAt(i)
+            if (c.visibility == GONE) continue
+            measureChild(c, MeasureSpec.makeMeasureSpec(maxW, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+            if (x > 0 && x + c.measuredWidth > maxW) {
+                x = 0; y += rowH + vGap; rowH = 0
+            }
+            x += c.measuredWidth + hGap
+            rowH = max(rowH, c.measuredHeight)
+        }
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), y + rowH + paddingTop + paddingBottom)
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        val maxW = r - l - paddingLeft - paddingRight
+        var x = 0
+        var y = 0
+        var rowH = 0
+        for (i in 0 until childCount) {
+            val c = getChildAt(i)
+            if (c.visibility == GONE) continue
+            if (x > 0 && x + c.measuredWidth > maxW) {
+                x = 0; y += rowH + vGap; rowH = 0
+            }
+            c.layout(paddingLeft + x, paddingTop + y, paddingLeft + x + c.measuredWidth, paddingTop + y + c.measuredHeight)
+            x += c.measuredWidth + hGap
+            rowH = max(rowH, c.measuredHeight)
+        }
+    }
+}
 
 /** Small view builders, so each page reads as a list of cards rather than layout plumbing. */
 class Ui(val ctx: Context) {
@@ -57,7 +121,7 @@ class Ui(val ctx: Context) {
     }
 
     fun pressable(color: Int, radiusDp: Float, strokeColor: Int = 0): Drawable =
-        RippleDrawable(ColorStateList.valueOf(0x26FFFFFF), shape(color, radiusDp, strokeColor), shape(Color.WHITE, radiusDp))
+        RippleDrawable(ColorStateList.valueOf(C.ripple), shape(color, radiusDp, strokeColor), shape(Color.WHITE, radiusDp))
 
     fun vbox(padH: Int = 0, padV: Int = 0) = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
@@ -111,7 +175,7 @@ class Ui(val ctx: Context) {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
         typeface = medium
         minHeight = dp(44)
-        setPadding(dp(16), dp(10), dp(16), dp(10))
+        setPadding(dp(14), dp(10), dp(14), dp(10))
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
         when (kind) {
@@ -135,6 +199,23 @@ class Ui(val ctx: Context) {
         return r
     }
 
+    private fun chipView(label: String) = TextView(ctx).apply {
+        text = label
+        gravity = Gravity.CENTER
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+        typeface = medium
+        setPadding(dp(12), 0, dp(12), 0)
+        maxLines = 1
+    }
+
+    private fun paintChip(t: TextView, on: Boolean) {
+        if (on) {
+            t.setTextColor(C.onAccent); t.background = pressable(C.accent, 12f)
+        } else {
+            t.setTextColor(C.text2); t.background = pressable(C.surface2, 12f, C.border)
+        }
+    }
+
     /** One-of-many chips. Repaints itself; [onSelect] only has to store the choice. */
     fun segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit): View {
         val scroll = HorizontalScrollView(ctx).apply {
@@ -145,29 +226,33 @@ class Ui(val ctx: Context) {
         }
         val box = hbox()
         val chips = ArrayList<TextView>()
-        fun paint(sel: Int) = chips.forEachIndexed { i, t ->
-            if (i == sel) {
-                t.setTextColor(C.onAccent); t.background = pressable(C.accent, 12f)
-            } else {
-                t.setTextColor(C.text2); t.background = pressable(C.surface2, 12f, C.border)
-            }
-        }
+        fun paint(sel: Int) = chips.forEachIndexed { i, t -> paintChip(t, i == sel) }
         options.forEachIndexed { i, o ->
-            val t = TextView(ctx).apply {
-                text = o
-                gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                typeface = medium
-                setPadding(dp(12), 0, dp(12), 0)
-                maxLines = 1
-                setOnClickListener { paint(i); onSelect(i) }
-            }
+            val t = chipView(o).apply { setOnClickListener { paint(i); onSelect(i) } }
             chips += t
             box.addView(t, LinearLayout.LayoutParams(WRAP, dp(36), 1f).apply { if (i > 0) leftMargin = dp(6) })
         }
         paint(selected)
         scroll.addView(box, ViewGroup.LayoutParams(MATCH, WRAP))
         return scroll
+    }
+
+    /** Any-of-many chips that wrap onto new rows. */
+    fun multiChips(options: List<Pair<String, String>>, selected: Set<String>, onChange: (String, Boolean) -> Unit): View {
+        val flow = FlowLayout(ctx, dp(6), dp(6))
+        val state = selected.toMutableSet()
+        for ((key, label) in options) {
+            val t = chipView(label)
+            paintChip(t, key in state)
+            t.setOnClickListener {
+                val on = key !in state
+                if (on) state += key else state -= key
+                paintChip(t, on)
+                onChange(key, on)
+            }
+            flow.addView(t, ViewGroup.LayoutParams(WRAP, dp(36)))
+        }
+        return flow
     }
 
     fun switch(checked: Boolean, onChange: (Boolean) -> Unit) = SwitchCompat(ctx).apply {
@@ -238,5 +323,19 @@ class Ui(val ctx: Context) {
     fun divider() = View(ctx).apply {
         setBackgroundColor(C.border)
         layoutParams = LinearLayout.LayoutParams(MATCH, dp(1)).apply { topMargin = dp(4); bottomMargin = dp(4) }
+    }
+
+    /** A pressable row: title and caption on the left, an optional trailing view. */
+    fun listRow(title: String, sub: String?, trailing: View? = null, onClick: (() -> Unit)? = null, onLongClick: (() -> Unit)? = null): LinearLayout {
+        val r = hbox().apply { setPadding(0, dp(8), 0, dp(8)) }
+        val t = vbox()
+        t.addView(text(title, 15f, C.text, bold = true).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+        if (sub != null) t.addView(caption(sub).apply { setPadding(0, dp(2), dp(8), 0) })
+        r.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f))
+        if (trailing != null) r.addView(trailing)
+        if (onClick != null || onLongClick != null) r.background = pressable(0x00000000, 12f)
+        onClick?.let { f -> r.setOnClickListener { f() } }
+        onLongClick?.let { f -> r.setOnLongClickListener { f(); true } }
+        return r
     }
 }

@@ -24,6 +24,9 @@ class FlagsPage(private val a: MainActivity) : Page {
     private lateinit var statusBody: TextView
     private lateinit var allTitle: TextView
     private lateinit var allBox: LinearLayout
+    private lateinit var profileLine: TextView
+    private val profiles = Profiles(a)
+    private var query = ""
 
     init {
         val bar = ui.hbox().apply {
@@ -49,6 +52,7 @@ class FlagsPage(private val a: MainActivity) : Page {
         val y = scroll.scrollY
         list.removeAllViews()
         statusCard()
+        profilesCard()
         presetsCard()
         renderingCard()
         detailCard()
@@ -78,6 +82,12 @@ class FlagsPage(private val a: MainActivity) : Page {
         }
         statusTitle.text = title
         statusTitle.setTextColor(color)
+        val active = profiles.active
+        profileLine.text = when {
+            active == null -> "No profile saved yet"
+            profiles.get(active)?.trim() == store.toJson().trim() -> "Using \"$active\""
+            else -> "Using \"$active\" (changed, not saved)"
+        }
         val how = when (m) {
             Method.SHIZUKU -> "Shizuku writes them to ${Writer.TMP}" + if (Writer.privileged(m)) " and Roblox's own folder." else "."
             Method.ROOT -> "Root writes them to ${Writer.TMP} and Roblox's own folder."
@@ -105,6 +115,64 @@ class FlagsPage(private val a: MainActivity) : Page {
             ui.button("Check file", Ui.Kind.Secondary) { checkFile() },
             ui.button("Remove from phone", Ui.Kind.Danger) { confirmRemove() },
         ))
+    }
+
+    private fun profilesCard() {
+        val c = ui.card(list, "Profiles", "Save the flags below as a named set, and switch between sets.")
+        profileLine = ui.text("", 15f, C.text, bold = true).apply { setPadding(0, ui.dp(6), 0, 0) }
+        c.addView(profileLine)
+        c.addView(ui.row(
+            ui.button("Save as…", Ui.Kind.Secondary) { saveProfile() },
+            ui.button("Switch…", Ui.Kind.Secondary) { switchProfile() },
+        ))
+    }
+
+    private fun saveProfile() {
+        val box = ui.vbox(20, 8)
+        val name = ui.input("Profile name, e.g. Ranked").apply { setText(profiles.active ?: "") }
+        box.addView(name)
+        val d = a.dialog("Save profile", view = box).setPositiveButton("Save", null).setNegativeButton("Cancel", null).create()
+        d.setOnShowListener {
+            d.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val n = name.text.toString().trim()
+                if (n.isEmpty()) return@setOnClickListener
+                profiles.save(n, store.toJson())
+                d.dismiss()
+                refresh()
+                a.toast("Saved \"$n\"")
+            }
+        }
+        d.show()
+    }
+
+    private fun switchProfile() {
+        val names = profiles.names()
+        if (names.isEmpty()) {
+            a.toast("No profiles yet. Save one first.")
+            return
+        }
+        val box = ui.vbox(20, 4)
+        lateinit var d: androidx.appcompat.app.AlertDialog
+        for (n in names) {
+            val count = runCatching { org.json.JSONObject(profiles.get(n)!!).length() }.getOrDefault(0)
+            box.addView(ui.listRow(
+                n, "$count flag${if (count == 1) "" else "s"}" + if (n == profiles.active) " · in use" else "",
+                ui.button("Delete", Ui.Kind.Ghost) {
+                    a.dialog("Delete \"$n\"?").setPositiveButton("Delete") { _, _ ->
+                        profiles.delete(n); d.dismiss(); refresh()
+                    }.setNegativeButton("Cancel", null).show()
+                },
+                onClick = {
+                    profiles.get(n)?.let { store.importJson(it, replace = true) }
+                    profiles.active = n
+                    d.dismiss()
+                    build()
+                    a.toast("Switched to \"$n\". Tap Apply to write it.")
+                },
+            ))
+        }
+        d = a.dialog("Switch profile", view = ScrollView(a).apply { addView(box) }).setNegativeButton("Close", null).create()
+        d.show()
     }
 
     private fun presetsCard() {
@@ -223,6 +291,18 @@ class FlagsPage(private val a: MainActivity) : Page {
             "Everything that goes into ClientAppSettings.json. Since September 2025 Roblox only listens to the " +
                 "${Allowlist.names.size} allowlisted flags and skips the rest, though extras are still written.",
         ).apply { setPadding(0, ui.dp(4), 0, ui.dp(6)) })
+        val search = ui.input("Search flags").apply {
+            setText(query)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    query = s.toString().trim()
+                    renderAll()
+                }
+            })
+        }
+        c.addView(search)
         allBox = ui.vbox()
         c.addView(allBox)
         c.addView(ui.row(
@@ -242,9 +322,14 @@ class FlagsPage(private val a: MainActivity) : Page {
     }
 
     private fun renderAll() {
-        val entries = store.entries
-        allTitle.text = if (entries.isEmpty()) "All flags" else "All flags · ${entries.size}"
+        val all = store.entries
+        val entries = if (query.isEmpty()) all else all.filter { it.first.contains(query, true) || it.second.contains(query, true) }
+        allTitle.text = if (all.isEmpty()) "All flags" else "All flags · ${all.size}"
         allBox.removeAllViews()
+        if (all.isNotEmpty() && entries.isEmpty()) {
+            allBox.addView(ui.body("No flag matches \"$query\".").apply { setPadding(0, ui.dp(8), 0, ui.dp(2)) })
+            return
+        }
         if (entries.isEmpty()) {
             allBox.addView(ui.body("None yet. Pick a preset, flip a setting above, or add your own.").apply {
                 setPadding(0, ui.dp(6), 0, ui.dp(2))
@@ -286,18 +371,25 @@ class FlagsPage(private val a: MainActivity) : Page {
             setText(existing?.let { store[it] } ?: "")
         }
         val hint = ui.caption(FlagNames.hint(existing ?: "")).apply { setPadding(0, ui.dp(8), 0, 0) }
+        val about = ui.body(existing?.let { Allowlist.about[it] } ?: "").apply {
+            setPadding(0, ui.dp(8), 0, 0)
+            visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+        }
         name.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 hint.text = FlagNames.hint(s.toString().trim())
                 hint.setTextColor(C.text3)
+                about.text = Allowlist.about[s.toString().trim()] ?: ""
+                about.visibility = if (about.text.isEmpty()) View.GONE else View.VISIBLE
             }
         })
         box.addView(name)
         box.addView(ui.space(8))
         box.addView(value)
         box.addView(hint)
+        box.addView(about)
 
         val b = a.dialog(if (existing == null) "Add flag" else "Edit flag", view = box)
             .setPositiveButton("Save", null)

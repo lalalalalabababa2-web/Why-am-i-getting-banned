@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg">#0D0E12</color>
-    <color name="surface">#15171D</color>
-    <color name="border">#2A2E3A</color>
-    <color name="text_primary">#ECEEF4</color>
-    <color name="text_secondary">#A3A8B7</color>
-    <color name="text_tertiary">#6D7384</color>
-    <color name="accent">#9B8CFF</color>
+    <!-- Light; the dark set (the default look) is in values-night. Code draws from Ui.kt (object C). -->
+    <color name="bg">#F2F3F7</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="border">#E1E3EA</color>
+    <color name="text_primary">#15171D</color>
+    <color name="text_secondary">#4A4F5C</color>
+    <color name="text_tertiary">#7C8293</color>
+    <color name="accent">#6A57F0</color>
     <color name="launcher_background">#14121F</color>
 </resources>

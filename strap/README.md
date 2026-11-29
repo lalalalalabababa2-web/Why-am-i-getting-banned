@@ -1,7 +1,8 @@
 # Nightstrap
 
-A Roblox flag manager and launcher for Android, in the spirit of the PC bootstrappers. It manages
-`ClientAppSettings.json` (the Fast Flags file) and joins games, servers and private servers. It
+A Roblox flag manager, launcher and performance overlay for Android, in the spirit of the PC
+bootstrappers. It manages `ClientAppSettings.json` (the Fast Flags file), joins games, servers
+and private servers, and shows FPS, frame times, CPU, RAM and temperatures over the game. It
 never modifies the Roblox app itself.
 
 **Download:** [Nightstrap.apk](https://github.com/lalalalalabababa2-web/why-am-i-getting-banned/releases/download/nightstrap-latest/Nightstrap.apk)
@@ -13,6 +14,36 @@ never modifies the Roblox app itself.
 | Language | Kotlin, plain Android views |
 | Access | [Shizuku](https://shizuku.rikka.app/) (no root) or root (`su`); an adb command when neither is available |
 | Toolchain | Gradle 9.7.1 (the repository's wrapper), AGP 9.4.0, Kotlin 2.4.20, compileSdk 37.2 |
+
+## What's in it
+
+- **Flags**
+  - presets from *Lowest possible* to *Highest possible* (every allowlisted flag at its limit)
+  - controls for graphics API, MSAA, texture quality, graphics level 1–21, frozen lighting, gray
+    sky, grass and mesh level of detail
+  - **profiles** you can save and switch between
+  - a searchable raw list with an explanation of each allowlisted flag, JSON import and copy
+- **Keep flags applied:** when you open the app, join from it, or the overlay sees Roblox update,
+  the last applied file is put back if it went missing or Roblox cleared it.
+- **Launch**
+  - join by place ID, game link, private-server or share link, or server (job) ID
+  - **server browser** (fullest or emptiest first, with ping and server FPS)
+  - saved games with **home-screen shortcuts** and app-icon shortcuts
+  - recent games and servers, with *Rejoin server*
+  - optional restart of Roblox before each join
+- **Overlay**
+  - a floating panel: FPS, 1% low, a frame-time graph, CPU, Roblox CPU and RAM, free RAM, CPU, GPU
+    and battery temperature, battery, clock, session time
+  - drag it, fold it, snap it to a corner, set size and opacity
+  - click-through mode, hidden automatically when Roblox isn't in front
+  - a Quick Settings tile and a notification with Stop and Restart Roblox
+  - **session history** and average FPS per graphics API (Vulkan vs OpenGL on your phone)
+- **Setup**
+  - Shizuku and root status
+  - a **checkup** that tests access, the file, its permissions and SELinux label, and offers fixes
+  - reading the file back and Roblox's log lines
+  - **backup and restore** of everything
+  - dark, light or system theme
 
 ## Setup on the phone
 
@@ -48,6 +79,12 @@ Rooted phones can skip Shizuku: **Setup** → *Check for root*.
   writes it but labels it *ignored*, because Roblox skips it.
 - The FPS-unlock flag (`DFIntTaskSchedulerTargetFps`) is not on the allowlist. Use Roblox's own
   Settings → Maximum Frame Rate instead.
+- The overlay's FPS comes from `dumpsys SurfaceFlinger --latency` on Roblox's own surface: the
+  present times of its last 127 frames, sampled once a second through a single long-running
+  Shizuku shell loop, which also reads `/proc` (CPU, Roblox's RSS) and the thermal HAL
+  (`dumpsys thermalservice`). If the surface reports nothing, it falls back to the display's
+  refresh counter (marked "scr"). Without Shizuku or root, the panel still shows battery, RAM,
+  thermal status and the clock. The loop stops by itself when Nightstrap's process is gone.
 - Launch tab: accepts a place ID, any roblox.com game link, share or private-server links (handed
   to Roblox as they are), and an optional server (job) ID through
   `roblox://experiences/start?placeId=…&gameInstanceId=…`. Game names and icons come from
@@ -60,7 +97,7 @@ treats a modified client as tampering.
 ## Build
 
 ```
-./gradlew -p strap :app:testDebugUnitTest   # Robolectric: parsing, the flag file, every tab drawn to strap/app/build/screens
+./gradlew -p strap :app:testDebugUnitTest   # Robolectric: parsing, FPS maths, backup, every tab and the overlay panel drawn to strap/app/build/screens
 ./gradlew -p strap :app:assembleRelease     # strap/app/build/outputs/apk/release/app-release.apk
 ```
 
