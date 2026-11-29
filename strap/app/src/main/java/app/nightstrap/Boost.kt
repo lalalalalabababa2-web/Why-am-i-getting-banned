@@ -99,6 +99,48 @@ class PlayAutomations(private val ctx: Context) {
                 }
             }
         }
+        if (o.disableAnimations) {
+            val wa = Writer.exec(m, "settings get global window_animation_scale").out.trim()
+            val ta = Writer.exec(m, "settings get global transition_animation_scale").out.trim()
+            val aa = Writer.exec(m, "settings get global animator_duration_scale").out.trim()
+            if (Writer.exec(m, "settings put global window_animation_scale 0 && settings put global transition_animation_scale 0 && settings put global animator_duration_scale 0").ok) {
+                restore += backGlobal("window_animation_scale", wa)
+                restore += backGlobal("transition_animation_scale", ta)
+                restore += backGlobal("animator_duration_scale", aa)
+                done += "animations off"
+            }
+        }
+        if (o.boostPriority) {
+            Perf.boostProcess(m).let { if (it.ok) done += "process boosted" }
+        }
+        if (o.performanceMode) {
+            val low = Writer.exec(m, "settings get global low_power").out.trim()
+            if (low != "0") {
+                if (Writer.exec(m, "settings put global low_power 0").ok) {
+                    restore += backGlobal("low_power", low)
+                    done += "performance mode"
+                }
+            }
+        }
+        if (o.lowerResolution in 30..90) {
+            val phys = Perf.physicalResolution(m)
+            if (phys != null) {
+                val scale = o.lowerResolution / 100f
+                val newW = (phys.width * scale).toInt()
+                val newH = (phys.height * scale).toInt()
+                if (Perf.setResolution(m, newW, newH).ok) {
+                    restore += "wm size reset"
+                    done += "${o.lowerResolution}% resolution"
+                }
+            }
+        }
+        if (o.keepScreenOn) {
+            val old = Writer.exec(m, "settings get system screen_off_timeout").out.trim()
+            if (Writer.exec(m, "settings put system screen_off_timeout 2147483647").ok) {
+                restore += backSystem("screen_off_timeout", old)
+                done += "screen stays on"
+            }
+        }
         return done.takeIf { it.isNotEmpty() }?.joinToString(", ")?.replaceFirstChar { it.uppercase() }
     }
 
@@ -110,6 +152,12 @@ class PlayAutomations(private val ctx: Context) {
     }
 
     private fun back(key: String, old: String) =
+        if (old.isEmpty() || old == "null") "settings delete system $key" else "settings put system $key $old"
+
+    private fun backGlobal(key: String, old: String) =
+        if (old.isEmpty() || old == "null") "settings delete global $key" else "settings put global $key $old"
+
+    private fun backSystem(key: String, old: String) =
         if (old.isEmpty() || old == "null") "settings delete system $key" else "settings put system $key $old"
 
     private fun freeMb(): Int {

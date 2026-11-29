@@ -97,10 +97,10 @@ class FlagsPage(private val a: MainActivity) : Page {
             else -> "manual (adb)"
         }
         val n = store.size
-        val ignored = store.entries.count { it.first !in Allowlist }
+        val onList = store.entries.count { it.first in Allowlist }
         statusBody.text = buildString {
             append("$n flag${if (n == 1) "" else "s"}")
-            if (ignored > 0) append(" · $ignored ignored")
+            if (n > 0) append(" · $onList confirmed")
             append(" · ").append(how)
             if (p.appliedAt > 0L) {
                 val (add, rem, chg) = store.diff(p.appliedJson)
@@ -223,8 +223,8 @@ class FlagsPage(private val a: MainActivity) : Page {
         val total = FlagLibrary.all.size
         val works = FlagLibrary.all.count { it.name in Allowlist }
         val c = ui.card(
-            list, "Flag library", "$total flags · $works that Roblox uses", icon = R.drawable.ic_library,
-            info = "Every flag Roblox still listens to, plus well-known ones that exist in current Roblox but are ignored since the September 2025 allowlist (marked \"ignored\"). They're there for when Roblox widens the list.\n\nNo flag lowers ping: that depends on the server you're in, so use Servers → Lowest ping on the Launch tab. Network flags are left out; the ones that ever changed anything were desync tricks Roblox blocked.",
+            list, "Flag library", "$total flags · $works confirmed", icon = R.drawable.ic_library,
+            info = "Every known Roblox flag with a performance or quality value. The $works on Roblox's published allowlist are confirmed to work; the rest exist in current Roblox builds and are written to the file — Roblox may read them even if they're not on the public list.\n\nNo flag lowers ping: that depends on the server you're in, so use Servers → Lowest ping on the Launch tab.",
         )
         c.addView(ui.row(
             ui.button("Browse", Ui.Kind.Primary) { openLibrary() },
@@ -283,7 +283,7 @@ class FlagsPage(private val a: MainActivity) : Page {
                     isSingleLine = true
                     ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
                 }, LinearLayout.LayoutParams(0, WRAP, 1f).apply { rightMargin = ui.dp(8) })
-                head.addView(if (e.name in Allowlist) ui.badge("works", C.good) else ui.badge("ignored", C.text3))
+                head.addView(if (e.name in Allowlist) ui.badge("confirmed", C.good) else ui.badge("extra", C.accent2))
                 r.addView(head)
                 r.addView(ui.caption(e.about).apply { setPadding(0, ui.dp(3), 0, ui.dp(6)) })
                 val actions = FlowLayout(a, ui.dp(6), ui.dp(6))
@@ -463,8 +463,7 @@ class FlagsPage(private val a: MainActivity) : Page {
         allTitle = ui.title("")
         c.addView(allTitle)
         c.addView(ui.caption(
-            "Everything that goes into ClientAppSettings.json. Since September 2025 Roblox only listens to the " +
-                "${Allowlist.names.size} allowlisted flags and skips the rest, though extras are still written.",
+            "Everything that goes into ClientAppSettings.json. ${Allowlist.names.size} flags are confirmed on Roblox's allowlist; others are still written and may work.",
         ).apply { setPadding(0, ui.dp(4), 0, ui.dp(6)) })
         val search = ui.input("Search flags").apply {
             setText(query)
@@ -528,7 +527,7 @@ class FlagsPage(private val a: MainActivity) : Page {
                 setPadding(0, ui.dp(2), 0, 0)
             })
             r.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f).apply { rightMargin = ui.dp(8) })
-            r.addView(if (name in Allowlist) ui.badge("allowlisted", C.good) else ui.badge("ignored", C.text3))
+            r.addView(if (name in Allowlist) ui.badge("confirmed", C.good) else ui.badge("extra", C.accent2))
             allBox.addView(r)
         }
     }

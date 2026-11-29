@@ -155,6 +155,15 @@ class OverlayPage(private val a: MainActivity) : Page {
         pc.addView(ui.toggle("Clear background apps", "More free RAM", settings.killBackground) { settings.killBackground = it })
         pc.addView(ui.toggle("Do Not Disturb", "Priority only while you play", settings.dnd) { settings.dnd = it })
         pc.addView(ui.toggle("Max refresh rate", "Some phones ignore this", settings.maxRefresh) { settings.maxRefresh = it })
+        pc.addView(ui.toggle("Disable animations", "Window, transition and animator to 0", settings.disableAnimations) { settings.disableAnimations = it })
+        pc.addView(ui.toggle("Boost process priority", "Max CPU priority and OOM protection", settings.boostPriority) { settings.boostPriority = it })
+        pc.addView(ui.toggle("Performance mode", "Turn off battery saver while playing", settings.performanceMode) { settings.performanceMode = it })
+        pc.addView(ui.toggle("Keep screen on", "Prevent screen timeout during play", settings.keepScreenOn) { settings.keepScreenOn = it })
+        pc.addView(ui.label("Lower resolution", "Render at a fraction while playing"))
+        val resOpts = listOf("Off" to 0, "90%" to 90, "80%" to 80, "70%" to 70, "60%" to 60, "50%" to 50)
+        pc.addView(ui.segmented(resOpts.map { it.first }, resOpts.indexOfFirst { it.second == settings.lowerResolution }.coerceAtLeast(0)) {
+            settings.lowerResolution = resOpts[it].second
+        })
         pc.addView(ui.toggle("Server notice", "Which city you joined", settings.serverNotice) { settings.serverNotice = it })
         pc.addView(ui.toggle("Session summary", "Time, FPS and heat after", settings.summaryNotice) { settings.summaryNotice = it })
         pc.addView(ui.label("Heat warning", "After 15 s at this temperature"))

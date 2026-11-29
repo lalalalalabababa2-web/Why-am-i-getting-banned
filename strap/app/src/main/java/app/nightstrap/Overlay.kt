@@ -109,6 +109,29 @@ class OverlaySettings(ctx: Context) {
         get() = p.getBoolean("hideOutsideRoblox", true)
         set(v) = p.edit().putBoolean("hideOutsideRoblox", v).apply()
 
+    // ---- extra while-playing automations (Performance.kt / expanded PlayAutomations)
+
+    var disableAnimations: Boolean
+        get() = p.getBoolean("disableAnimations", false)
+        set(v) = p.edit().putBoolean("disableAnimations", v).apply()
+
+    var boostPriority: Boolean
+        get() = p.getBoolean("boostPriority", false)
+        set(v) = p.edit().putBoolean("boostPriority", v).apply()
+
+    var performanceMode: Boolean
+        get() = p.getBoolean("performanceMode", false)
+        set(v) = p.edit().putBoolean("performanceMode", v).apply()
+
+    /** Percentage to lower resolution to while playing; 0 = don't touch. */
+    var lowerResolution: Int
+        get() = p.getInt("lowerResolution", 0)
+        set(v) = p.edit().putInt("lowerResolution", v).apply()
+
+    var keepScreenOn: Boolean
+        get() = p.getBoolean("keepScreenOn", false)
+        set(v) = p.edit().putBoolean("keepScreenOn", v).apply()
+
     var compact: Boolean
         get() = p.getBoolean("compact", false)
         set(v) = p.edit().putBoolean("compact", v).apply()

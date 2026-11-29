@@ -135,7 +135,7 @@ object FlagNames {
                 FlagType.Int -> "Number flag."
                 FlagType.Str -> "Text flag."
             }
-            if (name in Allowlist) "$t On Roblox's allowlist." else "$t Not on Roblox's allowlist, so Roblox will ignore it."
+            if (name in Allowlist) "$t On Roblox's allowlist." else "$t Not on the known allowlist. May still work; Roblox can change the list."
         }
     }
 }
@@ -325,9 +325,9 @@ class Profiles(ctx: Context) {
 }
 
 /**
- * Known flags with a value for performance and/or for looks. The 18 on Roblox's allowlist work;
- * the rest exist in current Roblox builds (checked against the app's own flag names) but Roblox
- * ignores them since the allowlist. They're kept for when Roblox widens it, and labelled.
+ * Known flags with a value for performance and/or for looks. The 18 on Roblox's known allowlist
+ * are confirmed; the rest exist in current Roblox builds and may or may not be read — Roblox
+ * can widen the list at any time without announcing it. All are written to the file regardless.
  * Network and physics flags are left out on purpose: they don't lower ping, and the ones that
  * changed anything were desync tricks Roblox blocked.
  */
