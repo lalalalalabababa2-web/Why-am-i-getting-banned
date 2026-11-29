@@ -115,6 +115,7 @@ class StatsSampler(
     private var temps = Triple<Float?, Float?, Float?>(null, null, null)
     private var onScreen: Boolean? = null
     @Volatile private var join: Roblox.Join? = null
+    private val seenJoinLines = HashSet<String>()
     @Volatile private var where: String? = null
 
     fun start() {
@@ -281,8 +282,13 @@ class StatsSampler(
      * <ip>:<port>". The UDMUX address is the public one, so that is the one located.
      */
     private fun handleJoin(line: String) {
+        // Log files are read again every few seconds; a line counts once. An old line seen again
+        // after Roblox restarts is then not taken for a new join.
+        if (!seenJoinLines.add(line.trim())) return
+        if (seenJoinLines.size > 500) seenJoinLines.clear()
         val j = Roblox.parseJoin(line) ?: return
         val merged = if (j.jobId != null) j else join?.copy(ip = j.ip) ?: j
+        if (merged == join) return
         join = merged
         where = null
         onJoin(merged, null)
@@ -342,8 +348,9 @@ class StatsSampler(
          * Server: Roblox's join lines from logcat, and its UDP sockets from /proc/net.
          */
         fun script(appPid: Int, robloxUid: Int): String = """
-            ( logcat -v raw -T 1 --regex='Joining game|Connecting to UDMUX' 2>/dev/null | while IFS= read -r l; do [ -d /proc/$appPid ] || break; echo "@J ${'$'}l"; done ) &
-            n=0; L=""; TS=0
+            logcat -d -v raw -t 100000 --regex='$JOIN_RE' 2>/dev/null | tail -n 4 | sed 's/^/@J /'
+            ( logcat -v raw -T 1 --regex='$JOIN_RE' 2>/dev/null | while IFS= read -r l; do [ -d /proc/$appPid ] || break; echo "@J ${'$'}l"; done ) &
+            n=0; L=""; TS=0; LF=""
             while [ -d /proc/$appPid ]; do
               R=${'$'}(pidof ${Roblox.PKG} 2>/dev/null | cut -d' ' -f1)
               if [ ${'$'}((n % 3)) -eq 0 ]; then
@@ -369,6 +376,12 @@ class StatsSampler(
                 if [ ${'$'}((n % 3)) -eq 1 ]; then
                   cat /proc/net/udp /proc/net/udp6 2>/dev/null | grep " $robloxUid " | sed 's/^/@U /'
                 fi
+                if [ ${'$'}((n % 5)) -eq 2 ]; then
+                  F=${'$'}($LOG_FILES)
+                  if [ -n "${'$'}F" ]; then
+                    grep -a -h -E '$JOIN_RE' ${'$'}F 2>/dev/null | tail -n 2 | sed 's/^/@J /'
+                  fi
+                fi
               fi
               echo "@S ${'$'}(head -n 1 /proc/stat)"
               if [ ${'$'}((n % 2)) -eq 0 ]; then
@@ -384,6 +397,15 @@ class StatsSampler(
             [ ${'$'}TS -eq 1 ] && dumpsys SurfaceFlinger --timestats -disable >/dev/null 2>&1
             true
         """.trimIndent()
+
+        /** The lines that name the server: Android's and the PC client's wordings. */
+        const val JOIN_RE = "Joining game|UDMUX|RCC Server Address"
+
+        /**
+         * Roblox's own log files from the last 3 hours, newest first, the way the PC bootstrappers
+         * read them: its shared-storage folder (the shell can read it), and its private one with root.
+         */
+        const val LOG_FILES = "find /sdcard/Android/data/com.roblox.client /storage/emulated/0/Android/data/com.roblox.client /data/data/com.roblox.client -name '*.log' -mmin -180 -exec ls -t {} + 2>/dev/null | head -n 2"
 
         /** Prints "<real frames> <layer>" for Roblox's busiest layer. */
         const val BEST_LAYER = "$LAYERS | while IFS= read -r c; do k=${'$'}(dumpsys SurfaceFlinger --latency \"${'$'}c\" 2>/dev/null | $REAL_FRAMES); echo \"${'$'}k ${'$'}c\"; done | sort -rn | head -n 1"
@@ -401,7 +423,16 @@ class StatsSampler(
             dumpsys SurfaceFlinger --timestats -dump -maxlayers 30 2>&1 | grep -E '^(layerName|packageName|totalFrames) = ' | grep -B1 -A1 -F 'com.roblox.client' | head -n 12
             echo "== Roblox UDP sockets"
             cat /proc/net/udp /proc/net/udp6 2>&1 | grep " $robloxUid " | head -n 10
-            echo "== Join lines in logcat: ${'$'}(logcat -d -v raw -t 200000 --regex='Joining game|Connecting to UDMUX' 2>/dev/null | grep -c .)"
+            echo "== Join lines in logcat: ${'$'}(logcat -d -v raw -t 200000 --regex='$JOIN_RE' 2>/dev/null | grep -c .)"
+            logcat -d -v raw -t 200000 --regex='$JOIN_RE' 2>/dev/null | tail -n 3
+            echo "== Roblox shared storage"
+            ls -la /sdcard/Android/data/com.roblox.client 2>&1 | head -n 8
+            ls -la /sdcard/Android/data/com.roblox.client/files 2>&1 | head -n 12
+            echo "== Roblox log files"
+            F=${'$'}($LOG_FILES); echo "${'$'}{F:-none found}"
+            [ -n "${'$'}F" ] && grep -a -h -E '$JOIN_RE' ${'$'}F 2>/dev/null | tail -n 3
+            echo "== All Roblox sockets (UDP, incl. unconnected): ${'$'}(cat /proc/net/udp /proc/net/udp6 2>/dev/null | grep -c " $robloxUid ")"
+            [ -n "${'$'}R" ] && { echo "== Roblox log lines about servers"; logcat -d -v brief --pid=${'$'}R -t 3000 2>/dev/null | grep -i -E 'udmux|joining|server|connect|replicat' | tail -n 8; }
             [ -n "${'$'}R" ] && { echo "== Roblox's last log lines"; logcat -d -v brief --pid=${'$'}R -t 400 2>/dev/null | tail -n 8; }
             echo "== Foreground: ${'$'}(dumpsys activity activities 2>/dev/null | grep -m 1 -E 'topResumedActivity|mResumedActivity')"
         """.trimIndent()

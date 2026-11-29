@@ -184,6 +184,21 @@ class NightstrapTest {
     }
 
     @Test
+    fun joinLinesCountOnce() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val joins = ArrayList<Roblox.Join>()
+        val sampler = StatsSampler(ctx, onJoin = { j, _ -> joins += j }) { }
+        val line = "@J [FLog::Output] ! Joining game '8f2c41aa-1111-2222-3333-444455556666' place 606849621 at 10.36.2.14"
+        sampler.parse(listOf("@T 100.0 1.0", line))
+        sampler.parse(listOf("@T 101.0 1.0", line)) // the same line from the log file again
+        assertEquals(1, joins.size)
+        assertEquals(606849621L, joins[0].placeId)
+        // The PC wording, from a log file
+        val pc = Roblox.parseJoin("[FLog::Output] UDMUX Address = 128.116.97.3, Port = 58123 | RCC Server Address = 10.36.2.14, Port = 58123")!!
+        assertEquals("128.116.97.3", pc.ip)
+    }
+
+    @Test
     fun searchParses() {
         val json = """{"searchResults":[
             {"contentGroupType":"Game","contents":[

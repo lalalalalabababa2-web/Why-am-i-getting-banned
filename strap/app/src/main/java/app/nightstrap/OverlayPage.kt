@@ -118,12 +118,12 @@ class OverlayPage(private val a: MainActivity) : Page {
         val lc = ui.card(list, "Look", icon = R.drawable.ic_palette)
         lc.addView(ui.label("Size"))
         lc.addView(ui.segmented(listOf("Small", "Medium", "Large"), settings.size) { settings.size = it; OverlayService.refresh(a) })
-        lc.addView(ui.label("Opacity"))
+        lc.addView(ui.label("Background", "The numbers always stay solid"))
         val opValue = ui.text("${settings.opacity}%", 14f, C.accent, bold = true)
         val opRow = ui.hbox()
-        opRow.addView(ui.slider(70, settings.opacity - 30) { p ->
-            settings.opacity = p + 30
-            opValue.text = "${p + 30}%"
+        opRow.addView(ui.slider(100, settings.opacity.coerceIn(0, 100)) { p ->
+            settings.opacity = p
+            opValue.text = "$p%"
             OverlayService.refresh(a)
         }, LinearLayout.LayoutParams(0, WRAP, 1f))
         opRow.addView(opValue, LinearLayout.LayoutParams(ui.dp(48), WRAP))

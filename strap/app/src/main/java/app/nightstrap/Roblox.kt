@@ -183,11 +183,16 @@ object Roblox {
 
     private val joinRe = Regex("Joining game '([0-9a-fA-F-]{8,})' place (\\d+) at ([0-9a-fA-F.:]+)")
     private val udmuxRe = Regex("Connecting to UDMUX server ([0-9a-fA-F.:]+?):(\\d+)")
+    /** The PC client's wording: "UDMUX Address = <ip>, Port = <port> | RCC Server Address = <ip>, Port = …". */
+    private val udmuxAddrRe = Regex("UDMUX Address = ([0-9a-fA-F.:]+?),")
+    private val rccRe = Regex("RCC Server Address = ([0-9a-fA-F.:]+?),")
 
-    /** Reads Roblox's "! Joining game '<job>' place <id> at <ip>" and "Connecting to UDMUX server <ip>:<port>" lines. */
+    /** Reads the lines Roblox logs when it joins a server, in the Android and PC client's wordings. */
     fun parseJoin(line: String): Join? {
         joinRe.find(line)?.let { return Join(it.groupValues[1], it.groupValues[2].toLongOrNull(), it.groupValues[3]) }
         udmuxRe.find(line)?.let { return Join(null, null, it.groupValues[1]) }
+        udmuxAddrRe.find(line)?.let { return Join(null, null, it.groupValues[1]) }
+        rccRe.find(line)?.let { return Join(null, null, it.groupValues[1]) }
         return null
     }
 

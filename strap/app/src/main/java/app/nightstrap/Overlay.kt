@@ -201,7 +201,9 @@ internal class Panel(
         orientation = VERTICAL
         val pad = (8 * d).roundToInt()
         setPadding(pad, (6 * d).roundToInt(), pad, (6 * d).roundToInt())
-        background = GradientDrawable().apply { setColor(OC.bg); cornerRadius = 12 * d }
+        // Opacity is the background's only: the numbers stay solid and readable over any game.
+        val bgAlpha = (settings.opacity.coerceIn(0, 100) * 255 / 100)
+        background = GradientDrawable().apply { setColor((OC.bg and 0x00FFFFFF) or (bgAlpha shl 24)); cornerRadius = 12 * d }
         val shown = settings.shown
         banner = tv(sp * 0.9f, bold = true).apply { setTextColor(OC.graph); visibility = GONE }
         addView(banner, LayoutParams(WRAP, WRAP))
@@ -276,7 +278,8 @@ internal class Panel(
         line("batt", s.batteryPct?.let { "$it%" + if (s.charging) " ⚡" else "" })
         line("clock", DateFormat.getTimeInstance(DateFormat.SHORT).format(Date()))
         line("session", if (sessionStart > 0) elapsed(System.currentTimeMillis() - sessionStart) else null)
-        line("server", s.serverWhere)
+        val where = s.serverWhere
+        line("server", where ?: if (s.robloxRunning == true) "looking…" else null, if (where == null) OC.dim else OC.text)
     }
 
     private fun elapsed(ms: Long): String {
@@ -693,7 +696,7 @@ class OverlayService : Service() {
             y = settings.y
             // Android blocks touches through an overlay more opaque than 80%, so a click-through
             // panel is capped there.
-            alpha = (settings.opacity / 100f).coerceIn(0.3f, if (locked) 0.8f else 1f)
+            alpha = if (locked) 0.8f else 1f
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
         val p = Panel(
