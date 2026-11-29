@@ -1,0 +1,401 @@
+package app.nightstrap
+
+import android.content.DialogInterface
+import android.graphics.Typeface
+import android.text.Editable
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.text.format.DateUtils
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import org.json.JSONException
+
+/** The flag editor: presets, the allowlisted settings as controls, and the raw list. */
+class FlagsPage(private val a: MainActivity) : Page {
+    private val ui = a.ui
+    private val store = a.store
+    private val list = ui.vbox(16, 8)
+    private val scroll = ScrollView(a).apply { clipToPadding = false; addView(list) }
+    override val view: View
+
+    private lateinit var statusTitle: TextView
+    private lateinit var statusBody: TextView
+    private lateinit var allTitle: TextView
+    private lateinit var allBox: LinearLayout
+
+    init {
+        val bar = ui.hbox().apply {
+            setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(10))
+            setBackgroundColor(C.bg)
+        }
+        bar.addView(ui.button("Apply", Ui.Kind.Primary) { a.applyFlags(restart = false) }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        bar.addView(
+            ui.button("Apply + restart Roblox", Ui.Kind.Secondary) { a.applyFlags(restart = true) },
+            LinearLayout.LayoutParams(0, WRAP, 1.4f).apply { leftMargin = ui.dp(8) },
+        )
+        view = LinearLayout(a).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+            addView(ui.divider().apply { (layoutParams as LinearLayout.LayoutParams).setMargins(0, 0, 0, 0) })
+            addView(bar)
+        }
+        build()
+    }
+
+    /** Rebuilds every control from the store, for presets, imports and raw edits. */
+    private fun build() {
+        val y = scroll.scrollY
+        list.removeAllViews()
+        statusCard()
+        presetsCard()
+        renderingCard()
+        detailCard()
+        allFlagsCard()
+        renderAll()
+        refresh()
+        scroll.post { scroll.scrollTo(0, y) }
+    }
+
+    /** After a control changes one flag: the list and status follow; the controls are already right. */
+    private fun changed() {
+        renderAll()
+        refresh()
+    }
+
+    override fun refresh() {
+        if (!::statusTitle.isInitialized) return
+        val m = a.method()
+        val p = a.prefs
+        val installed = Roblox.info(a) != null
+        val (title, color) = when {
+            !installed -> "Roblox isn't installed" to C.bad
+            p.appliedAt == 0L -> "Not applied yet" to C.warn
+            p.appliedFingerprint != store.fingerprint() -> "Changed since you last applied" to C.warn
+            p.appliedRobloxVersion != Roblox.versionCode(a) -> "Roblox updated since you applied" to C.warn
+            else -> "Applied " + DateUtils.getRelativeTimeSpanString(p.appliedAt, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS) to C.good
+        }
+        statusTitle.text = title
+        statusTitle.setTextColor(color)
+        val how = when (m) {
+            Method.SHIZUKU -> "Shizuku writes them to ${Writer.TMP}" + if (Writer.privileged(m)) " and Roblox's own folder." else "."
+            Method.ROOT -> "Root writes them to ${Writer.TMP} and Roblox's own folder."
+            else -> "No Shizuku or root yet, so Apply gives you an adb command instead (Setup tab to change that)."
+        }
+        val n = store.size
+        val ignored = store.entries.count { it.first !in Allowlist }
+        statusBody.text = buildString {
+            append("$n flag${if (n == 1) "" else "s"}")
+            if (ignored > 0) append(", $ignored outside Roblox's allowlist")
+            append(". ").append(how)
+            append(" Roblox reads them when it starts.")
+        }
+    }
+
+    // ---- cards
+
+    private fun statusCard() {
+        val c = ui.card(list)
+        statusTitle = ui.title("")
+        statusBody = ui.body("").apply { setPadding(0, ui.dp(4), 0, 0) }
+        c.addView(statusTitle)
+        c.addView(statusBody)
+        c.addView(ui.row(
+            ui.button("Check file", Ui.Kind.Secondary) { checkFile() },
+            ui.button("Remove from phone", Ui.Kind.Danger) { confirmRemove() },
+        ))
+    }
+
+    private fun presetsCard() {
+        val c = ui.card(list, "Presets", "Each one resets the settings below. Flags you added yourself stay.")
+        Presets.all.forEachIndexed { i, p ->
+            if (i > 0) c.addView(ui.divider())
+            val r = ui.hbox().apply {
+                setPadding(0, ui.dp(8), 0, ui.dp(8))
+                background = ui.pressable(0x00000000, 12f)
+                setOnClickListener {
+                    Presets.apply(store, p)
+                    build()
+                    a.toast("${p.name} loaded. Tap Apply to write it.")
+                }
+            }
+            val t = ui.vbox()
+            t.addView(ui.text(p.name, 15f, C.text, bold = true))
+            t.addView(ui.caption(p.about).apply { setPadding(0, ui.dp(2), ui.dp(8), 0) })
+            r.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f))
+            r.addView(ui.text("Use", 14f, C.accent, bold = true))
+            c.addView(r)
+        }
+    }
+
+    private fun on(name: String) = store[name].equals("True", ignoreCase = true)
+
+    private fun renderingCard() {
+        val c = ui.card(list, "Rendering")
+
+        c.addView(ui.label("Graphics API", "Vulkan is often smoother on newer phones. OpenGL can fix flicker or crashes on older GPUs."))
+        val api = when {
+            on(F.VULKAN) -> 1
+            on(F.OPENGL) -> 2
+            else -> 0
+        }
+        c.addView(ui.segmented(listOf("Default", "Vulkan", "OpenGL"), api) { i ->
+            store.setAll(mapOf(F.VULKAN to if (i == 1) "True" else null, F.OPENGL to if (i == 2) "True" else null))
+            changed()
+        })
+
+        c.addView(ui.label("Anti-aliasing (MSAA)", "Smooths jagged edges. Off is the cheapest; 4x and up cost a lot on a phone."))
+        val msaaValues = listOf(null, "1", "2", "4", "8")
+        c.addView(ui.segmented(listOf("Default", "Off", "2x", "4x", "8x"), msaaValues.indexOf(store[F.MSAA]).coerceAtLeast(0)) { i ->
+            store.set(F.MSAA, msaaValues[i])
+            changed()
+        })
+
+        c.addView(ui.label("Texture quality"))
+        val tex = if (on(F.TEX_ON)) (store[F.TEX]?.toIntOrNull()?.coerceIn(0, 3)?.plus(1) ?: 0) else 0
+        c.addView(ui.segmented(listOf("Default", "Lowest", "Low", "Medium", "High"), tex) { i ->
+            if (i == 0) store.setAll(mapOf(F.TEX_ON to null, F.TEX to null))
+            else store.setAll(mapOf(F.TEX_ON to "True", F.TEX to (i - 1).toString()))
+            changed()
+        })
+
+        // Graphics level: a switch to take over from Roblox's own slider, then 1-21.
+        val level = store[F.QUALITY]?.toIntOrNull()?.coerceIn(1, 21)
+        val value = ui.text(level?.toString() ?: "Off", 15f, if (level != null) C.accent else C.text3, bold = true)
+        val slider = ui.slider(20, (level ?: 10) - 1) { p ->
+            value.text = (p + 1).toString()
+            store.set(F.QUALITY, (p + 1).toString())
+            changed()
+        }.apply { isEnabled = level != null; alpha = if (level != null) 1f else 0.4f }
+        val head = ui.hbox()
+        head.addView(ui.toggle("Force graphics level", "1 is lowest, 21 is highest. Overrides the in-game slider.", level != null) { enabled ->
+            slider.isEnabled = enabled
+            slider.alpha = if (enabled) 1f else 0.4f
+            store.set(F.QUALITY, if (enabled) (slider.progress + 1).toString() else null)
+            value.text = if (enabled) (slider.progress + 1).toString() else "Off"
+            value.setTextColor(if (enabled) C.accent else C.text3)
+            changed()
+        }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        c.addView(ui.space(6))
+        c.addView(head)
+        val sliderRow = ui.hbox()
+        sliderRow.addView(slider, LinearLayout.LayoutParams(0, WRAP, 1f))
+        sliderRow.addView(value, LinearLayout.LayoutParams(ui.dp(40), WRAP).apply { leftMargin = ui.dp(4) })
+        value.textAlignment = View.TEXT_ALIGNMENT_VIEW_END
+        c.addView(sliderRow)
+
+        c.addView(ui.divider())
+        c.addView(boolToggle(F.VOXEL, "Freeze lighting updates", "Stops the voxel lighting from recalculating. Easier on the GPU; lights and shadows can go stale."))
+        c.addView(boolToggle(F.SKY, "Gray sky", "Swaps the skybox for flat gray. A small saving, and it looks plain."))
+        c.addView(boolToggle(F.DPI, "Ignore display scaling", "A PC flag for high-DPI screens. What it does on a phone depends on the phone."))
+    }
+
+    private fun detailCard() {
+        val c = ui.card(list, "Grass and detail")
+        val noGrass = store[F.GRASS_MIN] == "0" && store[F.GRASS_MAX] == "0"
+        c.addView(ui.toggle("No grass", "Draw distance for terrain grass set to zero.", noGrass) { v ->
+            store.setAll(mapOf(F.GRASS_MIN to if (v) "0" else null, F.GRASS_MAX to if (v) "0" else null))
+            changed()
+        })
+        c.addView(ui.toggle("Still grass", "Grass motion factor set to zero (the reduced-motion setting for grass).", store[F.GRASS_MOTION] == "0") { v ->
+            store.set(F.GRASS_MOTION, if (v) "0" else null)
+            changed()
+        })
+        val lowLod = F.LOD.all { store[it] == "0" }
+        c.addView(ui.toggle("Lowest mesh detail", "Meshes and unions switch to their lowest level of detail straight away. A big win on busy maps.", lowLod) { v ->
+            store.setAll(F.LOD.associateWith { if (v) "0" else null })
+            changed()
+        })
+    }
+
+    private fun boolToggle(name: String, title: String, about: String) =
+        ui.toggle(title, about, on(name)) { v ->
+            store.set(name, if (v) "True" else null)
+            changed()
+        }
+
+    private fun allFlagsCard() {
+        val c = ui.card(list)
+        allTitle = ui.title("")
+        c.addView(allTitle)
+        c.addView(ui.caption(
+            "Everything that goes into ClientAppSettings.json. Since September 2025 Roblox only listens to the " +
+                "${Allowlist.names.size} allowlisted flags and skips the rest, though extras are still written.",
+        ).apply { setPadding(0, ui.dp(4), 0, ui.dp(6)) })
+        allBox = ui.vbox()
+        c.addView(allBox)
+        c.addView(ui.row(
+            ui.button("Add flag", Ui.Kind.Secondary) { editFlag(null) },
+            ui.button("Import JSON", Ui.Kind.Secondary) { importJson() },
+        ))
+        c.addView(ui.row(
+            ui.button("Copy JSON", Ui.Kind.Secondary) { a.copy("ClientAppSettings.json", store.toJson()) },
+            ui.button("Clear all", Ui.Kind.Danger) {
+                if (store.size == 0) return@button
+                a.dialog("Clear every flag?", "This only empties the list here. The file on the phone changes when you tap Apply.")
+                    .setPositiveButton("Clear") { _, _ -> store.clear(); build() }
+                    .setNegativeButton("Cancel", null).show()
+            },
+            topGap = 8,
+        ))
+    }
+
+    private fun renderAll() {
+        val entries = store.entries
+        allTitle.text = if (entries.isEmpty()) "All flags" else "All flags · ${entries.size}"
+        allBox.removeAllViews()
+        if (entries.isEmpty()) {
+            allBox.addView(ui.body("None yet. Pick a preset, flip a setting above, or add your own.").apply {
+                setPadding(0, ui.dp(6), 0, ui.dp(2))
+            })
+            return
+        }
+        for ((name, value) in entries) {
+            val r = ui.hbox().apply {
+                setPadding(0, ui.dp(8), 0, ui.dp(8))
+                background = ui.pressable(0x00000000, 10f)
+                setOnClickListener { editFlag(name) }
+            }
+            val t = ui.vbox()
+            t.addView(ui.text(name, 13.5f, C.text, mono = true).apply {
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+            })
+            t.addView(ui.text(value, 13f, C.accent, mono = true).apply {
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, ui.dp(2), 0, 0)
+            })
+            r.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f).apply { rightMargin = ui.dp(8) })
+            r.addView(if (name in Allowlist) ui.badge("allowlisted", C.good) else ui.badge("ignored", C.text3))
+            allBox.addView(r)
+        }
+    }
+
+    // ---- dialogs
+
+    private fun editFlag(existing: String?) {
+        val box = ui.vbox(20, 8)
+        val name = ui.input("Flag name, e.g. FIntDebugForceMSAASamples").apply {
+            typeface = Typeface.MONOSPACE
+            setText(existing ?: "")
+        }
+        val value = ui.input("Value").apply {
+            typeface = Typeface.MONOSPACE
+            setText(existing?.let { store[it] } ?: "")
+        }
+        val hint = ui.caption(FlagNames.hint(existing ?: "")).apply { setPadding(0, ui.dp(8), 0, 0) }
+        name.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                hint.text = FlagNames.hint(s.toString().trim())
+                hint.setTextColor(C.text3)
+            }
+        })
+        box.addView(name)
+        box.addView(ui.space(8))
+        box.addView(value)
+        box.addView(hint)
+
+        val b = a.dialog(if (existing == null) "Add flag" else "Edit flag", view = box)
+            .setPositiveButton("Save", null)
+            .setNegativeButton("Cancel", null)
+        if (existing != null) b.setNeutralButton("Delete") { _, _ -> store.set(existing, null); build() }
+        val d = b.create()
+        d.setOnShowListener {
+            d.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val n = name.text.toString().trim()
+                val v = FlagNames.normalize(n, value.text.toString()) ?: ""
+                val problem = FlagNames.problem(n, v)
+                if (problem != null) {
+                    hint.text = problem
+                    hint.setTextColor(C.bad)
+                    return@setOnClickListener
+                }
+                if (existing != null && existing != n) store.set(existing, null)
+                store.set(n, v)
+                d.dismiss()
+                build()
+            }
+        }
+        d.show()
+    }
+
+    private fun importJson() {
+        val box = ui.vbox(20, 8)
+        val input = ui.input("Paste a ClientAppSettings.json here", singleLine = false).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 12.5f
+            minLines = 6
+            maxLines = 12
+            a.clipboardText()?.trim()?.takeIf { it.startsWith("{") }?.let { setText(it) }
+        }
+        val error = ui.caption("Merge adds to your flags. Replace swaps them all out.").apply { setPadding(0, ui.dp(8), 0, 0) }
+        box.addView(input)
+        box.addView(error)
+        val d = a.dialog("Import flags", view = box)
+            .setPositiveButton("Merge", null)
+            .setNeutralButton("Replace", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        d.setOnShowListener {
+            fun go(replace: Boolean) {
+                try {
+                    val n = store.importJson(input.text.toString(), replace)
+                    d.dismiss()
+                    build()
+                    a.toast("Imported $n flag${if (n == 1) "" else "s"}")
+                } catch (e: JSONException) {
+                    error.text = "That isn't a JSON object: ${e.message}"
+                    error.setTextColor(C.bad)
+                }
+            }
+            d.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener { go(false) }
+            d.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener { go(true) }
+        }
+        d.show()
+    }
+
+    private fun checkFile() {
+        val m = a.method()
+        if (m == Method.MANUAL) {
+            a.dialog("Needs Shizuku or root", "Reading the file back needs the same access as writing it. Set up Shizuku on the Setup tab.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        a.background({ Writer.readBack(m) }) { r ->
+            val e = r.getOrElse { Exec.fail(it.message ?: "failed") }
+            val box = ui.vbox(20, 4)
+            box.addView(ui.output(e.text.ifBlank { "(empty)" }))
+            a.dialog("On the phone now", view = ScrollView(a).apply { addView(box) })
+                .setPositiveButton("OK", null).show()
+        }
+    }
+
+    private fun confirmRemove() {
+        val m = a.method()
+        if (m == Method.MANUAL) {
+            val cmd = "adb shell rm -f ${Writer.TMP}"
+            a.dialog("Remove with adb", "Without Shizuku or root, remove the file from a computer:\n\n$cmd")
+                .setPositiveButton("Copy command") { _, _ -> a.copy("adb command", cmd) }
+                .setNegativeButton("Close", null).show()
+            return
+        }
+        a.dialog("Remove the flags from the phone?", "Deletes ClientAppSettings.json, so Roblox goes back to its defaults on its next start. Your list here stays.")
+            .setPositiveButton("Remove") { _, _ ->
+                a.background({ Writer.remove(m) }) { r ->
+                    val e = r.getOrElse { Exec.fail(it.message ?: "failed") }
+                    if (e.ok) {
+                        a.prefs.clearApplied()
+                        a.toast("Removed. Restart Roblox to drop them.")
+                    } else {
+                        a.dialog("Couldn't remove it", e.text).setPositiveButton("OK", null).show()
+                    }
+                    refresh()
+                }
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+}

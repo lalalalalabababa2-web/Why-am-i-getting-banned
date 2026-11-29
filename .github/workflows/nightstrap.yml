@@ -1,0 +1,79 @@
+name: Nightstrap
+
+# Builds whenever the app (strap/) or this file changes, on any branch.
+on:
+  push:
+    paths:
+      - 'strap/**'
+      - '.github/workflows/nightstrap.yml'
+  workflow_dispatch:
+
+# The same pinned actions as the Offline AI workflow.
+permissions:
+  contents: write
+
+concurrency:
+  group: nightstrap-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: Test and build the APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Android platform
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "platforms;android-37.2" > /dev/null
+
+      # Robolectric: link parsing, the flag file, and every tab started and drawn on the JVM.
+      - name: Tests
+        run: ci/gradle.sh -p strap :app:testDebugUnitTest
+
+      - name: Build
+        run: ci/gradle.sh -p strap :app:assembleRelease
+
+      - name: Check the APK
+        run: |
+          cp strap/app/build/outputs/apk/release/app-release.apk Nightstrap.apk
+          ls -la Nightstrap.apk
+          BT=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
+          "$ANDROID_HOME/build-tools/$BT/apksigner" verify --print-certs Nightstrap.apk
+          "$ANDROID_HOME/build-tools/$BT/aapt2" dump badging Nightstrap.apk | head -4
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Nightstrap-apk
+          path: |
+            Nightstrap.apk
+            strap/app/build/screens
+          if-no-files-found: error
+          retention-days: 30
+
+      # A release with a fixed name, so the download link never changes:
+      # https://github.com/<owner>/<repo>/releases/download/nightstrap-latest/Nightstrap.apk
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BT=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
+          VERSION=$("$ANDROID_HOME/build-tools/$BT/aapt2" dump badging Nightstrap.apk | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          cat > notes.md <<EOF
+          Nightstrap $VERSION, built from ${GITHUB_SHA::7} on \`${GITHUB_REF_NAME}\`. Its tests passed before it was published.
+
+          A Roblox flag manager and launcher for Android. Install: open Nightstrap.apk on the phone and allow installs from your browser when Android asks. Each new build installs over the last one.
+
+          Writes flags with Shizuku (no root) or root; see strap/README.md for setup.
+          EOF
+          gh release delete nightstrap-latest --cleanup-tag --yes 2>/dev/null || true
+          gh release create nightstrap-latest Nightstrap.apk --target "$GITHUB_SHA" --title "Nightstrap $VERSION" --notes-file notes.md --latest=false
