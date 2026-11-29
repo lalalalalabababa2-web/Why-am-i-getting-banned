@@ -229,13 +229,25 @@ final class HumModel: ObservableObject {
         }
     }
 
+    /** The delay the tones are played ahead by, and Auto ANC's own measurement. */
+    var delayInfo: String? {
+        let st = status
+        var parts: [String] = []
+        let bt = outputs.first { $0.id == outputID }?.transport == HK_TRANSPORT_BLUETOOTH
+        if st.latency_ms > 0 {
+            parts.append(String(format: bt ? "Bluetooth delay %.0f ms" : "Delay %.0f ms", Double(st.latency_ms))
+                         + ", so the tones are sent that far ahead.")
+        }
+        if mode == HK_MODE_ANC && st.loop_delay_ms >= 0 {
+            parts.append(String(format: "Auto ANC measured %.0f ms from a change to the mic hearing it.", Double(st.loop_delay_ms)))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
     var deviceWarnings: [String] {
         var w: [String] = []
         let out = outputs.first { $0.id == outputID }
         let inp = inputs.first { $0.id == inputID }
-        if out?.transport == HK_TRANSPORT_BLUETOOTH {
-            w.append("Bluetooth adds 150–300 ms of shifting delay, so the anti-hum can't stay lined up. Plug the Evo's aux cable into the Mac's headphone jack and pick External Headphones.")
-        }
         if inp?.transport == HK_TRANSPORT_BLUETOOTH && mode != HK_MODE_MANUAL {
             w.append("A Bluetooth mic forces the headphones into call mode. Use the Mac's mic or a wired one.")
         }
@@ -245,7 +257,9 @@ final class HumModel: ObservableObject {
         }
         if mode != HK_MODE_MANUAL, let o = out, let i = inp, o.clock != 0, i.clock != 0, o.clock != i.clock {
             w.append(mode == HK_MODE_LOCK
-                     ? "The mic and headphones run on separate clocks, so a by-ear tuning will drift over a few minutes."
+                     ? (o.transport == HK_TRANSPORT_BLUETOOTH
+                        ? "Bluetooth headphones run on their own clock, so a by-ear tuning can slide out of line over a few minutes, or at once if the headset glitches. Nudge the phase again when the hum comes back."
+                        : "The mic and headphones run on separate clocks, so a by-ear tuning will drift over a few minutes.")
                      : "The mic and headphones run on separate clocks. Auto ANC keeps up with that.")
         }
         if micSilent {
@@ -338,6 +352,9 @@ struct DevicesBox: View {
                         m.reopen()
                     }
                     Spacer()
+                }
+                if let info = m.delayInfo {
+                    Text(info).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach(m.deviceWarnings, id: \.self) { w in
                     Label(w, systemImage: "exclamationmark.triangle.fill")

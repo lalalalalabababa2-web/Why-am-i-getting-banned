@@ -46,6 +46,8 @@ typedef struct hk_status {
     int    find_state;
     float  input_rms_db;    /* broadband mic level, dBFS */
     float  dither_floor_db; /* how deep ANC can go with its path-tracking wobble */
+    float  latency_ms;      /* output + input delay the platform reported (hk_set_latency), 0 = unknown */
+    float  loop_delay_ms;   /* ANC: measured delay from a weight change to the mic hearing it, -1 = not yet */
 } hk_status;
 
 typedef struct hk_harmonic_status {
@@ -68,6 +70,11 @@ void hk_init(void);
 void hk_set_output_rate(double hz);
 void hk_set_input_rate(double hz);
 void hk_set_input_active(int active);
+/* How late things are, as the platform reports it, in seconds. output: from the render callback to
+ * the sound leaving the headphones (Bluetooth included). input: from the sound reaching the mic to
+ * the capture callback. The tones are advanced by that much, so a tuning holds while the hum's
+ * frequency wanders and when the delay changes. 0, 0 = unknown (the default). Any thread. */
+void hk_set_latency(double output_s, double input_s);
 
 /* audio threads */
 void hk_render(float* out, int frames, int channels);

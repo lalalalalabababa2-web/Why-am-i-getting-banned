@@ -14,6 +14,15 @@
 // Everything works on per-segment phasors, not per-sample filters, so the few milliseconds of
 // CoreAudio latency only shift a phase the adaptation absorbs. That is what makes tonal ANC
 // possible off-device, and also why broadband ANC isn't.
+//
+// Bluetooth adds 150-300 ms instead of a few, which changes two things:
+//   - ANC has to wait that long after every weight change before the mic segment means anything.
+//     Calibration measures the real delay (a probe step, timed in short blocks) instead of
+//     assuming one, and every later segment waits for it.
+//   - A tone made now is heard a delay later, by when the hum has moved on f * delay cycles. If
+//     the hum's frequency wanders, that offset wanders with it. The platform's reported latency
+//     (hk_set_latency) is turned into a phase lead of f * delay, so the alignment no longer
+//     depends on f, and a reported change in the delay is followed without retuning.
 
 #include "hk_core.h"
 
@@ -37,7 +46,15 @@ constexpr double TAU = 2.0 * PI;
 constexpr double MIN_WINDOW_S = 0.08;
 constexpr int    MIN_CYCLES = 5;          // >= 5 keeps the noise bins off the harmonics
 constexpr int    NOISE_BIN_OFF = 3;       // noise is read 3 DFT bins either side of each harmonic
-constexpr double ANC_SETTLE_S = 0.12;     // after a weight change: output buffer + smoothing + mic buffer
+constexpr double ANC_SETTLE_S = 0.12;     // after a weight change: output buffer + smoothing + mic buffer (wired)
+constexpr double SETTLE_MAX_S = 1.5;      // nothing real is slower than this; Bluetooth is 0.15-0.35
+// Loop-delay scan (ANC calibration): the probe is switched on and the mic is read in short blocks
+// until it hears it. Blocks are whole cycles of the fundamental, at least 20 ms.
+constexpr double SCAN_BLOCK_S = 0.02;
+constexpr double SCAN_MIN_S = 0.5;
+constexpr double SCAN_MAX_S = 2.4;
+constexpr int    SCAN_MAX_BLOCKS = 160;   // 2.4 s of >= 20 ms blocks, with room to spare
+constexpr int    CAL_POST = 100;          // calibration step: the probe is off again after the scan
 constexpr double SMOOTH_S = 0.008;        // output weight smoothing (no clicks)
 constexpr double W_MAX = 0.1;             // per-harmonic output cap, -20 dBFS
 constexpr double OUT_CLIP = 0.5;
@@ -53,6 +70,8 @@ constexpr double LOCK_SNR = 3.0;          // ~10 dB over the neighbouring noise
 constexpr double ANC_MU_FAST = 0.25;      // while far from cancelled
 constexpr double ANC_MU_SLOW = 0.08;      // once within 10 dB: less noise in the weights
 constexpr double S_BETA = 0.03;
+constexpr double SEG_REF_S = 0.2;         // the ANC segment the per-segment gains above were set for (wired)
+constexpr int    REFIT_HOLDOFF = 8;       // segments after a re-fit in which more trouble means re-measure
 constexpr double WATCHDOG = 1.3;          // residual this far above the un-cancelled hum = diverging
 constexpr double DITHER_FRAC = 0.05;      // wobble at -26 dB re. the un-cancelled hum
 constexpr int    FIND_N = 1 << 16;
@@ -101,6 +120,7 @@ struct Shared {
     std::atomic<double> fs_in{48000.0};
     std::atomic<int> find_state{HK_FIND_IDLE};
     std::atomic<uint32_t> find_gen{0};
+    std::atomic<double> lat_out{0.0}, lat_in{0.0};   // platform-reported, seconds
 
     // input -> output
     std::atomic<double> f_live{60.0};
@@ -138,6 +158,7 @@ struct InState {
 
     // segment
     int pos = 0, settle = 0, win = 1;
+    double t_seg0 = 0;       // input time at this segment's start, seconds
     cpx acc[K], acc_lo[K], acc_hi[K];
     double ph_lo[K] = {}, ph_hi[K] = {}, inc_lo[K] = {}, inc_hi[K] = {};
     double sumsq = 0;
@@ -146,7 +167,9 @@ struct InState {
 
     // PLL
     bool acquired = false, locked = false;
-    double phi_target = 0, integ = 0;
+    double phi_target = 0;
+    double f_int = 0;        // integral path, Hz off f_nom
+    double df_locked = 0;    // where the PLL sat (Hz off f_nom) the last time it was locked
     int good = 0, bad = 0;
     int pll_k = 0;
 
@@ -157,8 +180,20 @@ struct InState {
     bool active[K] = {};
     cpx W[K], Wapp[K], Wapp_prev[K], E_prev[K], S[K];
     cpx cal_e0[K], cal_sp[K];
+    double cal_n0[K] = {};
+    // loop delay: publish a weight -> render -> headphones -> mic -> this thread
+    double settle_run = ANC_SETTLE_S;   // what every ANC segment waits for (measured delay + margin)
+    double settle_extra = 0;            // one-off: let a probe die away before re-measuring the hum
+    double loop_delay = -1;             // measured, seconds; -1 = not yet
+    double scan_T = SCAN_MIN_S;
+    bool scanning = false;
+    int scan_n = 0, scan_len = 0;
+    cpx scan_Z[SCAN_MAX_BLOCKS][K];
+    cpx scan_pre[K], scan_post[K];      // the hum alone, just before and just after the scan
+    double t_pre = 0, t_post = 0, t_scan0 = 0;   // when those were read (window centres), seconds
     double D0[K] = {}, D0_cal[K] = {};
     int diverge[K] = {};
+    int since_refit = 1 << 20;
     bool prev_valid = false;
     int parity = 0;
     double reduction[K] = {};
@@ -174,11 +209,25 @@ void publish_w(InState& s) {
     for (int k = 0; k < K; k++) g.w_anc[k].store(s.active[k] ? s.Wapp[k] : cpx(0));
 }
 
+int seg_len(double f, double fs) {
+    const int cycles = std::max(MIN_CYCLES, (int)std::ceil(MIN_WINDOW_S * f));
+    return std::max(16, (int)std::lround(cycles * fs / f));
+}
+int block_len(double f, double fs) {
+    const int cycles = std::max(1, (int)std::ceil(SCAN_BLOCK_S * f));
+    return std::max(16, (int)std::lround(cycles * fs / f));
+}
+
 void setup_segment(InState& s) {
     const double f = s.f;
-    const int cycles = std::max(MIN_CYCLES, (int)std::ceil(MIN_WINDOW_S * f));
-    s.win = std::max(16, (int)std::lround(cycles * s.fs / f));
-    s.settle = (s.mode == HK_MODE_ANC) ? (int)std::lround(ANC_SETTLE_S * s.fs) : 0;
+    if (s.mode == HK_MODE_ANC && s.scanning) {
+        s.win = block_len(f, s.fs);   // back to back from the moment the probe was published
+        s.settle = 0;
+    } else {
+        s.win = seg_len(f, s.fs);
+        s.settle = (s.mode == HK_MODE_ANC) ? (int)std::lround((s.settle_run + s.settle_extra) * s.fs) : 0;
+        s.settle_extra = 0;
+    }
     s.pos = 0;
     const double T = s.win / s.fs;
     for (int k = 0; k < K; k++) {
@@ -201,6 +250,10 @@ void anc_idle(InState& s) {
     publish_w(s);
 }
 
+double reported_latency() {
+    return std::max(0.0, g.lat_out.load(std::memory_order_relaxed)) + std::max(0.0, g.lat_in.load(std::memory_order_relaxed));
+}
+
 void anc_start_cal(InState& s) {
     s.anc_state = HK_ANC_CALIBRATING;
     s.anc_err = HK_ANC_ERR_NONE;
@@ -208,13 +261,27 @@ void anc_start_cal(InState& s) {
     s.probe = PROBE_START;
     s.prev_valid = false;
     s.acquired = false;
-    s.integ = 0;
     s.locked = false;
+    s.scanning = false;
+    s.since_refit = 1 << 20;
+    // Measure at the frequency the PLL last held the hum at, not wherever it wandered off to while
+    // things went wrong: the hum mustn't turn during calibration.
+    s.f_int = s.df_locked;
+    s.f = s.f_nom + s.df_locked;
+    // Until the scan has measured the delay, go by what the platform says (if anything). A delay
+    // measured earlier on these same streams is kept: re-calibrating doesn't change the hardware.
+    const double hint = reported_latency();
+    if (s.loop_delay < 0) s.settle_run = std::clamp(1.3 * hint + 0.06, ANC_SETTLE_S, SETTLE_MAX_S);
+    s.scan_T = std::clamp(std::max(SCAN_MIN_S, s.loop_delay < 0 ? 1.5 * hint + 0.5 : 2.0 * s.loop_delay + 0.4), SCAN_MIN_S, SCAN_MAX_S);
+    // Whatever was playing (a re-calibration) has to die away before the hum is measured.
+    s.settle_extra = s.loop_delay < 0 ? 0.0 : s.loop_delay;
+    s.t_pre = 0;
     for (int k = 0; k < K; k++) {
         s.active[k] = g.enabled[k].load(std::memory_order_relaxed) != 0;
         s.W[k] = s.Wapp[k] = 0;
         s.S[k] = 0;
         s.cal_e0[k] = s.cal_sp[k] = 0;
+        s.cal_n0[k] = 0;
         s.D0[k] = s.D0_cal[k] = 0;
         s.diverge[k] = 0;
         s.reduction[k] = 0;
@@ -243,12 +310,12 @@ void sync_controls(InState& s) {
         s.f = s.f_disp = s.f_nom;
         s.acquired = false;
         s.locked = false;
-        s.integ = 0;
+        s.f_int = s.df_locked = 0;
     }
     if (mode != s.mode && mode == HK_MODE_LOCK) {
         s.acquired = false;
         s.locked = false;
-        s.integ = 0;
+        s.f_int = 0;
     }
     s.mode = mode;
     if (mode == HK_MODE_MANUAL) {
@@ -277,10 +344,12 @@ void sync_controls(InState& s) {
 // Type-2 PLL. P is the measured phasor at harmonic m (1-based); a phase error there is m times
 // the fundamental's. The target phase is kept across dropouts, so when the hum comes back the
 // tones return to the same alignment and a by-ear tuning survives.
-void pll_update(InState& s, cpx P, double noise, int m) {
+// ANC segments are as long as the loop delay makes them; gains per segment are scaled by gs
+// (segment length / SEG_REF_S) so the loop responds as fast in seconds as it does wired.
+void pll_update(InState& s, cpx P, double noise, int m, double gs = 1.0) {
     const double T = (s.settle + s.win) / s.fs;
     const bool anc = s.mode == HK_MODE_ANC;
-    const double KP = anc ? PLL_KP_ANC : PLL_KP_LOCK, KI = anc ? PLL_KI_ANC : PLL_KI_LOCK;
+    const double KP = anc ? PLL_KP_ANC * gs : PLL_KP_LOCK, KI = anc ? PLL_KI_ANC * gs * gs : PLL_KI_LOCK;
     if (std::abs(P) < LOCK_SNR * noise) {
         s.good = 0;
         if (++s.bad > 8) s.locked = false;
@@ -291,20 +360,17 @@ void pll_update(InState& s, cpx P, double noise, int m) {
     if (!s.acquired) {
         s.acquired = true;
         s.phi_target = ph;
-        s.integ = 0;
         s.good = 0;
         return;
     }
     const double e = wrap_pi(ph - s.phi_target);
-    s.integ += e;
-    const double scale = 1.0 / (TAU * T * m);
-    const double imax = PLL_MAX_DF / (KI * scale);
-    s.integ = std::clamp(s.integ, -imax, imax);
-    double df = (KP * e + KI * s.integ) * scale;
-    df = std::clamp(df, -PLL_MAX_DF, PLL_MAX_DF);
+    const double scale = 1.0 / (TAU * T * m);   // radians per segment at harmonic m -> Hz
+    s.f_int = std::clamp(s.f_int + KI * e * scale, -PLL_MAX_DF, PLL_MAX_DF);
+    const double df = std::clamp(KP * e * scale + s.f_int, -PLL_MAX_DF, PLL_MAX_DF);
     s.f = s.f_nom + df;
     s.good = std::fabs(e) < 0.35 ? s.good + 1 : 0;
     s.locked = s.good >= 5;
+    if (s.locked) s.df_locked = s.f_int;
 }
 
 double cal_weight(int step, double p) {
@@ -312,14 +378,121 @@ double cal_weight(int step, double p) {
     return (step % 2) ? p : -p;
 }
 
+// Loop-delay scan. +p is switched on and the mic read in short blocks: when does it hear it? Each
+// block's response is projected onto the final one, x = 0 before the probe arrives and 1 after; a
+// block it arrives partway through reads 1 - (how far in), so the arrival time comes out to a
+// fraction of a block. Harmonics are combined, each weighted by how loud its probe is.
+// The baseline (the hum alone) is read before the scan and again right after it with the probe
+// off, and drawn as a straight line between the two: if the hum is a little off the set frequency
+// it turns during the scan, and that turning must not pass for the probe arriving.
+struct ScanFit {
+    bool weak = true;
+    int onset = -1;
+    double delay = 0;
+};
+
+ScanFit scan_fit(const InState& s, bool interp) {
+    ScanFit r;
+    const int nb = std::min(s.scan_len, SCAN_MAX_BLOCKS);
+    const double B = block_len(s.f, s.fs) / s.fs;
+    const double noise_scale = std::sqrt((double)seg_len(s.f, s.fs) / block_len(s.f, s.fs));
+    const int q = std::max(4, nb / 4);   // blocks the final level is read from
+    auto base = [&](int j, int k) -> cpx {
+        if (!interp) return s.scan_pre[k];
+        const double a = (s.t_scan0 + (j + 0.5) * B - s.t_pre) / std::max(1e-6, s.t_post - s.t_pre);
+        return s.scan_pre[k] + (s.scan_post[k] - s.scan_pre[k]) * a;
+    };
+    cpx dZ[K];
+    double den = 0, snr2 = 0;
+    for (int k = 0; k < K; k++) {
+        dZ[k] = 0;
+        if (!s.active[k]) continue;
+        for (int j = nb - q; j < nb; j++) dZ[k] += s.scan_Z[j][k] - base(j, k);
+        dZ[k] /= (double)q;
+        den += std::norm(dZ[k]);
+        snr2 += std::norm(dZ[k]) / std::max(1e-24, std::pow(s.cal_n0[k] * noise_scale, 2));
+    }
+    r.weak = !(den > 0 && snr2 >= 9.0);   // the probe has to be 3x the noise in one block
+    if (r.weak) return r;
+    auto x = [&](int j) {
+        if (j < 0) return 0.0;
+        double v = 0;
+        for (int k = 0; k < K; k++)
+            if (s.active[k]) v += ((s.scan_Z[j][k] - base(j, k)) * std::conj(dZ[k])).real();
+        return std::clamp(v / den, 0.0, 1.0);
+    };
+    for (int j = 0; j + 2 < nb - q && r.onset < 0; j++)
+        if (x(j) >= 0.5 && x(j + 1) >= 0.5 && x(j + 2) >= 0.5) r.onset = j;
+    if (r.onset >= 0) r.delay = (r.onset + 1.0 - x(r.onset) - x(r.onset - 1)) * B;
+    return r;
+}
+
+double seg_center(const InState& s) { return s.t_seg0 + (s.settle + 0.5 * s.win) / s.fs; }
+
+void begin_scan(InState& s) {
+    s.scanning = true;
+    s.scan_n = 0;
+    s.scan_len = std::min(SCAN_MAX_BLOCKS, (int)std::ceil(s.scan_T * s.fs / block_len(s.f, s.fs)));
+    s.t_scan0 = s.t_seg0 + (double)(s.settle + s.win) / s.fs;   // the next segment is the first block
+    for (int k = 0; k < K; k++) s.Wapp[k] = s.active[k] ? cpx(s.probe) : cpx(0);
+    publish_w(s);
+}
+
+void anc_scan(InState& s, const cpx* Z) {
+    if (s.scan_n < SCAN_MAX_BLOCKS)
+        for (int k = 0; k < K; k++) s.scan_Z[s.scan_n][k] = Z[k];
+    if (++s.scan_n < s.scan_len) return;
+    // Probe off, and read the hum once more. A first guess at the delay says how long it takes to
+    // die away; without one, wait as long as the scan was.
+    const ScanFit pre = scan_fit(s, false);
+    const double settle_post = pre.onset >= 0 ? std::clamp(1.3 * pre.delay + 0.08, ANC_SETTLE_S, s.scan_T) : s.scan_T;
+    s.scanning = false;
+    s.cal_step = CAL_POST;
+    s.settle_extra = std::max(0.0, settle_post - s.settle_run);
+    for (int k = 0; k < K; k++) s.Wapp[k] = 0;
+    publish_w(s);
+}
+
+void anc_post(InState& s, const cpx* Z) {
+    for (int k = 0; k < K; k++) s.scan_post[k] = Z[k];
+    s.t_post = seg_center(s);
+    const ScanFit fit = scan_fit(s, true);
+    if (fit.onset < 0) {
+        // Too quiet to time: louder. Clearly heard but no clean step before the end: longer.
+        if (fit.weak ? s.probe >= PROBE_MAX : s.scan_T >= SCAN_MAX_S) { anc_fail(s, HK_ANC_ERR_NO_PATH); return; }
+        if (fit.weak) s.probe = std::min(PROBE_MAX, s.probe * 3.0);
+        else s.scan_T = std::min(SCAN_MAX_S, s.scan_T * 1.6);
+        for (int k = 0; k < K; k++) s.scan_pre[k] = Z[k];   // the probe is off: this is the new baseline
+        s.t_pre = s.t_post;
+        begin_scan(s);
+        return;
+    }
+    s.loop_delay = fit.delay;
+    s.settle_run = std::clamp(1.15 * s.loop_delay + 0.05, ANC_SETTLE_S, SETTLE_MAX_S);
+    for (int k = 0; k < K; k++) {
+        s.cal_e0[k] = Z[k];   // the freshest reading of the hum, for the first weights
+        s.Wapp[k] = s.active[k] ? cpx(s.probe) : cpx(0);
+    }
+    s.cal_step = 3;
+    publish_w(s);
+}
+
 // Segment schedule during calibration (W in effect during that segment):
-//   0: 0 (output fading in, ignored)   1,2: 0 -> hum level   3,5: +p   4,6: -p -> path
+//   0: 0 (whatever played before dies away, ignored)   1,2: 0 -> hum level and noise
+//   scan: +p, short blocks   post: 0 -> hum again, loop delay   3,5: +p   4,6: -p -> path
 void anc_cal(InState& s, const cpx* Z, const double* N) {
     const int st = s.cal_step;
+    if (st == CAL_POST) { anc_post(s, Z); return; }
     for (int k = 0; k < K; k++) {
         if (!s.active[k]) continue;
-        if (st == 1 || st == 2) s.cal_e0[k] += Z[k] * 0.5;
+        if (st == 1 || st == 2) { s.cal_e0[k] += Z[k] * 0.5; s.cal_n0[k] += N[k] * 0.5; }
         if (st >= 3) s.cal_sp[k] += ((st % 2) ? Z[k] : -Z[k]);
+    }
+    if (st == 1 || st == 2) s.t_pre += 0.5 * seg_center(s);
+    if (st == 2) {
+        for (int k = 0; k < K; k++) s.scan_pre[k] = s.cal_e0[k];
+        begin_scan(s);
+        return;
     }
     if (st < 6) {
         s.cal_step++;
@@ -364,11 +537,72 @@ void anc_cal(InState& s, const cpx* Z, const double* N) {
     publish_w(s);
 }
 
+// A change in the delay alone (a Bluetooth headset re-syncing its buffer, the cups shifting) turns
+// every harmonic's path at once. The path can then be read straight off the last two segments:
+// whatever changed in what we played (dW: the wobble, and the LMS stepping the wrong way) shows up
+// at the mic as S * dW, whatever the hum is doing. Both segments have to be from after the change,
+// which is why this waits for a third bad segment. If it doesn't hold, re-measure.
+bool anc_refit(InState& s, const cpx* Z, const double* N) {
+    if (!s.prev_valid) return false;
+    cpx Snew[K];
+    bool any = false;
+    for (int k = 0; k < K; k++) {
+        if (!s.active[k]) continue;
+        Snew[k] = s.S[k];
+        const cpx dW = s.Wapp[k] - s.Wapp_prev[k];
+        if (std::abs(dW * s.S[k]) < 6.0 * N[k]) {   // too little change to read the path from
+            if (s.diverge[k]) return false;
+            continue;
+        }
+        Snew[k] = (Z[k] - s.E_prev[k]) / dW;
+        const double ratio = std::abs(Snew[k]) / std::max(std::abs(s.S[k]), 1e-12);
+        if (ratio < 0.33 || ratio > 3.0) return false;   // not just a turn: something else changed
+        any = true;
+    }
+    if (!any) return false;
+    for (int k = 0; k < K; k++) {
+        if (!s.active[k]) continue;
+        cpx w = s.Wapp[k] - Z[k] / Snew[k];   // -(the hum, as the new path says it is) / path
+        if (std::abs(w) > W_MAX) w *= W_MAX / std::abs(w);
+        s.S[k] = Snew[k];
+        s.W[k] = s.Wapp[k] = w;
+        s.diverge[k] = 0;
+    }
+    s.prev_valid = false;
+    s.since_refit = 0;
+    publish_w(s);
+    return true;
+}
+
 void anc_run(InState& s, const cpx* Z, const double* N) {
     int pll_k = -1;   // the PLL follows the lowest active harmonic, always the same one
     cpx pll_P;
     for (int k = 0; k < K && pll_k < 0; k++) if (s.active[k]) pll_k = k;
-    if (pll_k >= 0 && pll_k != s.pll_k) { s.pll_k = pll_k; s.acquired = false; s.integ = 0; }
+    if (pll_k >= 0 && pll_k != s.pll_k) { s.pll_k = pll_k; s.acquired = false; s.f_int = 0; }
+
+    // Per-segment steps, scaled so that long (Bluetooth) segments adapt as fast in seconds.
+    const double gs = std::clamp((s.settle + s.win) / s.fs / SEG_REF_S, 1.0, 3.0);
+    const double beta = std::min(0.09, S_BETA * gs), s_lim = std::min(0.5, 0.2 * gs);
+    const double mu_fast = std::min(0.5, ANC_MU_FAST * gs), mu_slow = std::min(0.25, ANC_MU_SLOW * gs);
+    const double d_a = std::min(0.1, 0.03 * gs);
+
+    // Watchdog against the level measured at calibration: if we're making it louder (the cups
+    // moved a lot, the path flipped past 90 degrees, the Bluetooth delay jumped), first try a
+    // re-fit, then re-measure. A genuinely louder hum trips it too, which is fine.
+    s.since_refit++;
+    int worst = 0;
+    for (int k = 0; k < K; k++) {
+        if (!s.active[k]) continue;
+        if (std::abs(Z[k]) > WATCHDOG * s.D0_cal[k] && s.D0_cal[k] > 3.0 * N[k]) worst = std::max(worst, ++s.diverge[k]);
+        else s.diverge[k] = 0;
+    }
+    const bool may_refit = s.since_refit > REFIT_HOLDOFF;
+    if (worst >= 3 || (worst == 2 && !may_refit)) {
+        if (may_refit && anc_refit(s, Z, N)) return;
+        anc_start_cal(s);
+        return;
+    }
+
     for (int k = 0; k < K; k++) {
         if (!s.active[k]) continue;
         const cpx E = Z[k];
@@ -379,8 +613,8 @@ void anc_run(InState& s, const cpx* Z, const double* N) {
             const cpx dW = s.Wapp[k] - s.Wapp_prev[k];
             const cpx dE = E - s.E_prev[k];
             if (std::abs(S * dW) > N[k]) {
-                cpx step = S_BETA * (dE - S * dW) * std::conj(dW) / std::norm(dW);
-                const double lim = 0.2 * std::abs(S);
+                cpx step = beta * (dE - S * dW) * std::conj(dW) / std::norm(dW);
+                const double lim = s_lim * std::abs(S);
                 if (std::abs(step) > lim) step *= lim / std::abs(step);
                 S += step;
             }
@@ -390,18 +624,9 @@ void anc_run(InState& s, const cpx* Z, const double* N) {
 
         const cpx E0 = E - S * (s.Wapp[k] - s.W[k]);   // residual without the wobble
         const cpx Dhat = E - S * s.Wapp[k];             // the hum as it would be without us
-        s.D0[k] = 0.97 * s.D0[k] + 0.03 * std::abs(Dhat);
+        s.D0[k] = (1.0 - d_a) * s.D0[k] + d_a * std::abs(Dhat);
 
-        // Watchdog against the level measured at calibration: if we're making it louder (the cups
-        // moved a lot, the path flipped past 90 degrees), stop and re-measure. A genuinely louder
-        // hum trips it too, which is fine - it gets re-measured.
-        if (std::abs(E) > WATCHDOG * s.D0_cal[k] && s.D0_cal[k] > 3.0 * N[k]) {
-            if (++s.diverge[k] >= 2) { anc_start_cal(s); return; }
-        } else {
-            s.diverge[k] = 0;
-        }
-
-        const double mu = std::abs(E0) > 0.3 * s.D0[k] ? ANC_MU_FAST : ANC_MU_SLOW;
+        const double mu = std::abs(E0) > 0.3 * s.D0[k] ? mu_fast : mu_slow;
         s.W[k] -= mu * E0 / S;
         if (std::abs(s.W[k]) > W_MAX) s.W[k] *= W_MAX / std::abs(s.W[k]);
         s.reduction[k] = 20.0 * std::log10(std::max(std::abs(E0), 1e-12) / std::max(s.D0[k], 1e-12));
@@ -414,7 +639,10 @@ void anc_run(InState& s, const cpx* Z, const double* N) {
     }
     s.prev_valid = true;
     s.parity ^= 1;
-    if (pll_k >= 0) pll_update(s, pll_P, N[pll_k], pll_k + 1);
+    // Not while any harmonic is going wrong: a path change turns them all, Dhat is only the hum when
+    // S is right, and chasing a bad Dhat would turn the hum under the re-fit or re-measure that
+    // follows.
+    if (pll_k >= 0 && worst == 0) pll_update(s, pll_P, N[pll_k], pll_k + 1, gs);
     publish_w(s);
 }
 
@@ -426,6 +654,7 @@ void publish_status(InState& s) {
     g.st.anc_state = s.anc_state;
     g.st.anc_error = s.anc_err;
     g.st.input_rms_db = to_db(s.rms);
+    g.st.loop_delay_ms = s.loop_delay < 0 ? -1.0f : (float)(s.loop_delay * 1000.0);
     for (int k = 0; k < K; k++) {
         g.hst[k].mic_db = to_db(s.mic[k]);
         g.hst[k].snr_db = to_db(s.snr[k]);
@@ -451,14 +680,19 @@ void end_segment(InState& s) {
         // Lock on the lowest harmonic you're cancelling: that's the alignment you tuned by ear.
         int m = 0;
         while (m < K - 1 && !s.en_seen[m]) m++;
-        if (m != s.pll_k) { s.pll_k = m; s.acquired = false; s.integ = 0; }
+        if (m != s.pll_k) { s.pll_k = m; s.acquired = false; s.f_int = 0; }
         pll_update(s, Z[m], N[m], m + 1);
     } else if (s.mode == HK_MODE_ANC) {
-        if (s.anc_state == HK_ANC_CALIBRATING) anc_cal(s, Z, N);
-        else if (s.anc_state == HK_ANC_RUNNING) anc_run(s, Z, N);
+        if (s.anc_state == HK_ANC_CALIBRATING) {
+            if (s.scanning) anc_scan(s, Z);
+            else anc_cal(s, Z, N);
+        } else if (s.anc_state == HK_ANC_RUNNING) {
+            anc_run(s, Z, N);
+        }
     }
     publish_status(s);
     sync_controls(s);
+    s.t_seg0 += (double)(s.settle + s.win) / s.fs;
     setup_segment(s);
 }
 
@@ -519,6 +753,11 @@ void hk_init(void) {
 void hk_set_output_rate(double hz) { if (hz > 0) g.fs_out.store(hz); }
 void hk_set_input_rate(double hz) { if (hz > 0) g.fs_in.store(hz); }
 
+void hk_set_latency(double output_s, double input_s) {
+    g.lat_out.store(std::isfinite(output_s) ? std::clamp(output_s, 0.0, 2.0) : 0.0, std::memory_order_relaxed);
+    g.lat_in.store(std::isfinite(input_s) ? std::clamp(input_s, 0.0, 2.0) : 0.0, std::memory_order_relaxed);
+}
+
 void hk_set_input_active(int active) {
     if (active) g.input_reset.store(1, std::memory_order_release);
     else for (int k = 0; k < K; k++) g.w_anc[k].store(0);
@@ -537,6 +776,15 @@ void hk_render(float* out, int frames, int channels) {
     for (int k = 0; k < K; k++) {
         const bool en = g.enabled[k].load(std::memory_order_relaxed) != 0;
         tgt[k] = !en ? cpx(0) : (mode == HK_MODE_ANC ? g.w_anc[k].load() : g.w_user[k].load());
+    }
+    // Heard a delay from now, when the hum is f * delay cycles further on: start the tones that far
+    // ahead. Applied as a rotation of each weight, so a change glides through the same smoothing as
+    // any other weight change instead of sweeping the phase.
+    if (live) {
+        const double lead = f * (std::max(0.0, g.lat_out.load(std::memory_order_relaxed)) +
+                                 std::max(0.0, g.lat_in.load(std::memory_order_relaxed)));
+        if (lead > 0)
+            for (int k = 0; k < K; k++) tgt[k] *= std::polar(1.0, TAU * frac((k + 1) * lead));
     }
     const double gt = armed ? (mode == HK_MODE_ANC ? 1.0 : (double)g.master.load(std::memory_order_relaxed)) : 0.0;
     const double a = 1.0 - std::exp(-1.0 / (SMOOTH_S * fs));
@@ -632,7 +880,9 @@ void hk_get_status(hk_status* out) {
     if (out->mode == HK_MODE_MANUAL || !out->input_active) out->freq = g.f_user.load();
     out->find_state = g.find_state.load();
     out->dither_floor_db = to_db(DITHER_FRAC);
+    out->latency_ms = (float)(reported_latency() * 1000.0);
     if (!out->input_active) {
+        out->loop_delay_ms = -1;
         out->locked = 0;
         out->anc_state = out->mode == HK_MODE_ANC && out->armed ? HK_ANC_FAILED : HK_ANC_IDLE;
         out->anc_error = out->anc_state == HK_ANC_FAILED ? HK_ANC_ERR_NO_INPUT : HK_ANC_ERR_NONE;

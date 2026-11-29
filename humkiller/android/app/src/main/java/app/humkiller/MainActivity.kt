@@ -6,9 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
-import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -37,12 +35,12 @@ import android.widget.TextView
 /** The whole UI, built in code: devices, mode, the hum, four tones, start/stop. */
 class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
-    private lateinit var am: AudioManager
     private var polling = false
     private var updating = false
 
     private lateinit var outSpinner: Spinner
     private lateinit var inSpinner: Spinner
+    private lateinit var delayInfo: TextView
     private lateinit var warnings: TextView
     private lateinit var audioMsg: TextView
     private lateinit var modeGroup: RadioGroup
@@ -67,11 +65,6 @@ class MainActivity : Activity() {
         var dragging = false
     }
 
-    private val deviceCb = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = devicesChanged()
-        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = devicesChanged()
-    }
-
     private val tick = object : Runnable {
         override fun run() {
             if (!polling) return
@@ -83,12 +76,11 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        am = getSystemService(AudioManager::class.java)
         Engine.start(this)
         Engine.micGranted = hasMic()
         setContentView(buildUi())
         if (!Engine.micGranted) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
-        am.registerAudioDeviceCallback(deviceCb, main)
+        Engine.onDevicesChanged = { fillSpinners(); refresh() }   // the Engine itself handles the change
     }
 
     override fun onStart() {
@@ -108,7 +100,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        am.unregisterAudioDeviceCallback(deviceCb)
+        Engine.onDevicesChanged = null
         super.onDestroy()
     }
 
@@ -121,11 +113,6 @@ class MainActivity : Activity() {
     }
 
     private fun hasMic() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-
-    private fun devicesChanged() {
-        Engine.devicesChanged()
-        fillSpinners()
-    }
 
     // ---------------------------------------------------------------------------------------------
     // Building
@@ -196,6 +183,8 @@ class MainActivity : Activity() {
             addView(label("Mic", 13f, secondary = true))
             inSpinner = Spinner(this@MainActivity)
             addView(inSpinner)
+            delayInfo = label("", 13f, secondary = true)
+            addView(delayInfo)
             warnings = label("", 14f).apply { setTextColor(ORANGE) }
             addView(warnings)
             audioMsg = label("", 14f).apply { setTextColor(RED) }
@@ -401,10 +390,13 @@ class MainActivity : Activity() {
         updating = true
 
         modeButtons[mode]?.let { if (!it.isChecked) it.isChecked = true }
+        val bt = onBluetooth()
         modeHelp.text = when (mode) {
             Native.MODE_MANUAL -> "Plays the tones at a fixed frequency, no mic. Mains hum wanders a little, so a perfect tuning slides out of line within seconds."
-            Native.MODE_LOCK -> "The phone's mic listens to the room and keeps the tones locked to the hum. Raise a tone until it changes the hum, sweep its phase until the hum dips, then fine-tune both. Keep the phone still near you."
-            else -> "Adaptive noise cancelling for the hum. Needs a small mic inside one earcup (a lav mic on a headset splitter in the USB-C adapter). It measures your headphones, then keeps the hum cancelled on its own."
+            Native.MODE_LOCK -> "The phone's mic listens to the room and keeps the tones locked to the hum. Raise a tone until it changes the hum, sweep its phase until the hum dips, then fine-tune both. Keep the phone still near you." +
+                (if (bt) " Over Bluetooth it tunes the same way. If the headset glitches (a click or a dropout) and the hum comes back, nudge the phase again." else "")
+            else -> (if (bt) "Adaptive noise cancelling for the hum. Needs a small mic inside one earcup, plugged into the phone (a USB-C lav mic, or a 3.5 mm one on a USB-C adapter). It measures the Bluetooth delay and your headphones, then keeps the hum cancelled on its own, through headset glitches too."
+                     else "Adaptive noise cancelling for the hum. Needs a small mic inside one earcup (a lav mic on a headset splitter in the USB-C adapter). It measures your headphones, then keeps the hum cancelled on its own.")
         }
         val (txt, color) = statusLine(st)
         statusText.text = txt
@@ -447,6 +439,9 @@ class MainActivity : Activity() {
         remeasure.isEnabled = Engine.armed
         startButton.text = if (Engine.armed) "Stop" else "Start"
 
+        val di = delayText()
+        delayInfo.text = di.orEmpty()
+        delayInfo.visibility = if (di == null) View.GONE else View.VISIBLE
         warnings.text = warningText().joinToString("\n\n")
         warnings.visibility = if (warnings.text.isEmpty()) View.GONE else View.VISIBLE
         audioMsg.text = audioMessage().orEmpty()
@@ -465,7 +460,8 @@ class MainActivity : Activity() {
         }
         return when (st.ancState) {
             Native.ANC_IDLE -> "Press Start" to GREY
-            Native.ANC_CALIBRATING -> "Measuring headphones → mic (short tones)…" to ORANGE
+            Native.ANC_CALIBRATING -> (if (st.loopDelayMs < 0) "Measuring the delay and headphones → mic (short tones)…"
+                                       else "Measuring headphones → mic (short tones)…") to ORANGE
             Native.ANC_RUNNING -> {
                 val worst = Engine.toneStatus.filter { it.ancActive }.maxOfOrNull { it.reductionDb } ?: 0f
                 ("Cancelling" + (if (st.locked) " · locked at $f Hz" else "") + " · worst tone %.1f dB".format(worst)) to GREEN
@@ -478,18 +474,39 @@ class MainActivity : Activity() {
         }
     }
 
+    /** The tones' output, as routed (Automatic resolves to whatever Android picked). */
+    private fun onBluetooth(): Boolean {
+        val d = Engine.routedOutput() ?: Engine.output()
+        return d != null && Engine.isBluetooth(d.type)
+    }
+
+    private fun delayText(): String? {
+        if (!Engine.isOpen) return null
+        val bt = onBluetooth()
+        val parts = mutableListOf<String>()
+        val out = Engine.outLatencyMs
+        val mic = Engine.inLatencyMs
+        if (out > 0) {
+            parts += (if (bt) "Bluetooth delay %.0f ms" else "Delay %.0f ms").format(out) +
+                (if (mic > 0) " + mic %.0f ms".format(mic) else "") + ", so the tones are sent that far ahead."
+        } else if (bt) {
+            parts += "Measuring the Bluetooth delay…"
+        }
+        if (Engine.mode == Native.MODE_ANC && Engine.status.loopDelayMs >= 0)
+            parts += "Auto ANC measured %.0f ms from a change to the mic hearing it.".format(Engine.status.loopDelayMs)
+        return if (parts.isEmpty()) null else parts.joinToString(" ")
+    }
+
     private fun warningText(): List<String> {
         val w = mutableListOf<String>()
         val out = Engine.output()
         val inp = Engine.input()
         val mode = Engine.mode
         when {
-            out != null && Engine.isBluetooth(out.type) ->
-                w += "Bluetooth adds 150–300 ms of shifting delay, so the anti-hum can't stay lined up. Plug the Evo's aux cable into a USB-C to 3.5 mm adapter."
             out?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ->
-                w += "That's the phone speaker. Plug the Evo in with its aux cable and a USB-C to 3.5 mm adapter."
-            out?.id == 0 && Engine.outputs.none { it.type != 0 && !Engine.isBluetooth(it.type) && it.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ->
-                w += "No wired headphones found. The Evo needs its aux cable and a USB-C to 3.5 mm adapter."
+                w += "That's the phone speaker. Connect the headphones over Bluetooth, or plug the aux cable into a USB-C to 3.5 mm adapter."
+            out?.id == 0 && !Engine.headphonesPresent() ->
+                w += "No headphones found. Connect them over Bluetooth, or plug the aux cable into a USB-C to 3.5 mm adapter."
         }
         if (mode != Native.MODE_MANUAL && inp != null && Engine.isBluetooth(inp.type))
             w += "A Bluetooth mic puts the headphones in call mode. Use the phone's mic or a wired one."

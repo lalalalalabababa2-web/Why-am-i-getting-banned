@@ -50,6 +50,29 @@ AudioObjectID uid_to_device(const char* uid) {
     return st == noErr ? dev : kAudioObjectUnknown;
 }
 
+// Seconds CoreAudio says sit between the IO proc and the air (output) or the air and the IO proc
+// (input): device latency + the first stream's latency + safety offset + one IO buffer. For
+// Bluetooth the device latency includes the headset's delay.
+double mac_latency(AudioObjectID dev, bool output, double rate) {
+    if (dev == kAudioObjectUnknown || rate <= 0) return 0;
+    const AudioObjectPropertyScope sc = output ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput;
+    auto u32 = [](AudioObjectID obj, AudioObjectPropertySelector sel, AudioObjectPropertyScope scope) -> UInt32 {
+        AudioObjectPropertyAddress a = {sel, scope, kAudioObjectPropertyElementMain};
+        UInt32 v = 0, sz = sizeof(v);
+        return AudioObjectGetPropertyData(obj, &a, 0, nullptr, &sz, &v) == noErr ? v : 0;
+    };
+    double frames = (double)u32(dev, kAudioDevicePropertyLatency, sc) + u32(dev, kAudioDevicePropertySafetyOffset, sc) +
+                    u32(dev, kAudioDevicePropertyBufferFrameSize, sc);
+    AudioObjectPropertyAddress a = {kAudioDevicePropertyStreams, sc, kAudioObjectPropertyElementMain};
+    UInt32 sz = 0;
+    if (AudioObjectGetPropertyDataSize(dev, &a, 0, nullptr, &sz) == noErr && sz >= sizeof(AudioStreamID)) {
+        std::vector<AudioStreamID> st(sz / sizeof(AudioStreamID));
+        if (AudioObjectGetPropertyData(dev, &a, 0, nullptr, &sz, st.data()) == noErr && !st.empty())
+            frames += u32(st[0], kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal);
+    }
+    return frames / rate;
+}
+
 void mac_info(Dev& d) {
     const AudioObjectID dev = uid_to_device(d.id.coreaudio);
     if (dev == kAudioObjectUnknown) return;
@@ -87,6 +110,17 @@ void copy_list(std::vector<Dev>& dst, const ma_device_info* src, ma_uint32 n) {
 }
 
 const std::vector<Dev>& list(int output) { return output ? g_outs : g_ins; }
+
+// Tells the core how far ahead to play the tones (see hk_set_latency).
+void report_latency() {
+#ifdef __APPLE__
+    const double out = g_play_on ? mac_latency(g_play.coreaudio.deviceObjectIDPlayback, true, g_play.sampleRate) : 0.0;
+    const double in = g_cap_on ? mac_latency(g_cap.coreaudio.deviceObjectIDCapture, false, g_cap.sampleRate) : 0.0;
+    hk_set_latency(out, in);
+#else
+    hk_set_latency(0, 0);
+#endif
+}
 bool valid(int output, int idx) { return idx >= 0 && idx < (int)list(output).size(); }
 
 }  // namespace
@@ -132,6 +166,7 @@ void hk_audio_close(void) {
         ma_device_uninit(&g_play);
         g_play_on = false;
     }
+    hk_set_latency(0, 0);
 }
 
 // 0: both running. 1: headphones running, mic failed or not requested. <0: headphones failed.
@@ -155,6 +190,7 @@ int hk_audio_open(int out_idx, int in_idx) {
     }
     g_play_on = true;
 
+    report_latency();
     if (in_idx == -2) return 1;
     ma_device_config cc = ma_device_config_init(ma_device_type_capture);
     cc.capture.pDeviceID = valid(0, in_idx) ? &g_ins[in_idx].id : nullptr;
@@ -172,6 +208,7 @@ int hk_audio_open(int out_idx, int in_idx) {
         return 1;
     }
     g_cap_on = true;
+    report_latency();
     return 0;
 }
 

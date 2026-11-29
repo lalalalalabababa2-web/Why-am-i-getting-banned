@@ -1,6 +1,8 @@
 // Offline test bench for the HumKiller core: a simulated room, headphones and mics, driven through
 // the same hk_render / hk_capture calls the real audio callbacks make, with mismatched buffer sizes,
 // output and input latency, broadband noise, a wandering mains hum and optional clock drift.
+// Bluetooth headphones are the same headphones with a 250 ms delay that the headset's own clock
+// stretches and its buffer re-syncs.
 //
 // Build & run:  ./build.sh sim   (or: c++ -std=c++17 -O2 sim/sim.cpp core/hk_core.cpp -o build/sim && ./build/sim)
 #include "../core/hk_core.h"
@@ -56,7 +58,10 @@ struct Config {
     double sec_gain = 0.5;           // headphone driver -> in-cup mic
     double sec_delay = 0.012;        // output latency + acoustics, seconds
     double drift_ppm = 0;            // output clock vs input clock
+    double resync_ms = 0;            // Bluetooth: the headset's buffer drops this much once drift has piled it up
+    double bt_wander_ms = 0, bt_wander_period = 9;   // Bluetooth: delay wobble from the headset's rate matching
     double in_latency = 0.005;
+    double rep_out = -1, rep_in = -1;   // latency the platform reports (hk_set_latency); < 0 = none
     int render_block = 480, capture_block = 512;
     bool mic_in_cup = true;
     double room_noise = 0.005, ear_noise_frac = 0.3, self_noise = 3e-4;
@@ -82,7 +87,7 @@ struct World {
     bool measuring = false;
     cpx acc_tonal[K], acc_hum[K];
 
-    explicit World(const Config& cfg) : c(cfg), rblock(cfg.render_block * 2), out_hist(1 << 16, 0.0), rng(cfg.seed) {
+    explicit World(const Config& cfg) : c(cfg), rblock(cfg.render_block * 2), out_hist(1 << 17, 0.0), rng(cfg.seed) {
         hp = Biquad::hpf(35, c.fs);
         lp = Biquad::lpf(3000, c.fs);
         rpos = c.render_block;
@@ -94,16 +99,19 @@ struct World {
     void step() {
         if (rpos >= c.render_block) { hk_render(rblock.data(), c.render_block, 2); rpos = 0; }
         const double y = rblock[2 * rpos++];
-        out_hist[n & 0xFFFF] = y;
+        out_hist[n & 0x1FFFF] = y;
 
         // secondary path: fractional delay (drifts with the clock mismatch) + driver response
-        const double D = (c.sec_delay + extra_delay) * c.fs + c.drift_ppm * 1e-6 * n;
+        double drift = c.drift_ppm * 1e-6 * n;   // samples
+        if (c.resync_ms > 0) drift = std::fmod(drift, c.resync_ms * 1e-3 * c.fs);
+        const double wob = c.bt_wander_ms * 1e-3 * c.fs * std::sin(TAU * t() / c.bt_wander_period);
+        const double D = (c.sec_delay + extra_delay) * c.fs + drift + wob;
         const double pos = n - D;
         double sec = 0;
         if (pos >= 0) {
             const long i0 = (long)std::floor(pos);
             const double fr = pos - i0;
-            sec = out_hist[i0 & 0xFFFF] * (1 - fr) + out_hist[(i0 + 1) & 0xFFFF] * fr;
+            sec = out_hist[i0 & 0x1FFFF] * (1 - fr) + out_hist[(i0 + 1) & 0x1FFFF] * fr;
         }
         sec = c.sec_gain * lp.run(hp.run(sec));
 
@@ -162,6 +170,7 @@ static void setup(World& w, int mode, double f, int nharm) {
     hk_init();
     hk_set_output_rate(w.c.fs);
     hk_set_input_rate(w.c.fs);
+    if (w.c.rep_out >= 0) hk_set_latency(w.c.rep_out, std::max(0.0, w.c.rep_in));
     hk_set_input_active(1);
     hk_set_mode(mode);
     hk_set_fundamental(f);
@@ -174,8 +183,8 @@ static void print_line(World& w, const char* tag, int nharm) {
     w.reduction(1.0, db);
     hk_status st;
     hk_get_status(&st);
-    std::printf("  t=%5.1fs %-10s f=%.4f (hum %.4f) locked=%d anc=%d err=%d |", w.t(), tag, st.freq, w.f_now(), st.locked,
-                st.anc_state, st.anc_error);
+    std::printf("  t=%5.1fs %-10s f=%.4f (hum %.4f) locked=%d anc=%d err=%d delay=%.0fms |", w.t(), tag, st.freq, w.f_now(),
+                st.locked, st.anc_state, st.anc_error, st.loop_delay_ms);
     for (int k = 0; k < nharm; k++) std::printf(" %6.1f", db[k]);
     std::printf(" dB\n");
 }
@@ -242,7 +251,10 @@ static void scenario_anc(const char* title, Config c, double settle_s, double ru
     check(mean_db <= -need_db && worst_after <= -(need_db - 8), msg);
 }
 
-static void scenario_lock(const char* title, Config c, int mode, double hold_s, double need_db, bool expect_pass) {
+// Tuned once (by the oracle), then left alone. The check is on the worst 1-second reading of the
+// hold, every 10 s: a tuning that's fine at the end but slid out of line on the way is no good.
+static void scenario_lock(const char* title, Config c, int mode, double hold_s, double need_db, bool expect_pass,
+                          std::function<void(World&, double)> events = nullptr) {
     std::printf("\n== %s\n", title);
     World w(c);
     const int nh = 3;
@@ -250,19 +262,23 @@ static void scenario_lock(const char* title, Config c, int mode, double hold_s, 
     hk_set_armed(1);
     w.run(4.0);   // let the PLL grab the hum
     oracle_tune(w, nh);
-    double first = worst(w, nh, 1.0), last = 0;
+    double first = worst(w, nh, 1.0), worst_hold = -1e9;
     std::printf("  right after tuning: worst harmonic %.1f dB\n", first);
     for (double t = 0; t < hold_s; t += 10) {
-        w.run(9.0);
-        last = worst(w, nh, 1.0);
+        for (int i = 0; i < 9; i++) {
+            if (events) events(w, t + i);
+            w.run(1.0);
+        }
+        const double v = worst(w, nh, 1.0);
+        worst_hold = std::max(worst_hold, v);
         hk_status st;
         hk_get_status(&st);
-        std::printf("  +%3.0fs: worst harmonic %6.1f dB  f=%.4f hum=%.4f locked=%d\n", t + 10, last, st.freq, w.f_now(), st.locked);
+        std::printf("  +%3.0fs: worst harmonic %6.1f dB  f=%.4f hum=%.4f locked=%d\n", t + 10, v, st.freq, w.f_now(), st.locked);
     }
     char msg[200];
-    std::snprintf(msg, sizeof msg, "%s %.0f dB after %.0f s (got %.1f dB)", expect_pass ? "still at least" : "expected to lose",
-                  need_db, hold_s, last);
-    check(expect_pass ? last <= -need_db : last > -need_db, msg);
+    std::snprintf(msg, sizeof msg, "%s %.0f dB through %.0f s (worst reading %.1f dB)",
+                  expect_pass ? "held at least" : "expected to lose", need_db, hold_s, worst_hold);
+    check(expect_pass ? worst_hold <= -need_db : worst_hold > -need_db, msg);
 }
 
 // One finder run on 1.4 s of tones + noise; returns the result.
@@ -376,6 +392,61 @@ int main() {
         c.mic_in_cup = false;
         scenario_lock("MANUAL: same tuning, no lock (shows why Lock exists)", c, HK_MODE_MANUAL, 60, 15, false);
     });
+    // ---- Bluetooth: same headphones, 250 ms later
+    run_isolated([] {
+        Config c;
+        c.mic_in_cup = false;
+        c.sec_delay = 0.25;
+        c.wander = 0.03;
+        c.wander_period = 60;
+        c.rep_out = 0.25;
+        c.rep_in = 0.005;
+        scenario_lock("LOCK over Bluetooth: 250 ms delay reported, mains wandering +-0.03 Hz", c, HK_MODE_LOCK, 60, 14, true);
+    });
+    run_isolated([] {
+        Config c;
+        c.mic_in_cup = false;
+        c.sec_delay = 0.25;
+        c.wander = 0.03;
+        c.wander_period = 60;
+        scenario_lock("LOCK over Bluetooth: same, delay not reported (no lead, like 1.0.2)", c, HK_MODE_LOCK, 60, 15, false);
+    });
+    run_isolated([] {
+        Config c;
+        c.mic_in_cup = false;
+        c.sec_delay = 0.25;
+        c.rep_out = 0.25;
+        c.rep_in = 0.005;
+        scenario_lock("LOCK over Bluetooth: delay steps 250 -> 290 ms at 30 s (codec change), reported", c, HK_MODE_LOCK, 60, 15, true,
+                      [](World& w, double t) {
+                          if (t >= 30 && w.c.sec_delay < 0.27) { w.c.sec_delay = 0.29; hk_set_latency(0.29, 0.005); }
+                      });
+    });
+    run_isolated([] {
+        Config c;
+        c.sec_delay = 0.25;
+        scenario_anc("ANC over Bluetooth: in-cup mic, 250 ms delay, nothing reported (measured)", c, 8, 30, nullptr, 14);
+    });
+    run_isolated([] {
+        Config c;
+        c.sec_delay = 0.25;
+        c.rep_out = 0.15;   // the platform underestimates it
+        c.rep_in = 0.005;
+        c.drift_ppm = 20;
+        c.bt_wander_ms = 0.4;
+        c.seed = 3;
+        scenario_anc("ANC over Bluetooth: headset clock 20 ppm off, delay wobbling +-0.4 ms, reported 100 ms short", c, 8, 40,
+                     nullptr, 11);
+    });
+    run_isolated([] {
+        Config c;
+        c.sec_delay = 0.25;
+        c.drift_ppm = 40;
+        c.resync_ms = 3;   // a re-sync every 75 s; the first one lands at 75 s
+        c.seed = 4;
+        scenario_anc("ANC over Bluetooth: headset clock 40 ppm off, buffer drops 3 ms at 75 s", c, 8, 90, nullptr, 15);
+    });
+
     run_isolated([] { scenario_find("Finder: 60 Hz mains hum + harmonics", {{60.013, 0.02}, {120.026, 0.012}, {180.039, 0.006}}, 0.005, 60.013, 0.06); });
     run_isolated([] { scenario_find("Finder: 120 Hz transformer hum, weak 60", {{60.0, 0.002}, {120.0, 0.02}, {240.0, 0.008}}, 0.005, 60.0, 0.06); });
     run_isolated([] { scenario_find("Finder: fan whine 237.4 Hz + 2nd harmonic", {{237.4, 0.01}, {474.8, 0.004}}, 0.005, 237.4, 0.08); });

@@ -3,6 +3,7 @@ package app.humkiller
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Handler
@@ -30,6 +31,10 @@ object Engine {
         var ancError = 0
         var findState = 0
         var rmsDb = -180.0
+        /** Output + input delay the tones are played ahead by, ms (0 = not measured yet). */
+        var latencyMs = 0.0
+        /** Auto ANC's own measurement, from a weight change to the mic hearing it, ms (< 0 = not yet). */
+        var loopDelayMs = -1.0
     }
 
     class ToneStatus {
@@ -68,7 +73,13 @@ object Engine {
     private lateinit var prefs: SharedPreferences
     private lateinit var am: AudioManager
     private val main = Handler(Looper.getMainLooper())
-    private val sBuf = DoubleArray(10)
+    private val sBuf = DoubleArray(12)
+    private val latBuf = DoubleArray(4)
+    /** Output and input delay as measured from AAudio's timestamps, ms (0 = not yet). */
+    var outLatencyMs = 0.0; private set
+    var inLatencyMs = 0.0; private set
+    /** The activity sets this to hear about plugged / unplugged / connected devices. */
+    var onDevicesChanged: (() -> Unit)? = null
     private val hBuf = FloatArray(H * 6)
     private var silentSince = 0L
     var micSilent = false; private set
@@ -90,10 +101,43 @@ object Engine {
         AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET,
         AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_ACCESSORY,
     )
+    // Bluetooth headphones playing music (not call mode, which is mono and runs the headset's own noise suppressor).
+    private val BT_OUT = setOf(
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_HEARING_AID,
+    )
+    private val HEADPHONES_OUT = WIRED_OUT + BT_OUT
 
     fun isBluetooth(type: Int) = type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
         type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
         type == AudioDeviceInfo.TYPE_HEARING_AID
+
+    fun isWired(type: Int) = type in WIRED_OUT
+
+    /** Where the tones are going right now, as Android routed them (Automatic included). */
+    fun routedOutput(): AudioDev? {
+        val id = Native.outputDeviceId()
+        return outputs.firstOrNull { it.id == id && it.id != 0 } ?: output()?.takeIf { it.id != 0 }
+    }
+
+    fun headphonesPresent() = outputs.any { it.type in HEADPHONES_OUT }
+
+    private val deviceCb = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = changed()
+        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = changed()
+        private fun changed() {
+            devicesChanged()
+            onDevicesChanged?.invoke()
+        }
+    }
+
+    // Lost streams (a Bluetooth codec change, the headset dropping out) get reopened from here too,
+    // so it happens with the screen off and not only while the activity polls.
+    private val keepAlive = object : Runnable {
+        override fun run() {
+            if (Native.needsReopen() && isOpen) devicesChanged(reopen = true)
+            if (armed) main.postDelayed(this, 500)
+        }
+    }
 
     fun start(ctx: Context) {
         if (started) return
@@ -109,6 +153,9 @@ object Engine {
         Native.setMaster(master)
         pushTones()
         refreshDevices()
+        // Registered for the life of the process, not the activity: a headset that drops out while
+        // the screen is off still has to stop the tones.
+        am.registerAudioDeviceCallback(deviceCb, main)
     }
 
     // ---- devices
@@ -141,8 +188,11 @@ object Engine {
 
         var changed = false
         if (outputs.none { it.id == outId }) {
-            // Headphones on a USB-C adapter (or the jack) if they're there, else let Android route.
-            outId = outputs.firstOrNull { it.type in WIRED_OUT }?.id ?: 0
+            // Headphones on a USB-C adapter (or the jack) if they're there: the cable has a few ms of
+            // steady delay. Else Bluetooth headphones. Else let Android route.
+            outId = outputs.firstOrNull { it.type in WIRED_OUT }?.id
+                ?: outputs.firstOrNull { it.type in BT_OUT }?.id
+                ?: 0
             changed = true
         }
         if (inputs.none { it.id == inId }) {
@@ -153,14 +203,14 @@ object Engine {
         return changed
     }
 
-    /** Something was plugged in or out, or a stream lost its device. */
+    /** Something was plugged in or out, connected or dropped, or a stream lost its device. */
     fun devicesChanged(reopen: Boolean = false) {
         val before = outId
-        val hadWired = outputs.any { it.type in WIRED_OUT }
+        val hadPhones = headphonesPresent()
         val changed = refreshDevices()
-        val hasWired = outputs.any { it.type in WIRED_OUT }
-        // Headphones unplugged mid-cancel: stop, rather than move the tones to the phone speaker.
-        if (armed && (outId != before || (hadWired && !hasWired))) setArmed(false)
+        // Headphones unplugged or the headset gone mid-cancel: stop, rather than move the tones to
+        // the phone speaker.
+        if (armed && (outId != before || (hadPhones && !headphonesPresent()))) setArmed(false)
         if ((changed || reopen) && isOpen) open()
     }
 
@@ -205,6 +255,8 @@ object Engine {
         // The foreground service is what lets the mic keep listening with the screen off.
         if (a) {
             appCtx.startForegroundService(svc)
+            main.removeCallbacks(keepAlive)
+            main.postDelayed(keepAlive, 500)
         } else {
             appCtx.stopService(svc)
             if (!uiVisible) close()   // stopped from the notification: let go of the mic too
@@ -288,6 +340,11 @@ object Engine {
         status.ancError = sBuf[6].toInt()
         status.findState = sBuf[7].toInt()
         status.rmsDb = sBuf[8]
+        status.latencyMs = sBuf[10]
+        status.loopDelayMs = sBuf[11]
+        Native.latency(latBuf)
+        outLatencyMs = latBuf[0]
+        inLatencyMs = latBuf[1]
         Native.harmonics(hBuf)
         for (k in 0 until H) {
             val t = toneStatus[k]
