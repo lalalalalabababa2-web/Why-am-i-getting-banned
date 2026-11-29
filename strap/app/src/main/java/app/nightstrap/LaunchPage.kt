@@ -41,9 +41,13 @@ class LaunchPage(private val a: MainActivity) : Page {
         robloxLine = ui.body("").apply { setPadding(0, ui.dp(4), 0, 0) }
         rc.addView(robloxLine)
         rc.addView(ui.row(
-            ui.button("Open Roblox", Ui.Kind.Primary) { openRoblox() },
-            ui.button("Restart Roblox", Ui.Kind.Secondary) { a.restartRoblox() },
+            ui.button("Play…", Ui.Kind.Primary) {
+                a.startActivity(android.content.Intent(a, PlayActivity::class.java).putExtra("edit", true))
+            },
+            ui.button("Open Roblox", Ui.Kind.Secondary) { openRoblox() },
+            ui.button("Restart", Ui.Kind.Secondary) { a.restartRoblox() },
         ))
+        rc.addView(ui.caption("Play… is the startup screen. It's also an icon of its own: \"Play Roblox\".").apply { setPadding(0, ui.dp(8), 0, 0) })
         rc.addView(ui.space(4))
         rc.addView(ui.toggle(
             "Restart before joining",

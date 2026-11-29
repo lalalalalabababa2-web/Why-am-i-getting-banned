@@ -92,6 +92,7 @@ class FlagsPage(private val a: MainActivity) : Page {
         }
         val how = when (m) {
             Method.SHIZUKU -> "via Shizuku"
+            Method.ADB -> "built-in"
             Method.ROOT -> "via root"
             else -> "manual (adb)"
         }
@@ -405,7 +406,7 @@ class FlagsPage(private val a: MainActivity) : Page {
             val m = a.method()
             out.visibility = View.VISIBLE
             if (m == Method.MANUAL) {
-                out.text = "Needs Shizuku or root (Setup tab)."
+                out.text = "Needs access: pair Wireless debugging on the Setup tab."
                 return
             }
             out.text = "Asking Android…"
@@ -627,7 +628,7 @@ class FlagsPage(private val a: MainActivity) : Page {
     private fun checkFile() {
         val m = a.method()
         if (m == Method.MANUAL) {
-            a.dialog("Needs Shizuku or root", "Reading the file back needs the same access as writing it. Set up Shizuku on the Setup tab.")
+            a.dialog("Needs access", "Reading the file back needs the same access as writing it. Pair Wireless debugging on the Setup tab.")
                 .setPositiveButton("OK", null).show()
             return
         }
@@ -644,7 +645,7 @@ class FlagsPage(private val a: MainActivity) : Page {
         val m = a.method()
         if (m == Method.MANUAL) {
             val cmd = "adb shell rm -f ${Writer.TMP}"
-            a.dialog("Remove with adb", "Without Shizuku or root, remove the file from a computer:\n\n$cmd")
+            a.dialog("Remove with adb", "Without access, remove the file from a computer:\n\n$cmd")
                 .setPositiveButton("Copy command") { _, _ -> a.copy("adb command", cmd) }
                 .setNegativeButton("Close", null).show()
             return

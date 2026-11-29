@@ -133,6 +133,7 @@ class StatsSampler(
             val p = runCatching {
                 when (m) {
                     Method.SHIZUKU -> Shiz.spawn(script(android.os.Process.myPid(), robloxUid))
+                    Method.ADB -> Adb.spawn(ctx, script(android.os.Process.myPid(), robloxUid))
                     Method.ROOT -> Root.spawn(script(android.os.Process.myPid(), robloxUid))
                     else -> null
                 }

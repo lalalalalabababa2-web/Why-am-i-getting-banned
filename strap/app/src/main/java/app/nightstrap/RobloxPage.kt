@@ -23,6 +23,7 @@ class RobloxPage(private val a: MainActivity) : Page {
     private lateinit var speedOut: TextView
     private lateinit var cleanOut: TextView
     private lateinit var logOut: TextView
+    private lateinit var gfxBox: LinearLayout
     /** Bumped on each refresh, so answers from an older one are dropped. */
     private var gen = 0
 
@@ -33,7 +34,7 @@ class RobloxPage(private val a: MainActivity) : Page {
     private fun needsShell(): Method? {
         val m = a.method()
         if (m == Method.MANUAL) {
-            a.toast("Needs Shizuku or root (Setup tab)")
+            a.toast("Needs access: pair Wireless debugging on the Setup tab")
             return null
         }
         return m
@@ -64,6 +65,49 @@ class RobloxPage(private val a: MainActivity) : Page {
                 a.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${Roblox.PKG}")))
             },
         ))
+        // These open Android's own pages for Roblox: no access needed.
+        sc.addView(ui.row(
+            ui.button("Update", Ui.Kind.Ghost) {
+                runCatching { a.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=${Roblox.PKG}"))) }
+                    .onFailure { a.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=${Roblox.PKG}"))) }
+            },
+            ui.button("Language", Ui.Kind.Ghost) {
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    runCatching { a.startActivity(Intent(Settings.ACTION_APP_LOCALE_SETTINGS, Uri.parse("package:${Roblox.PKG}"))) }
+                        .onFailure { a.toast("This phone has no per-app language page") }
+                } else a.toast("Per-app language needs Android 13")
+            },
+            ui.button("Notifications", Ui.Kind.Ghost) {
+                a.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, Roblox.PKG))
+            },
+            topGap = 4,
+        ))
+
+        val oc = ui.card(list, "Open in Roblox", "Items, bundles, communities", icon = R.drawable.ic_join)
+        val target = ui.input("ID or roblox.com link", type = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI)
+        oc.addView(ui.space(10))
+        oc.addView(target)
+        fun openIn(kind: String) {
+            val t = target.text.toString().trim()
+            val uri = when {
+                t.contains("roblox.com") || t.startsWith("roblox://") -> Uri.parse(if ("://" in t) t else "https://$t")
+                t.toLongOrNull() != null -> Uri.parse("https://www.roblox.com/$kind/$t")
+                else -> { a.toast("Paste an ID or a roblox.com link"); return }
+            }
+            if (!Roblox.open(a, uri)) a.toast("Roblox didn't take that link")
+        }
+        oc.addView(ui.row(
+            ui.button("Item", Ui.Kind.Secondary) { openIn("catalog") },
+            ui.button("Bundle", Ui.Kind.Secondary) { openIn("bundles") },
+            ui.button("Community", Ui.Kind.Secondary) { openIn("communities") },
+        ))
+
+        val gc = ui.card(
+            list, "Graphics driver", "Which GPU driver Roblox uses", icon = R.drawable.ic_palette,
+            info = "Android's Graphics Driver Preferences, for Roblox only. \"Game driver\" uses the phone's updatable GPU driver where it has one; \"System\" forces the built-in one. ANGLE runs Roblox's OpenGL on top of Vulkan, which can fix glitches with OpenGL on some GPUs. Roblox restarts to pick these up.",
+        )
+        gfxBox = ui.vbox()
+        gc.addView(gfxBox)
 
         val uc = ui.card(list, "Screen time and storage", "From Android's own records", icon = R.drawable.ic_chart)
         usageBox = ui.vbox()
@@ -138,6 +182,7 @@ class RobloxPage(private val a: MainActivity) : Page {
         renderUsage()
         renderPermissions()
         renderBattery()
+        renderGraphics()
     }
 
     private fun renderUsage() {
@@ -208,11 +253,15 @@ class RobloxPage(private val a: MainActivity) : Page {
 
         val m = a.method()
         if (m == Method.MANUAL) {
-            batteryBox.addView(ui.caption("Background running and standby bucket need Shizuku or root.").apply { setPadding(0, ui.dp(6), 0, 0) })
+            batteryBox.addView(ui.caption("Background running and standby bucket need access (Setup tab).").apply { setPadding(0, ui.dp(6), 0, 0) })
             return
         }
         val g = gen
-        a.background({ RobloxControl.background(m) to RobloxControl.bucket(m) }) { r ->
+        var dataSaver: Boolean? = null
+        a.background({
+            dataSaver = RobloxSystem.dataSaverExempt(m, a)
+            RobloxControl.background(m) to RobloxControl.bucket(m)
+        }) { r ->
             if (g != gen) return@background
             val (bg, bucket) = r.getOrNull() ?: (null to null)
             if (bg != null) {
@@ -222,10 +271,36 @@ class RobloxPage(private val a: MainActivity) : Page {
                     bg,
                 ) { on -> act(null, "") { mm -> RobloxControl.setBackground(mm, on) } })
             }
+            dataSaver?.let { ex ->
+                batteryBox.addView(ui.toggle("Ignore Data Saver", "Roblox keeps its data with Data Saver on", ex) { on ->
+                    act(null, "") { mm -> RobloxSystem.setDataSaverExempt(mm, a, on) }
+                })
+            }
             batteryBox.addView(ui.label("Standby bucket", "How often it may run in the background"))
             val idx = RobloxControl.BUCKETS.indexOfFirst { it.first == bucket }
             batteryBox.addView(ui.segmented(RobloxControl.BUCKETS.map { it.second }, idx) { i ->
                 act(null, "") { mm -> RobloxControl.setBucket(mm, RobloxControl.BUCKETS[i].first) }
+            })
+        }
+    }
+
+    private fun renderGraphics() {
+        gfxBox.removeAllViews()
+        val m = a.method()
+        if (m == Method.MANUAL) {
+            gfxBox.addView(ui.caption("Needs access (Setup tab).").apply { setPadding(0, ui.dp(8), 0, 0) })
+            return
+        }
+        val g = gen
+        a.background({ RobloxSystem.driver(m) to RobloxSystem.angle(m) }) { r ->
+            if (g != gen) return@background
+            val (driver, angle) = r.getOrNull() ?: (0 to false)
+            gfxBox.addView(ui.space(10))
+            gfxBox.addView(ui.segmented(RobloxSystem.DRIVERS, driver) { i ->
+                act(null, "") { mm -> RobloxSystem.setDriver(mm, i) }
+            })
+            gfxBox.addView(ui.toggle("ANGLE for OpenGL", "OpenGL on top of Vulkan", angle) { on ->
+                act(null, "") { mm -> RobloxSystem.setAngle(mm, on) }
             })
         }
     }

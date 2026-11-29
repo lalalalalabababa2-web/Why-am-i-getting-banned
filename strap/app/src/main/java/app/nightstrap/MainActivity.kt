@@ -181,7 +181,13 @@ class MainActivity : AppCompatActivity() {
             startOverlay()
         }
         // Keep flags applied: puts the file back if it went missing or Roblox updated.
-        background({ Shiz.awaitBinder(this, 800); Writer.ensureApplied(this, prefs) }) { r ->
+        background({
+            Shiz.awaitBinder(this, 800)
+            if (!Shiz.granted() && Adb.paired(this) && !Adb.connected()) {
+                if (Adb.connect(this)) runOnUiThread { refreshAll() }
+            }
+            Writer.ensureApplied(this, prefs)
+        }) { r ->
             r.getOrNull()?.let { toast(it); refreshAll() }
         }
     }
@@ -250,6 +256,7 @@ class MainActivity : AppCompatActivity() {
         val m = method()
         val (label, color) = when (m) {
             Method.SHIZUKU -> (if (Shiz.uid() == 0) "Shizuku · root" else "Shizuku") to C.good
+            Method.ADB -> "Built-in" to C.good
             Method.ROOT -> "Root" to C.good
             else -> "Manual" to C.warn
         }
@@ -327,7 +334,7 @@ class MainActivity : AppCompatActivity() {
         if (m == Method.MANUAL) {
             dialog(
                 "Close Roblox first",
-                "Without Shizuku or root, Nightstrap can't close Roblox for you. Swipe it away in recent apps, then open it again.",
+                "Without access, Nightstrap can't close Roblox for you. Swipe it away in recent apps, then open it again. (Pair Wireless debugging on the Setup tab to fix that.)",
             ).setPositiveButton("Open Roblox") { _, _ -> Roblox.launch(this) }
                 .setNegativeButton("Cancel", null).show()
             return
@@ -344,7 +351,7 @@ class MainActivity : AppCompatActivity() {
         val cmd = file?.let { Writer.adbCommand(it) }
         val box = ui.vbox(20, 4)
         box.addView(ui.body(
-            "No Shizuku or root, so Nightstrap saved the file in its own folder. From a computer with adb, " +
+            "No access yet, so Nightstrap saved the file in its own folder. Easiest fix: pair Wireless debugging on the Setup tab, no computer needed. Or from a computer with adb, " +
                 "run this to put it where Roblox looks, then restart Roblox:",
         ))
         box.addView(ui.space(10))

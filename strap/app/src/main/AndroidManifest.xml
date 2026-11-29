@@ -45,6 +45,29 @@
             </intent-filter>
         </activity>
 
+        <!-- The startup screen: choose, press Play, steps tick off, Roblox opens. -->
+        <activity
+            android:name=".PlayActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="app.nightstrap.play"
+            android:theme="@style/Theme.Nightstrap" />
+
+        <!-- A second icon in the app drawer, "Play Roblox", that starts Roblox through Nightstrap. -->
+        <activity-alias
+            android:name=".PlayRoblox"
+            android:exported="true"
+            android:icon="@mipmap/ic_play"
+            android:label="Play Roblox"
+            android:roundIcon="@mipmap/ic_play"
+            android:targetActivity=".PlayActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
         <!-- Home-screen game shortcuts land here: join, then close. -->
         <activity
             android:name=".JoinActivity"
@@ -80,6 +103,15 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Performance overlay (FPS, CPU, temperatures) drawn over a game while the user plays" />
+        </service>
+
+        <service
+            android:name=".PairingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Pairing with the phone's own Wireless debugging while the user types the pairing code" />
         </service>
 
         <service

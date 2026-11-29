@@ -26,6 +26,9 @@ class App : Application() {
         super.onCreate()
         applyTheme(Prefs(this).theme)
         OverlayService.createChannel(this)
+        Writer.appContext = this
+        // Built-in access: reconnect to Wireless debugging in the background if it was paired.
+        if (Adb.paired(this)) kotlin.concurrent.thread(isDaemon = true) { Adb.connect(this) }
     }
 
     companion object {
@@ -45,6 +48,7 @@ object Joiner {
     fun prepare(ctx: Context): String? {
         val prefs = Prefs(ctx)
         Shiz.awaitBinder(ctx)
+        if (!Shiz.granted() && Adb.paired(ctx)) Adb.connect(ctx)
         val msg = runCatching { Writer.ensureApplied(ctx, prefs) }.getOrNull()
         val m = Writer.resolve(prefs)
         if (prefs.restartBeforeJoin && m != Method.MANUAL) {

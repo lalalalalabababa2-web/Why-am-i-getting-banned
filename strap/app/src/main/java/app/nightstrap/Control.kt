@@ -120,6 +120,7 @@ object RobloxControl {
 
     fun usageAllowed(ctx: Context): Boolean = runCatching {
         val ops = ctx.getSystemService(AppOpsManager::class.java)
+        @Suppress("DEPRECATION")
         val mode = if (android.os.Build.VERSION.SDK_INT >= 29) {
             ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), ctx.packageName)
         } else {
@@ -176,4 +177,82 @@ object RobloxControl {
         if (resumedAt >= 0) add(resumedAt, now)
         ms.map { (it / 60_000).toInt() }
     }.getOrNull()
+}
+
+/** Per-app graphics and network settings Android keeps in `settings global` and netpolicy. */
+object RobloxSystem {
+    private const val PKG = Roblox.PKG
+
+    val DRIVERS = listOf("Default", "Game driver", "Prerelease", "System")
+
+    /** opt-in (updated driver), prerelease opt-in, opt-out, by Android version. */
+    private val driverKeys: Triple<String, String, String>
+        get() = if (android.os.Build.VERSION.SDK_INT >= 31) {
+            Triple("updatable_driver_production_opt_in_apps", "updatable_driver_prerelease_opt_in_apps", "updatable_driver_production_opt_out_apps")
+        } else {
+            Triple("game_driver_opt_in_apps", "game_driver_prerelease_opt_in_apps", "game_driver_opt_out_apps")
+        }
+
+    private fun list(m: Method, key: String): List<String> =
+        Writer.exec(m, "settings get global $key").out.trim().let { v ->
+            if (v.isEmpty() || v == "null") emptyList() else v.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        }
+
+    private fun put(key: String, values: List<String>) =
+        if (values.isEmpty()) "settings delete global $key" else "settings put global $key '${values.joinToString(",")}'"
+
+    /** Blocking. 0 default, 1 updated game driver, 2 prerelease driver, 3 the system driver. */
+    fun driver(m: Method): Int {
+        val (a, b, c) = driverKeys
+        return when {
+            PKG in list(m, a) -> 1
+            PKG in list(m, b) -> 2
+            PKG in list(m, c) -> 3
+            else -> 0
+        }
+    }
+
+    fun setDriver(m: Method, choice: Int): Exec {
+        val keys = driverKeys.toList()
+        val cmds = keys.mapIndexed { i, k ->
+            val now = list(m, k).filter { it != PKG }
+            put(k, if (i + 1 == choice) now + PKG else now)
+        }
+        return Writer.exec(m, cmds.joinToString(" && "))
+    }
+
+    /** The ANGLE lists are two aligned lists, packages and values; Roblox's entry is swapped in or out. */
+    fun angleLists(pkgs: List<String>, values: List<String>, on: Boolean): Pair<List<String>, List<String>> {
+        val p = ArrayList<String>()
+        val v = ArrayList<String>()
+        pkgs.forEachIndexed { i, pkg ->
+            if (pkg != PKG) { p += pkg; v += values.getOrElse(i) { "default" } }
+        }
+        if (on) { p += PKG; v += "angle" }
+        return p to v
+    }
+
+    /** Blocking: whether Roblox's OpenGL runs through ANGLE (on top of Vulkan). */
+    fun angle(m: Method): Boolean {
+        val pkgs = list(m, "angle_gl_driver_selection_pkgs")
+        val i = pkgs.indexOf(PKG)
+        return i >= 0 && list(m, "angle_gl_driver_selection_values").getOrNull(i) == "angle"
+    }
+
+    fun setAngle(m: Method, on: Boolean): Exec {
+        val (p, v) = angleLists(list(m, "angle_gl_driver_selection_pkgs"), list(m, "angle_gl_driver_selection_values"), on)
+        return Writer.exec(m, put("angle_gl_driver_selection_pkgs", p) + " && " + put("angle_gl_driver_selection_values", v))
+    }
+
+    private fun uid(ctx: android.content.Context) = runCatching { ctx.packageManager.getApplicationInfo(PKG, 0).uid }.getOrDefault(-1)
+
+    /** Blocking: whether Data Saver leaves Roblox's background data alone. */
+    fun dataSaverExempt(m: Method, ctx: android.content.Context): Boolean? {
+        val u = uid(ctx).takeIf { it > 0 } ?: return null
+        val out = Writer.exec(m, "cmd netpolicy list restrict-background-whitelist 2>&1").out
+        return Regex("\\b$u\\b").containsMatchIn(out)
+    }
+
+    fun setDataSaverExempt(m: Method, ctx: android.content.Context, on: Boolean): Exec =
+        Writer.exec(m, "cmd netpolicy ${if (on) "add" else "remove"} restrict-background-whitelist ${uid(ctx)} 2>&1")
 }

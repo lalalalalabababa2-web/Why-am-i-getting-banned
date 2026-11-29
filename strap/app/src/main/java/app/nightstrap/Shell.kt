@@ -117,7 +117,7 @@ object Root {
 }
 
 enum class Method(val label: String) {
-    AUTO("Auto"), SHIZUKU("Shizuku"), ROOT("Root"), MANUAL("Manual");
+    AUTO("Auto"), ADB("Built-in"), SHIZUKU("Shizuku"), ROOT("Root"), MANUAL("Manual");
 }
 
 class Prefs(ctx: Context) {
@@ -192,9 +192,13 @@ object Writer {
     const val APP_DATA = "/data/data/${Roblox.PKG}"
     const val DATA = "$APP_DATA/files/exe/ClientSettings/ClientAppSettings.json"
 
+    /** Set by the app at start, so the built-in connection can reconnect from anywhere. */
+    @Volatile var appContext: Context? = null
+
     fun resolve(prefs: Prefs): Method = when (prefs.method) {
         Method.AUTO -> when {
             Shiz.granted() -> Method.SHIZUKU
+            Adb.connected() -> Method.ADB
             prefs.rootOk -> Method.ROOT
             else -> Method.MANUAL
         }
@@ -203,8 +207,9 @@ object Writer {
 
     fun exec(m: Method, cmd: String, stdin: ByteArray? = null, timeoutSec: Long = 30): Exec = when (m) {
         Method.SHIZUKU -> Shiz.exec(cmd, stdin, timeoutSec)
+        Method.ADB -> Adb.exec(appContext, cmd, stdin, timeoutSec)
         Method.ROOT -> Root.exec(cmd, stdin, timeoutSec)
-        else -> Exec.fail("Needs Shizuku or root. Set one up on the Setup tab, or use the ADB command.")
+        else -> Exec.fail("Needs access: pair the built-in Wireless debugging on the Setup tab (or Shizuku, or root).")
     }
 
     /** Root, or Shizuku started with root, can also reach Roblox's private folder. */

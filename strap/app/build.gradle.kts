@@ -47,6 +47,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    packaging {
+        resources {
+            excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES")
+        }
+    }
+
     lint {
         abortOnError = false
         checkReleaseBuilds = false
@@ -66,6 +72,11 @@ dependencies {
     // Shizuku: runs shell commands as the adb shell user, no root needed.
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    // Built-in access: Nightstrap pairs with Android's own Wireless debugging and talks ADB
+    // itself, so neither Shizuku nor root is needed. (GPL-3.0/Apache-2.0; its SPAKE2 is LGPL-3.0.)
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
+    // A self-signed certificate for that ADB connection, same version as libadb's bcprov.
+    implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.18.1")

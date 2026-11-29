@@ -24,11 +24,12 @@ object Checkup {
         val m = Writer.resolve(prefs)
         out += when (m) {
             Method.SHIZUKU -> Item("Access", true, "Shizuku, running as uid ${Shiz.uid()}.")
+            Method.ADB -> Item("Access", true, "Built-in, through Wireless debugging.")
             Method.ROOT -> Item("Access", true, "Root.")
             else -> Item(
                 "Access", false,
                 if (Shiz.running()) "Shizuku is running but hasn't allowed Nightstrap yet."
-                else "No Shizuku or root, so Nightstrap can't write the file itself.",
+                else "No access yet, so Nightstrap can't write the file itself. Pair Wireless debugging on the Setup tab.",
                 Fix.SETUP_SHIZUKU,
             )
         }

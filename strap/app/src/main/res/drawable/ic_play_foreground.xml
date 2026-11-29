@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- "Play Roblox": a violet disc with a play mark, and Nightstrap's spark. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#9B8CFF"
+        android:pathData="M30,54 a24,24 0 1,0 48,0 a24,24 0 1,0 -48,0 z" />
+    <path android:fillColor="#14121F"
+        android:pathData="M48,42 L67,54 L48,66 Z" />
+    <path android:fillColor="#E9E4FF"
+        android:pathData="M76,26 C76.4,30 77.9,31.6 82,32 C77.9,32.4 76.4,34 76,38 C75.6,34 74.1,32.4 70,32 C74.1,31.6 75.6,30 76,26 Z" />
+</vector>

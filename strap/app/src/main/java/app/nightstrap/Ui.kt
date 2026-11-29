@@ -371,6 +371,20 @@ class Ui(val ctx: Context) {
         return scroll
     }
 
+    /** One-of-many chips that wrap onto new rows, for longer lists (profiles, games). */
+    fun choiceChips(options: List<String>, selected: Int, onSelect: (Int) -> Unit): View {
+        val flow = FlowLayout(ctx, dp(6), dp(6))
+        val chips = ArrayList<TextView>()
+        fun paint(sel: Int) = chips.forEachIndexed { i, t -> paintChip(t, i == sel) }
+        options.forEachIndexed { i, o ->
+            val t = chipView(o).apply { setOnClickListener { paint(i); Motion.pop(this); onSelect(i) } }
+            chips += t
+            flow.addView(t, ViewGroup.LayoutParams(WRAP, dp(36)))
+        }
+        paint(selected)
+        return flow
+    }
+
     /** Any-of-many chips that wrap onto new rows. */
     fun multiChips(options: List<Pair<String, String>>, selected: Set<String>, onChange: (String, Boolean) -> Unit): View {
         val flow = FlowLayout(ctx, dp(6), dp(6))

@@ -12,10 +12,16 @@ never modifies the Roblox app itself.
 |---|---|
 | Platform | Android 9+ (API 28), any ABI (no native code) |
 | Language | Kotlin, plain Android views |
-| Access | [Shizuku](https://shizuku.rikka.app/) (no root) or root (`su`); an adb command when neither is available |
+| Access | **built in**: Nightstrap pairs with Android's own Wireless debugging (Android 11+) and runs ADB itself, no Shizuku and no root. [Shizuku](https://shizuku.rikka.app/) or root work too; an adb command when there's none |
 | Toolchain | Gradle 9.7.1 (the repository's wrapper), AGP 9.4.0, Kotlin 2.4.20, compileSdk 37.2 |
 
 ## What's in it
+
+- **Play Roblox**: a second icon (and *Play…* on the Launch tab) that opens a startup screen,
+  like a PC bootstrapper: pick flags (keep, a profile or a preset), render resolution, overlay,
+  RAM clean and Do Not Disturb, and where to go (home, last game, a saved game); press Play and
+  each step ticks off before Roblox opens. *Skip this screen* starts with the last choices after a
+  2-second countdown.
 
 - **Flags**
   - presets from *Lowest possible* to *Highest possible* (every allowlisted flag at its limit)
@@ -42,7 +48,11 @@ never modifies the Roblox app itself.
   - recent games and servers, with *Rejoin server* and the server's city, including games
     joined inside Roblox (from its log)
   - optional restart of Roblox before each join
-- **Roblox** (the app itself, through Shizuku or root)
+- **Roblox** (the app itself)
+  - update, per-app language and notification pages; open catalog items, bundles and
+    communities inside Roblox (no access needed)
+  - graphics driver (default, updatable game driver, prerelease, system) and ANGLE for OpenGL;
+    Data Saver exemption
   - status, screen time per day from Android's usage records (Nightstrap grants itself usage
     access through Shizuku), storage split into app, data and cache
   - Roblox's permissions (microphone, camera, notifications, nearby devices…) on and off
@@ -73,10 +83,12 @@ never modifies the Roblox app itself.
 ## Setup on the phone
 
 1. Install Roblox from the Play Store and open it once.
-2. Install **Shizuku** from the Play Store. In Developer options, turn on Wireless debugging. In
-   Shizuku, tap *Pairing* and pair it once, then *Start*. After a reboot, Shizuku has to be started
-   again.
-3. Open Nightstrap → **Setup** → *Allow Nightstrap*. The pill at the top turns green.
+2. Developer options on (Settings → About phone → tap *Build number* 7 times), then Developer
+   options → **Wireless debugging** on (needs Wi-Fi).
+3. Nightstrap → **Setup** → *Built-in access* → **Pair**. In Wireless debugging, tap *Pair device
+   with pairing code* and type the 6-digit code into Nightstrap's notification. That's it: no
+   Shizuku, no root. After a reboot or a new Wi-Fi, switch Wireless debugging on again and
+   Nightstrap reconnects by itself.
 4. **Flags** → choose a preset or flip settings → *Apply + restart Roblox*.
 5. Check it worked: **Setup** → *Roblox log* shows Roblox's own settings lines.
 
@@ -139,6 +151,9 @@ replay them through the parser. `strap/app/build/scripts/` gets the generated sh
 ```
 ./gradlew -p strap :app:assembleRelease     # strap/app/build/outputs/apk/release/app-release.apk
 ```
+
+Built-in access uses [libadb-android](https://github.com/MuntashirAkon/libadb-android)
+(GPL-3.0-or-later or Apache-2.0) and its SPAKE2 pairing library (LGPL-3.0), with BouncyCastle.
 
 CI (`.github/workflows/nightstrap.yml`) runs both on every push that touches `strap/`, then
 publishes the APK to the `nightstrap-latest` release. The APK is signed with the repository's

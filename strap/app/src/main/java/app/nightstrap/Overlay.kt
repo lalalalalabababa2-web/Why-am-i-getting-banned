@@ -431,6 +431,7 @@ class OverlayService : Service() {
             },
             ContextCompat.RECEIVER_EXPORTED,
         )
+        if (!Shiz.granted() && Adb.paired(this)) thread(isDaemon = true) { Adb.connect(this) }
         sampler = StatsSampler(this, onJoin = { j, where -> main.post { joined(j, where) } }) { s -> main.post { onStats(s) } }
             .also { it.start() }
         thread { Writer.ensureApplied(this, Prefs(this)) }
@@ -543,7 +544,7 @@ class OverlayService : Service() {
     private fun startBench(plan: Bench.Plan) {
         val m = Writer.resolve(Prefs(this))
         if (m == Method.MANUAL) {
-            Toast.makeText(this, "A benchmark needs Shizuku or root", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "A benchmark needs access (Setup tab)", Toast.LENGTH_LONG).show()
             return
         }
         benchmarking = true

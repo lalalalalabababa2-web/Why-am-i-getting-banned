@@ -92,7 +92,7 @@ class OverlayPage(private val a: MainActivity) : Page {
                 val m = a.method()
                 diag.visibility = View.VISIBLE
                 if (m == Method.MANUAL) {
-                    diag.text = "Needs Shizuku or root (Setup tab)."
+                    diag.text = "Needs access: pair Wireless debugging on the Setup tab."
                     return@button
                 }
                 diag.text = "Collecting…"
@@ -269,7 +269,7 @@ class OverlayPage(private val a: MainActivity) : Page {
         when {
             chosen.size < 2 -> { a.toast("Pick at least two setups"); return }
             chosen.size > 4 -> { a.toast("Four at most"); return }
-            a.method() == Method.MANUAL -> { a.toast("A benchmark needs Shizuku or root (Setup tab)"); return }
+            a.method() == Method.MANUAL -> { a.toast("A benchmark needs access (Setup tab)"); return }
             !android.provider.Settings.canDrawOverlays(a) -> { a.requestOverlayPermission(); return }
             Roblox.info(a) == null -> { a.toast("Roblox isn't installed"); return }
         }
@@ -297,7 +297,7 @@ class OverlayPage(private val a: MainActivity) : Page {
         toggleButton.text = if (on) "Stop overlay" else "Start overlay"
         note.text = when {
             !android.provider.Settings.canDrawOverlays(a) -> "Starting it asks to let Nightstrap display over other apps."
-            a.method() == Method.MANUAL -> "Without Shizuku or root it can show battery, RAM, clock and thermal status, but not FPS, CPU, Roblox's own numbers or the server."
+            a.method() == Method.MANUAL -> "Without access it can show battery, RAM, clock and thermal status, but not FPS, CPU, Roblox's own numbers or the server."
             else -> "FPS comes from Roblox's frames on screen, through ${a.method().label}."
         }
 

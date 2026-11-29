@@ -320,10 +320,67 @@ class NightstrapTest {
         assertTrue("fps ${stats[1].fps}", stats[1].fps!! in 40f..70f)
     }
 
+    @Test
+    fun adbKeyAndCertificate() {
+        val (key, cert) = AdbManager.generate()
+        assertEquals("RSA", key.algorithm)
+        val x = cert as java.security.cert.X509Certificate
+        x.checkValidity()
+        x.verify(x.publicKey) // self-signed
+        assertTrue(x.subjectX500Principal.name.contains("Nightstrap"))
+    }
+
+    @Test
+    fun adbWrapAndUnwrap() {
+        val w = Adb.wrap("cat > /x && echo ok", "{\"a\": \"b\"}".toByteArray())
+        assertTrue(w.startsWith("echo '"))
+        assertTrue(w.contains("| base64 -d | { cat > /x && echo ok"))
+        assertTrue(w.endsWith("; echo \"@@NSX:$?\""))
+        val e = Adb.unwrap("written\nok\n@@NSX:0\n")
+        assertEquals(0, e.code)
+        assertEquals("written\nok\n", e.out)
+        assertEquals(3, Adb.unwrap("nope\n@@NSX:3").code)
+        assertEquals(-1, Adb.unwrap("connection dropped").code)
+    }
+
+    @Test
+    fun angleListsKeepOthers() {
+        val (p, v) = RobloxSystem.angleLists(listOf("com.a", Roblox.PKG, "com.b"), listOf("native", "default", "angle"), on = true)
+        assertEquals(listOf("com.a", "com.b", Roblox.PKG), p)
+        assertEquals(listOf("native", "angle", "angle"), v)
+        val (p2, v2) = RobloxSystem.angleLists(p, v, on = false)
+        assertEquals(listOf("com.a", "com.b"), p2)
+        assertEquals(listOf("native", "angle"), v2)
+    }
+
+    /** The startup screen: opens with its options, and Play runs every step without crashing. */
+    @Test
+    fun playScreenRuns() {
+        val c = Robolectric.buildActivity(PlayActivity::class.java, android.content.Intent().putExtra("edit", true)).setup()
+        val a = c.get()
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+        val root = a.window.decorView
+        save(draw(root, root.width, root.height), File(File("build/screens").apply { mkdirs() }, "play.png"))
+        fun find(v: View, text: String): View? {
+            if (v is android.widget.TextView && v.text?.toString() == text) return v
+            if (v is ViewGroup) for (i in 0 until v.childCount) find(v.getChildAt(i), text)?.let { return it }
+            return null
+        }
+        find(root, "Play")!!.performClick()
+        for (i in 0 until 40) {
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
+            if (find(root, "Roblox isn't installed") != null) break
+            Thread.sleep(50)
+        }
+        assertTrue(find(root, "Opening Roblox") != null)
+        save(draw(root, root.width, root.height), File("build/screens/play-steps.png"))
+    }
+
     /** Writes the generated shell scripts out, so they can be run against a mock Android shell. */
     @Test
     fun writeScripts() {
         val out = File("build/scripts").apply { mkdirs() }
+        File(out, "adb-write.sh").writeText(Adb.wrap("cat > \"${'$'}OUT\" && echo written", "{\n  \"FFlagDebugSkyGray\": \"True\"\n}\n".toByteArray()))
         File(out, "loop.sh").writeText(StatsSampler.script(999999, 10234))
         File(out, "diag.sh").writeText(StatsSampler.diagnostics(10234))
         File(out, "best.sh").writeText(StatsSampler.BEST_LAYER)
