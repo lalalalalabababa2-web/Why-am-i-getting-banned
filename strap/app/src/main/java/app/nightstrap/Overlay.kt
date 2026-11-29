@@ -717,6 +717,8 @@ class OverlayService : Service() {
         runCatching { wm.addView(p, lp) }.onSuccess {
             panel = p
             params = lp
+            p.alpha = 0f
+            p.animate().alpha(1f).setDuration(220).start()
         }
     }
 

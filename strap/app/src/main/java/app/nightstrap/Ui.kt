@@ -21,7 +21,7 @@ import android.widget.TextView
 import androidx.appcompat.widget.SwitchCompat
 import kotlin.math.max
 
-/** The palette, dark or light. Set once per activity (MainActivity) before any view is built. */
+/** The palette: dark, light or AMOLED black. Set once per activity (MainActivity) before any view is built. */
 object C {
     var dark = true; private set
     var bg = 0; private set
@@ -33,35 +33,99 @@ object C {
     var text2 = 0; private set
     var text3 = 0; private set
     var accent = 0; private set
+    var accent2 = 0; private set
+    var accentSoft = 0; private set
     var accentTrack = 0; private set
     var onAccent = 0; private set
     var good = 0; private set
     var warn = 0; private set
     var bad = 0; private set
     var ripple = 0; private set
+    /** Cards lift with a shadow on light backgrounds instead of an outline. */
+    var shadowCards = false; private set
 
     init {
-        apply(true)
+        apply(dark = true)
     }
 
-    fun apply(dark: Boolean) {
+    fun apply(dark: Boolean, amoled: Boolean = false) {
         this.dark = dark
         if (dark) {
-            bg = 0xFF0D0E12.toInt(); surface = 0xFF15171D.toInt(); surface2 = 0xFF1D2029.toInt()
-            surface3 = 0xFF2A2E3A.toInt(); border = 0xFF2A2E3A.toInt()
-            text = 0xFFECEEF4.toInt(); text2 = 0xFFA3A8B7.toInt(); text3 = 0xFF6D7384.toInt()
-            accent = 0xFF9B8CFF.toInt(); accentTrack = 0x669B8CFF; onAccent = 0xFF0D0E12.toInt()
+            bg = if (amoled) 0xFF000000.toInt() else 0xFF0B0C10.toInt()
+            surface = if (amoled) 0xFF0D0E12.toInt() else 0xFF15171E.toInt()
+            surface2 = if (amoled) 0xFF17191F.toInt() else 0xFF1E212A.toInt()
+            surface3 = 0xFF2C3040.toInt()
+            border = if (amoled) 0xFF1A1C23.toInt() else 0xFF232733.toInt()
+            text = 0xFFF2F3F7.toInt(); text2 = 0xFFA9AFBF.toInt(); text3 = 0xFF6F7689.toInt()
+            accent = 0xFF8F7EFF.toInt(); accent2 = 0xFF54C6FF.toInt()
+            accentSoft = 0x268F7EFF; accentTrack = 0x668F7EFF; onAccent = 0xFF0B0C10.toInt()
             good = 0xFF5EE0A0.toInt(); warn = 0xFFF5C451.toInt(); bad = 0xFFFF7A7A.toInt()
-            ripple = 0x26FFFFFF
+            ripple = 0x22FFFFFF
+            shadowCards = false
         } else {
-            bg = 0xFFF2F3F7.toInt(); surface = 0xFFFFFFFF.toInt(); surface2 = 0xFFF3F4F8.toInt()
-            surface3 = 0xFFD9DCE5.toInt(); border = 0xFFE1E3EA.toInt()
-            text = 0xFF15171D.toInt(); text2 = 0xFF4A4F5C.toInt(); text3 = 0xFF7C8293.toInt()
-            accent = 0xFF6A57F0.toInt(); accentTrack = 0x666A57F0; onAccent = 0xFFFFFFFF.toInt()
-            good = 0xFF12A867.toInt(); warn = 0xFFB7791F.toInt(); bad = 0xFFD64545.toInt()
-            ripple = 0x1F000000
+            bg = 0xFFF3F4F8.toInt(); surface = 0xFFFFFFFF.toInt(); surface2 = 0xFFF1F2F7.toInt()
+            surface3 = 0xFFD6DAE4.toInt(); border = 0xFFE5E7EE.toInt()
+            text = 0xFF101218.toInt(); text2 = 0xFF4A5062.toInt(); text3 = 0xFF808798.toInt()
+            accent = 0xFF5B46F0.toInt(); accent2 = 0xFF0EA5E9.toInt()
+            accentSoft = 0x1A5B46F0; accentTrack = 0x665B46F0; onAccent = 0xFFFFFFFF.toInt()
+            good = 0xFF0E9F63.toInt(); warn = 0xFFB7791F.toInt(); bad = 0xFFD64545.toInt()
+            ripple = 0x1A000000
+            shadowCards = true
         }
     }
+}
+
+/** Small motion helpers, all short and interruptible. */
+object Motion {
+    private val ease = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
+
+    /** Shrinks a little while pressed. Doesn't consume the touch, so clicks still work. */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    fun press(v: View) {
+        v.setOnTouchListener { view, e ->
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN ->
+                    view.animate().scaleX(0.97f).scaleY(0.97f).setDuration(90).setInterpolator(ease).start()
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(160).setInterpolator(ease).start()
+            }
+            false
+        }
+    }
+
+    /** Cards rise and fade in one after another. */
+    fun enter(views: List<View>) {
+        views.forEachIndexed { i, v ->
+            v.alpha = 0f
+            v.translationY = v.resources.displayMetrics.density * 18
+            v.animate().alpha(1f).translationY(0f).setStartDelay(30L * i.coerceAtMost(8))
+                .setDuration(320).setInterpolator(ease).start()
+        }
+    }
+
+    /** A page coming into view after a tab change. */
+    fun pageIn(v: View) {
+        v.alpha = 0f
+        v.translationY = v.resources.displayMetrics.density * 10
+        v.animate().alpha(1f).translationY(0f).setStartDelay(0).setDuration(220).setInterpolator(ease).start()
+    }
+
+    /** A short nudge, for a chip that was just picked. */
+    fun pop(v: View) {
+        v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(70).setInterpolator(ease).withEndAction {
+            v.animate().scaleX(1f).scaleY(1f).setDuration(200).setInterpolator(android.view.animation.OvershootInterpolator(2.2f)).start()
+        }.start()
+    }
+
+    /** Height and visibility changes inside [g] animate instead of jumping. */
+    fun smooth(g: ViewGroup) {
+        g.layoutTransition = android.animation.LayoutTransition().apply {
+            enableTransitionType(android.animation.LayoutTransition.CHANGING)
+            setDuration(200)
+        }
+    }
+
+    val interpolator: android.view.animation.Interpolator get() = ease
 }
 
 const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
@@ -106,6 +170,12 @@ class FlowLayout(ctx: Context, private val hGap: Int, private val vGap: Int) : V
 }
 
 /** Small view builders, so each page reads as a list of cards rather than layout plumbing. */
+/** Mixes two colours, [t] of the way from [a] to [b]. */
+fun blend(a: Int, b: Int, t: Float): Int {
+    fun ch(s: Int) = ((((a shr s) and 0xFF) * (1 - t)) + (((b shr s) and 0xFF) * t)).toInt() and 0xFF
+    return (0xFF shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+}
+
 class Ui(val ctx: Context) {
     enum class Kind { Primary, Secondary, Ghost, Danger }
 
@@ -146,17 +216,71 @@ class Ui(val ctx: Context) {
             setLineSpacing(0f, 1.15f)
         }
 
-    fun title(s: CharSequence) = text(s, 17f, C.text, bold = true)
-    fun body(s: CharSequence) = text(s, 14.5f, C.text2)
+    fun title(s: CharSequence) = text(s, 16.5f, C.text, bold = true)
+    fun body(s: CharSequence) = text(s, 14f, C.text2)
     fun caption(s: CharSequence) = text(s, 12.5f, C.text3)
 
-    /** A rounded card appended to [parent], with an optional heading. */
-    fun card(parent: LinearLayout, title: String? = null, subtitle: String? = null): LinearLayout {
+    /** A tinted icon in a soft rounded square, for card headers and rows. */
+    fun iconChip(icon: Int, tint: Int = C.accent, sizeDp: Int = 34): View {
+        val f = android.widget.FrameLayout(ctx)
+        f.background = shape((tint and 0x00FFFFFF) or (if (C.dark) 0x29000000 else 0x1C000000), 10f)
+        val img = android.widget.ImageView(ctx).apply {
+            setImageResource(icon)
+            imageTintList = ColorStateList.valueOf(tint)
+        }
+        val inner = dp((sizeDp * 0.56f).toInt())
+        f.addView(img, android.widget.FrameLayout.LayoutParams(inner, inner, Gravity.CENTER))
+        f.layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        return f
+    }
+
+    /**
+     * A rounded card appended to [parent]: an optional icon and title, a one-line subtitle, and an
+     * (i) that opens [info] for whoever wants the long version.
+     */
+    fun card(parent: LinearLayout, title: String? = null, subtitle: String? = null, icon: Int? = null, info: String? = null): LinearLayout {
         val c = vbox(16, 16)
-        c.background = shape(C.surface, 18f, C.border)
-        parent.addView(c, LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(12) })
-        if (title != null) c.addView(title(title))
-        if (subtitle != null) c.addView(body(subtitle).apply { setPadding(0, dp(4), 0, dp(4)) })
+        c.background = shape(C.surface, 20f, if (C.shadowCards) 0 else C.border)
+        if (C.shadowCards) {
+            c.elevation = dp(2).toFloat()
+            c.outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                c.outlineSpotShadowColor = 0x33101218
+                c.outlineAmbientShadowColor = 0x22101218
+            }
+        }
+        parent.addView(c, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+            bottomMargin = dp(12)
+            if (C.shadowCards) { leftMargin = dp(1); rightMargin = dp(1) }
+        })
+        if (title != null) {
+            val head = hbox()
+            if (icon != null) {
+                head.addView(iconChip(icon))
+                head.addView(space(1).apply { layoutParams = LinearLayout.LayoutParams(dp(12), 1) })
+            }
+            val texts = vbox()
+            texts.addView(title(title))
+            if (subtitle != null) texts.addView(caption(subtitle).apply { setPadding(0, dp(1), 0, 0) })
+            head.addView(texts, LinearLayout.LayoutParams(0, WRAP, 1f))
+            if (info != null) {
+                val i = android.widget.ImageView(ctx).apply {
+                    setImageResource(R.drawable.ic_info)
+                    imageTintList = ColorStateList.valueOf(C.text3)
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                    background = pressable(0x00000000, 999f)
+                    contentDescription = "About $title"
+                    setOnClickListener {
+                        androidx.appcompat.app.AlertDialog.Builder(ctx, R.style.Theme_Nightstrap_Dialog)
+                            .setTitle(title).setMessage(info).setPositiveButton("Got it", null).show()
+                    }
+                }
+                head.addView(i, LinearLayout.LayoutParams(dp(38), dp(38)))
+            }
+            c.addView(head)
+        } else if (subtitle != null) {
+            c.addView(body(subtitle))
+        }
         return c
     }
 
@@ -179,7 +303,14 @@ class Ui(val ctx: Context) {
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
         when (kind) {
-            Kind.Primary -> { setTextColor(C.onAccent); background = pressable(C.accent, 14f) }
+            Kind.Primary -> {
+                setTextColor(C.onAccent)
+                background = RippleDrawable(
+                    ColorStateList.valueOf(C.ripple),
+                    GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(C.accent, blend(C.accent, C.accent2, 0.35f))).apply { cornerRadius = dpf(14f) },
+                    shape(Color.WHITE, 14f),
+                )
+            }
             Kind.Secondary -> { setTextColor(C.text); background = pressable(C.surface2, 14f, C.border) }
             Kind.Ghost -> { setTextColor(C.accent); background = pressable(0x00000000, 14f) }
             Kind.Danger -> { setTextColor(C.bad); background = pressable(C.surface2, 14f, C.border) }
@@ -187,6 +318,7 @@ class Ui(val ctx: Context) {
         isClickable = true
         isFocusable = true
         setOnClickListener(onClick)
+        Motion.press(this)
     }
 
     /** Views side by side with equal widths. */
@@ -210,9 +342,11 @@ class Ui(val ctx: Context) {
 
     private fun paintChip(t: TextView, on: Boolean) {
         if (on) {
-            t.setTextColor(C.onAccent); t.background = pressable(C.accent, 12f)
+            t.setTextColor(C.accent)
+            t.background = pressable(blend(C.surface, C.accent, if (C.dark) 0.18f else 0.10f), 12f, (C.accent and 0x00FFFFFF) or 0x80000000.toInt())
         } else {
-            t.setTextColor(C.text2); t.background = pressable(C.surface2, 12f, C.border)
+            t.setTextColor(C.text2)
+            t.background = pressable(C.surface2, 12f, if (C.dark) C.border else 0)
         }
     }
 
@@ -228,7 +362,7 @@ class Ui(val ctx: Context) {
         val chips = ArrayList<TextView>()
         fun paint(sel: Int) = chips.forEachIndexed { i, t -> paintChip(t, i == sel) }
         options.forEachIndexed { i, o ->
-            val t = chipView(o).apply { setOnClickListener { paint(i); onSelect(i) } }
+            val t = chipView(o).apply { setOnClickListener { paint(i); Motion.pop(this); onSelect(i) } }
             chips += t
             box.addView(t, LinearLayout.LayoutParams(WRAP, dp(36), 1f).apply { if (i > 0) leftMargin = dp(6) })
         }
@@ -248,6 +382,7 @@ class Ui(val ctx: Context) {
                 val on = key !in state
                 if (on) state += key else state -= key
                 paintChip(t, on)
+                Motion.pop(t)
                 onChange(key, on)
             }
             flow.addView(t, ViewGroup.LayoutParams(WRAP, dp(36)))
@@ -333,7 +468,10 @@ class Ui(val ctx: Context) {
         if (sub != null) t.addView(caption(sub).apply { setPadding(0, dp(2), dp(8), 0) })
         r.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f))
         if (trailing != null) r.addView(trailing)
-        if (onClick != null || onLongClick != null) r.background = pressable(0x00000000, 12f)
+        if (onClick != null || onLongClick != null) {
+            r.background = pressable(0x00000000, 12f)
+            Motion.press(r)
+        }
         onClick?.let { f -> r.setOnClickListener { f() } }
         onLongClick?.let { f -> r.setOnLongClickListener { f(); true } }
         return r

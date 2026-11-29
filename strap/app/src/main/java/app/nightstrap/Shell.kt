@@ -136,7 +136,7 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("restartBeforeJoin", false)
         set(v) = p.edit().putBoolean("restartBeforeJoin", v).apply()
 
-    /** 0 dark, 1 light, 2 follow the system. */
+    /** 0 dark, 1 light, 2 follow the system, 3 black (AMOLED). */
     var theme: Int
         get() = p.getInt("theme", 0)
         set(v) = p.edit().putInt("theme", v).apply()

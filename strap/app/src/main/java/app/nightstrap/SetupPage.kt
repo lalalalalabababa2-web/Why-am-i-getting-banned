@@ -1,6 +1,7 @@
 package app.nightstrap
 
 import android.content.Intent
+import androidx.appcompat.app.AppCompatDelegate
 import android.net.Uri
 import android.view.View
 import android.widget.ScrollView
@@ -26,11 +27,11 @@ class SetupPage(private val a: MainActivity) : Page {
     }
 
     private fun build() {
-        val rc = ui.card(list, "Roblox")
+        val rc = ui.card(list, "Roblox", icon = R.drawable.ic_tab_roblox)
         robloxLine = ui.body("").apply { setPadding(0, ui.dp(4), 0, 0) }
         rc.addView(robloxLine)
 
-        val sc = ui.card(list, "Shizuku", "Lets Nightstrap run commands as the adb shell user, straight from the phone. No root, no computer.")
+        val sc = ui.card(list, "Shizuku", "Shell access, no root needed", icon = R.drawable.ic_key, info = "Shizuku lets Nightstrap run commands as the adb shell user, straight from the phone. No root, no computer. Start it with Wireless debugging; after a reboot it has to be started again.")
         shizukuState = ui.text("", 15f, C.text, bold = true).apply { setPadding(0, ui.dp(10), 0, 0) }
         shizukuHelp = ui.caption("").apply { setPadding(0, ui.dp(4), 0, 0) }
         shizukuButton = ui.button("", Ui.Kind.Primary) { shizukuAction() }
@@ -38,12 +39,12 @@ class SetupPage(private val a: MainActivity) : Page {
         sc.addView(shizukuHelp)
         sc.addView(ui.row(shizukuButton))
 
-        val root = ui.card(list, "Root", "If the phone is rooted (Magisk, KernelSU), root works too, and also writes into Roblox's own folder.")
+        val root = ui.card(list, "Root", "Magisk or KernelSU", icon = R.drawable.ic_shield, info = "On a rooted phone, root works instead of Shizuku and also writes the flags into Roblox's own folder.")
         rootState = ui.text("", 15f, C.text, bold = true).apply { setPadding(0, ui.dp(10), 0, 0) }
         root.addView(rootState)
         root.addView(ui.row(ui.button("Check for root", Ui.Kind.Secondary) { checkRoot() }))
 
-        val mc = ui.card(list, "How to write the flags")
+        val mc = ui.card(list, "Write method", icon = R.drawable.ic_tab_setup)
         mc.addView(ui.space(8))
         mc.addView(ui.segmented(Method.entries.map { it.label }, a.prefs.method.ordinal) { i ->
             a.prefs.method = Method.entries[i]
@@ -54,18 +55,18 @@ class SetupPage(private val a: MainActivity) : Page {
         mc.addView(ui.space(4))
         mc.addView(ui.toggle(
             "Keep flags applied",
-            "When you open Nightstrap, join from it, or the overlay sees Roblox update, the last applied flags are put back if the file went missing or Roblox cleared it.",
+            "Put back after updates or if removed",
             a.prefs.keepApplied,
         ) { a.prefs.keepApplied = it })
 
-        val cc = ui.card(list, "Checkup", "Goes through Roblox, access, the flag file, its permissions and the overlay, and offers a fix for what's wrong.")
+        val cc = ui.card(list, "Checkup", "Finds and fixes problems", icon = R.drawable.ic_check)
         checkBox = ui.vbox()
         cc.addView(checkBox)
         cc.addView(ui.row(ui.button("Run checkup", Ui.Kind.Primary) { runCheckup() }))
 
         val dc = ui.card(
-            list, "Check it worked",
-            "Roblox reads the file when it starts. Apply, restart Roblox, play for a moment, then look for its settings lines in the system log.",
+            list, "Verify", "Read the file or Roblox's log", icon = R.drawable.ic_eye,
+            info = "Roblox reads the file when it starts. Apply, restart Roblox, play for a moment, then look for its settings lines in the log.",
         )
         dc.addView(ui.row(
             ui.button("Read file back", Ui.Kind.Secondary) { run("Reading the file…") { Writer.readBack(it) } },
@@ -75,26 +76,30 @@ class SetupPage(private val a: MainActivity) : Page {
         dc.addView(ui.space(10))
         dc.addView(output)
 
-        val bc = ui.card(list, "Backup", "Flags, profiles, saved and recent games, sessions and settings, in one file.")
+        val bc = ui.card(list, "Backup", "Everything, in one file", icon = R.drawable.ic_cloud)
         bc.addView(ui.row(
             ui.button("Export", Ui.Kind.Secondary) { a.exportBackup() },
             ui.button("Restore", Ui.Kind.Secondary) { a.importBackup() },
         ))
 
-        val tc = ui.card(list, "Look")
-        tc.addView(ui.space(8))
-        tc.addView(ui.segmented(listOf("Dark", "Light", "System"), a.prefs.theme) { i ->
-            a.prefs.theme = i
-            App.applyTheme(i)
+        val tc = ui.card(list, "Theme", icon = R.drawable.ic_moon)
+        tc.addView(ui.space(10))
+        tc.addView(ui.segmented(listOf("Dark", "Black", "Light", "System"), listOf(0, 3, 1, 2).indexOf(a.prefs.theme).coerceAtLeast(0)) { i ->
+            val theme = listOf(0, 3, 1, 2)[i]
+            val before = AppCompatDelegate.getDefaultNightMode()
+            a.prefs.theme = theme
+            App.applyTheme(theme)
+            // Dark and Black share a night mode, so Android won't redraw on its own.
+            if (AppCompatDelegate.getDefaultNightMode() == before) a.recreate()
         })
 
-        val kc = ui.card(list, "Good to know")
+        val kc = ui.card(list, "Good to know", icon = R.drawable.ic_info)
         listOf(
-            "Roblox only listens to ${Allowlist.names.size} allowlisted flags since September 2025. Nightstrap writes anything you add, but Roblox skips the rest.",
-            "There is no FPS-unlock flag any more: DFIntTaskSchedulerTargetFps isn't on the allowlist. Roblox's own Settings → Maximum Frame Rate goes up to what the screen can show.",
-            "Roblox's Android app has the path ${Writer.TMP} in its code, and Shizuku can write there. Use Roblox log above to check that your Roblox version reads it.",
-            "Nightstrap never touches the Roblox app itself. Custom fonts, sounds or cursors would mean repacking and re-signing Roblox, which breaks Play Store updates and is the kind of change that gets an account flagged.",
-            "Remove from phone (Flags tab) deletes the file, and Roblox is back to stock on its next start.",
+            "Roblox only uses ${Allowlist.names.size} flags since Sept 2025. Others are written but ignored.",
+            "No flag lowers ping: it depends on the server. Use Servers → Lowest ping.",
+            "No FPS unlock flag any more. Use Roblox's Settings → Maximum Frame Rate.",
+            "Nightstrap never modifies Roblox itself, so nothing here risks your account.",
+            "Remove (Flags tab) deletes the file; Roblox is stock on its next start.",
         ).forEach { kc.addView(ui.body("•  $it").apply { setPadding(0, ui.dp(8), 0, 0) }) }
     }
 

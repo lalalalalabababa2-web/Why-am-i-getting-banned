@@ -37,7 +37,7 @@ class LaunchPage(private val a: MainActivity) : Page {
     private fun build() {
         list.removeAllViews()
 
-        val rc = ui.card(list, "Roblox")
+        val rc = ui.card(list, "Roblox", icon = R.drawable.ic_tab_roblox)
         robloxLine = ui.body("").apply { setPadding(0, ui.dp(4), 0, 0) }
         rc.addView(robloxLine)
         rc.addView(ui.row(
@@ -46,12 +46,12 @@ class LaunchPage(private val a: MainActivity) : Page {
         ))
         rc.addView(ui.space(4))
         rc.addView(ui.toggle(
-            "Restart Roblox before joining",
-            "Closes a running Roblox first, so it starts fresh with your flags. Needs Shizuku or root.",
+            "Restart before joining",
+            "Fresh start, so new flags load",
             a.prefs.restartBeforeJoin,
         ) { a.prefs.restartBeforeJoin = it })
 
-        val jc = ui.card(list, "Join a game", "A place ID, a game link, or a private server or share link.")
+        val jc = ui.card(list, "Join a game", "Place ID or any Roblox link", icon = R.drawable.ic_join)
         input = ui.input("e.g. 920587237 or a roblox.com link", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         job = ui.input("Server (job) ID, optional", type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
         jc.addView(ui.space(8))
@@ -68,7 +68,7 @@ class LaunchPage(private val a: MainActivity) : Page {
         result = ui.vbox()
         jc.addView(result)
 
-        val sc = ui.card(list, "Search games", "By name, with Roblox's own search.")
+        val sc = ui.card(list, "Search games", icon = R.drawable.ic_search)
         searchInput = ui.input("e.g. tower defense", type = InputType.TYPE_CLASS_TEXT).apply {
             imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
             setOnEditorActionListener { _, _, _ -> search(); true }
@@ -79,11 +79,11 @@ class LaunchPage(private val a: MainActivity) : Page {
         searchBox = ui.vbox()
         sc.addView(searchBox)
 
-        val fc = ui.card(list, "Saved games", "Tap to join. Hold for servers, a home-screen shortcut, or to remove it.")
+        val fc = ui.card(list, "Saved games", "Tap to join · hold for more", icon = R.drawable.ic_star)
         favBox = ui.vbox()
         fc.addView(favBox)
 
-        val rcn = ui.card(list, "Recent")
+        val rcn = ui.card(list, "Recent", icon = R.drawable.ic_history)
         recentBox = ui.vbox()
         rcn.addView(recentBox)
         rcn.addView(ui.row(ui.button("Clear recent", Ui.Kind.Ghost) { recents.clear(); renderRecents() }, topGap = 4))
@@ -258,6 +258,10 @@ class LaunchPage(private val a: MainActivity) : Page {
         val saved = a.favorites.contains(g.placeId)
         box.addView(ui.row(
             ui.button("Join", Ui.Kind.Primary) { join(g.placeId, job.text.toString().trim().ifBlank { null }, g.name) },
+            ui.button("Best ping", Ui.Kind.Secondary) { joinBestPing(g) },
+            topGap = 4,
+        ))
+        box.addView(ui.row(
             ui.button("Servers", Ui.Kind.Secondary) { servers(g) },
             ui.button(if (saved) "Saved" else "Save", Ui.Kind.Secondary) { v ->
                 a.favorites.add(g)
@@ -265,7 +269,7 @@ class LaunchPage(private val a: MainActivity) : Page {
                 (v as TextView).text = "Saved"
                 renderFavorites()
             },
-            topGap = 4,
+            topGap = 8,
         ))
         box.addView(ui.row(
             ui.button("Copy link", Ui.Kind.Ghost) { a.copy("Game link", Roblox.webUrl(g.placeId)) },
@@ -282,13 +286,14 @@ class LaunchPage(private val a: MainActivity) : Page {
     }
 
     private fun gameMenu(g: Roblox.Game) {
-        val items = arrayOf("Join", "Servers", "Add to home screen", "Remove from saved")
+        val items = arrayOf("Join", "Join lowest-ping server", "Servers", "Add to home screen", "Remove from saved")
         a.dialog(g.name.ifBlank { "Place ${g.placeId}" }).setItems(items) { _, i ->
             when (i) {
                 0 -> join(g.placeId, null, g.name)
-                1 -> servers(g)
-                2 -> if (!Shortcuts.pin(a, g)) a.toast("Your launcher doesn't take pinned shortcuts")
-                3 -> {
+                1 -> joinBestPing(g)
+                2 -> servers(g)
+                3 -> if (!Shortcuts.pin(a, g)) a.toast("Your launcher doesn't take pinned shortcuts")
+                4 -> {
                     a.favorites.remove(g.placeId)
                     Shortcuts.update(a)
                     renderFavorites()
@@ -298,40 +303,63 @@ class LaunchPage(private val a: MainActivity) : Page {
     }
 
     /** Public servers, fullest or emptiest first, with ping and server FPS. */
-    private fun servers(g: Roblox.Game) {
+    /** Public servers: fullest, emptiest, or lowest ping first. */
+    private fun servers(g: Roblox.Game, startMode: Int = 0) {
         val box = ui.vbox(20, 4)
         val rows = ui.vbox()
         val status = ui.caption("Loading…").apply { setPadding(0, ui.dp(8), 0, ui.dp(8)) }
-        var fullest = true
+        var mode = startMode
         var cursor: String? = null
         lateinit var more: TextView
         lateinit var d: AlertDialog
+
+        fun row(s: Roblox.Server, best: Boolean): View {
+            val sub = buildList {
+                s.fps?.let { add("server %.0f fps".format(it)) }
+                add(s.id.take(8))
+            }.joinToString(" · ")
+            val ping = s.ping
+            val pingColor = when {
+                ping == null -> C.text3
+                ping < 80 -> C.good
+                ping < 160 -> C.warn
+                else -> C.bad
+            }
+            val trailing = ui.hbox()
+            trailing.addView(ui.text(ping?.let { "$it ms" } ?: "–", 13.5f, pingColor, bold = true).apply { setPadding(0, 0, ui.dp(12), 0) })
+            trailing.addView(ui.text("Join", 14f, C.accent, bold = true))
+            return ui.listRow(
+                (if (best) "★ " else "") + "${s.playing} / ${s.maxPlayers} players", sub, trailing,
+                onClick = { d.dismiss(); join(g.placeId, s.id, g.name) },
+                onLongClick = { a.copy("Server ID", s.id) },
+            )
+        }
 
         fun load(reset: Boolean) {
             if (reset) {
                 rows.removeAllViews(); cursor = null
             }
-            status.text = "Loading…"
+            status.text = if (mode == 2) "Checking up to 100 servers…" else "Loading…"
             status.visibility = View.VISIBLE
             more.visibility = View.GONE
-            a.background({ Roblox.servers(g.placeId, fullest, cursor) }) { r ->
+            if (mode == 2) {
+                a.background({ Roblox.lowestPing(g.placeId) }) { r ->
+                    r.onSuccess { list ->
+                        status.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                        status.text = "No open public servers right now."
+                        list.take(25).forEachIndexed { n, s -> rows.addView(row(s, n == 0)) }
+                    }.onFailure {
+                        status.text = "Couldn't load servers: ${it.message}"
+                    }
+                }
+                return
+            }
+            a.background({ Roblox.servers(g.placeId, mode == 0, cursor) }) { r ->
                 r.onSuccess { page ->
                     cursor = page.next
                     status.visibility = if (page.servers.isEmpty() && rows.childCount == 0) View.VISIBLE else View.GONE
                     status.text = "No open public servers right now."
-                    for (s in page.servers) {
-                        val sub = buildList {
-                            s.ping?.let { add("$it ms") }
-                            s.fps?.let { add("server %.0f fps".format(it)) }
-                            add(s.id.take(8))
-                        }.joinToString(" · ")
-                        rows.addView(ui.listRow(
-                            "${s.playing} / ${s.maxPlayers} players", sub,
-                            ui.text("Join", 14f, C.accent, bold = true),
-                            onClick = { d.dismiss(); join(g.placeId, s.id, g.name) },
-                            onLongClick = { a.copy("Server ID", s.id) },
-                        ))
-                    }
+                    for (s in page.servers) rows.addView(row(s, false))
                     more.visibility = if (cursor != null) View.VISIBLE else View.GONE
                 }.onFailure {
                     status.text = "Couldn't load servers: ${it.message}"
@@ -340,21 +368,36 @@ class LaunchPage(private val a: MainActivity) : Page {
             }
         }
 
-        box.addView(ui.segmented(listOf("Fullest first", "Emptiest first"), 0) { i ->
-            fullest = i == 0
+        box.addView(ui.segmented(listOf("Fullest", "Emptiest", "Lowest ping"), mode) { i ->
+            mode = i
             load(true)
         })
         box.addView(status)
+        Motion.smooth(rows)
         box.addView(rows)
         more = ui.button("Load more", Ui.Kind.Ghost) { load(false) }
         box.addView(more)
-        box.addView(ui.caption("Ping is the server's average for its players, a hint at its region. Hold a server to copy its ID.").apply {
+        box.addView(ui.caption("Ping is each server's average for its players: a good guide to how close it is. Hold a server to copy its ID.").apply {
             setPadding(0, ui.dp(8), 0, 0)
         })
-        d = a.dialog("Servers: ${g.name.ifBlank { "place ${g.placeId}" }}", view = ScrollView(a).apply { addView(box) })
+        d = a.dialog(g.name.ifBlank { "Place ${g.placeId}" }, view = ScrollView(a).apply { addView(box) })
             .setNegativeButton("Close", null).create()
         d.show()
         load(true)
+    }
+
+    /** Straight into the open server with the lowest ping. */
+    private fun joinBestPing(g: Roblox.Game) {
+        a.toast("Finding the lowest-ping server…")
+        a.background({ Roblox.lowestPing(g.placeId).firstOrNull() }) { r ->
+            val s = r.getOrNull()
+            if (s == null) {
+                a.toast(r.exceptionOrNull()?.message?.let { "Couldn't load servers: $it" } ?: "No open public servers right now")
+            } else {
+                a.toast("Joining a server at ${s.ping ?: "?"} ms")
+                join(g.placeId, s.id, g.name)
+            }
+        }
     }
 
     private fun renderFavorites() {

@@ -73,19 +73,19 @@ class OverlayPage(private val a: MainActivity) : Page {
     private fun build() {
         list.removeAllViews()
 
-        val c = ui.card(list, "Performance overlay", "A small panel over Roblox with FPS, frame times, CPU, RAM, temperatures and the server's location. Drag it to move, tap to fold, hold to come back here.")
+        val c = ui.card(list, "Performance overlay", "FPS, temps and more over the game", icon = R.drawable.ic_tab_overlay, info = "A small panel over Roblox with FPS, frame times, CPU, RAM, temperatures and the server's location. Drag it to move, tap to fold, hold to come back here.")
         state = ui.text("", 15f, C.text, bold = true).apply { setPadding(0, ui.dp(10), 0, 0) }
         note = ui.caption("").apply { setPadding(0, ui.dp(4), 0, 0) }
         toggleButton = ui.button("", Ui.Kind.Primary) { a.toggleOverlay() }
         c.addView(state)
         c.addView(note)
         c.addView(ui.row(toggleButton))
-        c.addView(ui.toggle("Show the panel", "Off keeps the session history, server location and while-playing options running with nothing on screen.", settings.showPanel) {
+        c.addView(ui.toggle("Show the panel", "Off: tracking only, nothing on screen", settings.showPanel) {
             settings.showPanel = it; OverlayService.refresh(a)
         })
-        c.addView(ui.caption("Also in Quick Settings: edit your tiles and add \"Nightstrap overlay\".").apply { setPadding(0, ui.dp(4), 0, 0) })
+        c.addView(ui.caption("Also a Quick Settings tile").apply { setPadding(0, ui.dp(4), 0, 0) })
 
-        val dc = ui.card(list, "FPS or server missing?", "Collects what your phone reports: Roblox's layers and their frames, TimeStats, its network sockets and log lines. Run it while a game is on screen, then copy it.")
+        val dc = ui.card(list, "Diagnostics", "FPS or server missing? Copy this", icon = R.drawable.ic_code, info = "Collects what your phone reports: Roblox's layers and their frames, TimeStats, its network sockets and log lines. Run it while a game is on screen, then copy it and send it.")
         val diag = ui.output().apply { visibility = View.GONE }
         dc.addView(ui.row(
             ui.button("Run diagnostics", Ui.Kind.Secondary) {
@@ -108,14 +108,14 @@ class OverlayPage(private val a: MainActivity) : Page {
         dc.addView(ui.space(8))
         dc.addView(diag)
 
-        val sc = ui.card(list, "Show")
+        val sc = ui.card(list, "Show", icon = R.drawable.ic_eye)
         sc.addView(ui.space(8))
         sc.addView(ui.multiChips(OverlaySettings.STATS, settings.shown) { key, on ->
             settings.shown = if (on) settings.shown + key else settings.shown - key
             OverlayService.refresh(a)
         })
 
-        val lc = ui.card(list, "Look")
+        val lc = ui.card(list, "Look", icon = R.drawable.ic_palette)
         lc.addView(ui.label("Size"))
         lc.addView(ui.segmented(listOf("Small", "Medium", "Large"), settings.size) { settings.size = it; OverlayService.refresh(a) })
         lc.addView(ui.label("Opacity"))
@@ -141,36 +141,36 @@ class OverlayPage(private val a: MainActivity) : Page {
             topGap = 8,
         ))
         lc.addView(ui.space(6))
-        lc.addView(ui.toggle("Click-through", "Touches pass to the game; the panel can't be moved or tapped. Android caps it at 80% opacity.", settings.locked) {
+        lc.addView(ui.toggle("Click-through", "Touches pass to the game", settings.locked) {
             settings.locked = it; OverlayService.refresh(a)
         })
-        lc.addView(ui.toggle("Only over Roblox", "Hides the panel while Roblox isn't in front. Needs Shizuku or root to tell.", settings.hideOutsideRoblox) {
+        lc.addView(ui.toggle("Only over Roblox", "Hidden in other apps", settings.hideOutsideRoblox) {
             settings.hideOutsideRoblox = it
         })
-        lc.addView(ui.toggle("Folded", "Just the FPS line. Tapping the panel switches too.", settings.compact) {
+        lc.addView(ui.toggle("Folded", "Just the FPS line", settings.compact) {
             settings.compact = it; OverlayService.refresh(a)
         })
 
-        val pc = ui.card(list, "While playing", "Done when Roblox comes to the front and undone when it leaves. Needs the overlay running and Shizuku or root.")
-        pc.addView(ui.toggle("Clear background apps", "Closes cached apps when a session starts, for more free RAM.", settings.killBackground) { settings.killBackground = it })
-        pc.addView(ui.toggle("Do Not Disturb", "Priority-only notifications while you play; back to how it was after.", settings.dnd) { settings.dnd = it })
-        pc.addView(ui.toggle("Lock the top refresh rate", "Keeps the screen at its highest Hz instead of adapting. Some phones (Samsung among them) manage this themselves and may ignore it.", settings.maxRefresh) { settings.maxRefresh = it })
-        pc.addView(ui.toggle("Say which server", "A notification with the server's city when you join.", settings.serverNotice) { settings.serverNotice = it })
-        pc.addView(ui.toggle("Session summary", "A notification with time played, FPS and heat when you stop.", settings.summaryNotice) { settings.summaryNotice = it })
-        pc.addView(ui.label("Heat warning", "One notification when the CPU stays this hot for 15 seconds."))
+        val pc = ui.card(list, "While playing", "On when Roblox is in front, off after", icon = R.drawable.ic_bolt, info = "Done when Roblox comes to the front and undone when it leaves. Needs the overlay (or its tracker) running, and Shizuku or root.")
+        pc.addView(ui.toggle("Clear background apps", "More free RAM", settings.killBackground) { settings.killBackground = it })
+        pc.addView(ui.toggle("Do Not Disturb", "Priority only while you play", settings.dnd) { settings.dnd = it })
+        pc.addView(ui.toggle("Max refresh rate", "Some phones ignore this", settings.maxRefresh) { settings.maxRefresh = it })
+        pc.addView(ui.toggle("Server notice", "Which city you joined", settings.serverNotice) { settings.serverNotice = it })
+        pc.addView(ui.toggle("Session summary", "Time, FPS and heat after", settings.summaryNotice) { settings.summaryNotice = it })
+        pc.addView(ui.label("Heat warning", "After 15 s at this temperature"))
         pc.addView(ui.segmented(OverlaySettings.HEAT.map { if (it == 0) "Off" else "$it °C" }, OverlaySettings.HEAT.indexOf(settings.heatLimit).coerceAtLeast(0)) {
             settings.heatLimit = OverlaySettings.HEAT[it]
         })
 
-        val bc = ui.card(list, "Benchmark", "Finds the fastest setup on your phone: each one is applied in turn, Roblox reopens the game, and FPS is measured once it has loaded. Your flags go back afterwards.")
+        val bc = ui.card(list, "Benchmark", "Finds your fastest setup", icon = R.drawable.ic_timer, info = "Each setup is applied in turn, Roblox reopens the game, and FPS is measured once it has loaded. Your own flags go back afterwards.")
         benchBox = ui.vbox()
         bc.addView(benchBox)
 
-        val ac = ui.card(list, "Vulkan or OpenGL?", "Average FPS the overlay measured with each graphics API you applied.")
+        val ac = ui.card(list, "Vulkan or OpenGL?", "Your measured average FPS", icon = R.drawable.ic_chart)
         apiBox = ui.vbox()
         ac.addView(apiBox)
 
-        val hc = ui.card(list, "Play time and sessions")
+        val hc = ui.card(list, "Play time", icon = R.drawable.ic_history)
         historyBox = ui.vbox()
         hc.addView(historyBox)
         hc.addView(ui.row(ui.button("Clear history", Ui.Kind.Danger) {

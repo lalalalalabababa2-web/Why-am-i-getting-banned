@@ -33,7 +33,7 @@ class App : Application() {
             when (theme) {
                 1 -> AppCompatDelegate.MODE_NIGHT_NO
                 2 -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
-                else -> AppCompatDelegate.MODE_NIGHT_YES
+                else -> AppCompatDelegate.MODE_NIGHT_YES // 0 dark, 3 black
             },
         )
     }

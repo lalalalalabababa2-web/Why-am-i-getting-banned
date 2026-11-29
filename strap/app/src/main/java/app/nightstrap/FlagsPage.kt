@@ -54,6 +54,7 @@ class FlagsPage(private val a: MainActivity) : Page {
         statusCard()
         profilesCard()
         presetsCard()
+        libraryCard()
         renderingCard()
         detailCard()
         gameModeCard()
@@ -90,27 +91,25 @@ class FlagsPage(private val a: MainActivity) : Page {
             else -> "Using \"$active\" (changed, not saved)"
         }
         val how = when (m) {
-            Method.SHIZUKU -> "Shizuku writes them to ${Writer.TMP}" + if (Writer.privileged(m)) " and Roblox's own folder." else "."
-            Method.ROOT -> "Root writes them to ${Writer.TMP} and Roblox's own folder."
-            else -> "No Shizuku or root yet, so Apply gives you an adb command instead (Setup tab to change that)."
+            Method.SHIZUKU -> "via Shizuku"
+            Method.ROOT -> "via root"
+            else -> "manual (adb)"
         }
         val n = store.size
         val ignored = store.entries.count { it.first !in Allowlist }
         statusBody.text = buildString {
             append("$n flag${if (n == 1) "" else "s"}")
-            if (ignored > 0) append(", $ignored outside Roblox's allowlist")
-            append(". ").append(how)
-            append(" Roblox reads them when it starts.")
+            if (ignored > 0) append(" · $ignored ignored")
+            append(" · ").append(how)
             if (p.appliedAt > 0L) {
                 val (add, rem, chg) = store.diff(p.appliedJson)
                 if (add + rem + chg > 0) {
-                    append("\n\nSince you applied: ")
+                    append("\nSince applying: ")
                     append(listOfNotNull(
-                        if (add > 0) "$add added" else null,
-                        if (rem > 0) "$rem removed" else null,
-                        if (chg > 0) "$chg changed" else null,
-                    ).joinToString(", "))
-                    append(".")
+                        if (add > 0) "+$add" else null,
+                        if (rem > 0) "−$rem" else null,
+                        if (chg > 0) "~$chg" else null,
+                    ).joinToString(" "))
                 }
             }
         }
@@ -136,7 +135,7 @@ class FlagsPage(private val a: MainActivity) : Page {
     }
 
     private fun profilesCard() {
-        val c = ui.card(list, "Profiles", "Save the flags below as a named set, and switch between sets.")
+        val c = ui.card(list, "Profiles", "Named sets to switch between", icon = R.drawable.ic_person)
         profileLine = ui.text("", 15f, C.text, bold = true).apply { setPadding(0, ui.dp(6), 0, 0) }
         c.addView(profileLine)
         c.addView(ui.row(
@@ -198,7 +197,7 @@ class FlagsPage(private val a: MainActivity) : Page {
     }
 
     private fun presetsCard() {
-        val c = ui.card(list, "Presets", "Each one resets the settings below. Flags you added yourself stay.")
+        val c = ui.card(list, "Presets", "From potato to max, in one tap", icon = R.drawable.ic_bolt, info = "Each preset resets the flags Roblox listens to. Flags you added yourself stay.")
         Presets.all.forEachIndexed { i, p ->
             if (i > 0) c.addView(ui.divider())
             val r = ui.hbox().apply {
@@ -219,12 +218,109 @@ class FlagsPage(private val a: MainActivity) : Page {
         }
     }
 
+    private fun libraryCard() {
+        val total = FlagLibrary.all.size
+        val works = FlagLibrary.all.count { it.name in Allowlist }
+        val c = ui.card(
+            list, "Flag library", "$total flags · $works that Roblox uses", icon = R.drawable.ic_library,
+            info = "Every flag Roblox still listens to, plus well-known ones that exist in current Roblox but are ignored since the September 2025 allowlist (marked \"ignored\"). They're there for when Roblox widens the list.\n\nNo flag lowers ping: that depends on the server you're in, so use Servers → Lowest ping on the Launch tab. Network flags are left out; the ones that ever changed anything were desync tricks Roblox blocked.",
+        )
+        c.addView(ui.row(
+            ui.button("Browse", Ui.Kind.Primary) { openLibrary() },
+            ui.button("Max FPS", Ui.Kind.Secondary) { addBundle(quality = false) },
+            ui.button("Max looks", Ui.Kind.Secondary) { addBundle(quality = true) },
+        ))
+    }
+
+    private fun addBundle(quality: Boolean) {
+        val working = FlagLibrary.bundle(quality, ignoredToo = false)
+        val all = FlagLibrary.bundle(quality, ignoredToo = true)
+        val extra = all.size - working.size
+        val b = a.dialog(
+            if (quality) "Best-looking flags" else "Best-performance flags",
+            "Adds ${working.size} flags Roblox uses." + if (extra > 0) "\n\n$extra more exist but are ignored by Roblox for now; add those too if you like." else "",
+        ).setPositiveButton("Add ${working.size}") { _, _ ->
+            store.setAll(working); build(); a.toast("Added. Tap Apply to write them.")
+        }.setNegativeButton("Cancel", null)
+        if (extra > 0) b.setNeutralButton("Add all ${all.size}") { _, _ ->
+            store.setAll(all); build(); a.toast("Added. Tap Apply to write them.")
+        }
+        b.show()
+    }
+
+    /** A compact tappable pill, for the library's per-flag actions. */
+    private fun pill(label: String, strong: Boolean, onClick: () -> Unit) = ui.text(label, 12.5f, if (strong) C.accent else C.text2, bold = true).apply {
+        setPadding(ui.dp(10), ui.dp(5), ui.dp(10), ui.dp(5))
+        background = ui.pressable(if (strong) blend(C.surface, C.accent, if (C.dark) 0.18f else 0.10f) else C.surface2, 999f)
+        setOnClickListener { onClick() }
+        Motion.press(this)
+    }
+
+    private fun openLibrary() {
+        val box = ui.vbox(18, 6)
+        var cat = "All"
+        var onlyWorking = false
+        val rows = ui.vbox()
+        val search = ui.input("Search flags")
+
+        fun render() {
+            rows.removeAllViews()
+            val q = search.text.toString().trim()
+            val shown = FlagLibrary.all.filter { e ->
+                (cat == "All" || e.category == cat) && (!onlyWorking || e.name in Allowlist) &&
+                    (q.isEmpty() || e.name.contains(q, true) || e.about.contains(q, true))
+            }
+            if (shown.isEmpty()) {
+                rows.addView(ui.body("Nothing matches.").apply { setPadding(0, ui.dp(12), 0, 0) })
+                return
+            }
+            shown.forEachIndexed { i, e ->
+                if (i > 0) rows.addView(ui.divider())
+                val r = ui.vbox().apply { setPadding(0, ui.dp(8), 0, ui.dp(8)) }
+                val head = ui.hbox()
+                head.addView(ui.text(e.name, 12.5f, C.text, mono = true).apply {
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                }, LinearLayout.LayoutParams(0, WRAP, 1f).apply { rightMargin = ui.dp(8) })
+                head.addView(if (e.name in Allowlist) ui.badge("works", C.good) else ui.badge("ignored", C.text3))
+                r.addView(head)
+                r.addView(ui.caption(e.about).apply { setPadding(0, ui.dp(3), 0, ui.dp(6)) })
+                val actions = FlowLayout(a, ui.dp(6), ui.dp(6))
+                val now = store[e.name]
+                e.perf?.let { v -> actions.addView(pill("FPS: $v", now == v) { store.set(e.name, v); render() }) }
+                e.quality?.let { v -> actions.addView(pill("Looks: $v", now == v) { store.set(e.name, v); render() }) }
+                if (now != null) {
+                    if (now != e.perf && now != e.quality) actions.addView(pill("Now: $now", true) {})
+                    actions.addView(pill("Remove", false) { store.set(e.name, null); render() })
+                }
+                if (actions.childCount > 0) r.addView(actions)
+                rows.addView(r)
+            }
+        }
+
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) = render()
+        })
+        box.addView(search)
+        box.addView(ui.space(10))
+        box.addView(ui.segmented(FlagLibrary.CATEGORIES, 0) { cat = FlagLibrary.CATEGORIES[it]; render() })
+        box.addView(ui.toggle("Only flags Roblox uses", null, false) { onlyWorking = it; render() })
+        box.addView(rows)
+        render()
+        val d = a.dialog("Flag library", view = ScrollView(a).apply { addView(box) })
+            .setPositiveButton("Done", null).create()
+        d.setOnDismissListener { build() }
+        d.show()
+    }
+
     private fun on(name: String) = store[name].equals("True", ignoreCase = true)
 
     private fun renderingCard() {
-        val c = ui.card(list, "Rendering")
+        val c = ui.card(list, "Rendering", "API, anti-aliasing, textures, level", icon = R.drawable.ic_palette)
 
-        c.addView(ui.label("Graphics API", "Vulkan is often smoother on newer phones. OpenGL can fix flicker or crashes on older GPUs."))
+        c.addView(ui.label("Graphics API", "Vulkan is usually smoother; OpenGL fixes glitches"))
         val api = when {
             on(F.VULKAN) -> 1
             on(F.OPENGL) -> 2
@@ -235,7 +331,7 @@ class FlagsPage(private val a: MainActivity) : Page {
             changed()
         })
 
-        c.addView(ui.label("Anti-aliasing (MSAA)", "Smooths jagged edges. Off is the cheapest; 4x and up cost a lot on a phone."))
+        c.addView(ui.label("Anti-aliasing", "Smoother edges, heavier above 2x"))
         val msaaValues = listOf(null, "1", "2", "4", "8")
         c.addView(ui.segmented(listOf("Default", "Off", "2x", "4x", "8x"), msaaValues.indexOf(store[F.MSAA]).coerceAtLeast(0)) { i ->
             store.set(F.MSAA, msaaValues[i])
@@ -259,7 +355,7 @@ class FlagsPage(private val a: MainActivity) : Page {
             changed()
         }.apply { isEnabled = level != null; alpha = if (level != null) 1f else 0.4f }
         val head = ui.hbox()
-        head.addView(ui.toggle("Force graphics level", "1 is lowest, 21 is highest. Overrides the in-game slider.", level != null) { enabled ->
+        head.addView(ui.toggle("Force graphics level", "1 lowest, 21 highest", level != null) { enabled ->
             slider.isEnabled = enabled
             slider.alpha = if (enabled) 1f else 0.4f
             store.set(F.QUALITY, if (enabled) (slider.progress + 1).toString() else null)
@@ -276,19 +372,19 @@ class FlagsPage(private val a: MainActivity) : Page {
         c.addView(sliderRow)
 
         c.addView(ui.divider())
-        c.addView(boolToggle(F.VOXEL, "Freeze lighting updates", "Stops the voxel lighting from recalculating. Easier on the GPU; lights and shadows can go stale."))
-        c.addView(boolToggle(F.SKY, "Gray sky", "Swaps the skybox for flat gray. A small saving, and it looks plain."))
-        c.addView(boolToggle(F.DPI, "Ignore display scaling", "A PC flag for high-DPI screens. What it does on a phone depends on the phone."))
+        c.addView(boolToggle(F.VOXEL, "Freeze lighting", "Lighter on the GPU; shadows may go stale"))
+        c.addView(boolToggle(F.SKY, "Gray sky", "Flat sky, a small saving"))
+        c.addView(boolToggle(F.DPI, "Full resolution", "Ignore display scaling (sharper, heavier)"))
     }
 
     /** Android's Game Mode: resolution and frame rate set by the system, outside Roblox's flags. */
     private fun gameModeCard() {
         val gm = GameMode.Settings(a)
         val c = ui.card(
-            list, "Android Game Mode",
-            "Set by Android itself, not by flags: render Roblox at a lower resolution (the biggest FPS gain there is), cap its frame rate, or pick a performance or battery mode. Android 13+, Shizuku or root; Roblox restarts to pick it up.",
+            list, "Android Game Mode", "Resolution and FPS cap, set by Android", icon = R.drawable.ic_phone,
+            info = "Set by Android itself, not by flags, so it works whatever Roblox's allowlist says. A lower render resolution is the biggest FPS gain there is. Needs Android 13+ and Shizuku or root; Roblox restarts to pick it up.",
         )
-        c.addView(ui.label("Render resolution", "Below 100% Roblox draws fewer pixels and Android scales them up."))
+        c.addView(ui.label("Render resolution"))
         val scaleValue = ui.text(if (gm.scale == 0) "100%" else "${gm.scale}%", 15f, C.accent, bold = true)
         val scaleRow = ui.hbox()
         scaleRow.addView(ui.slider(GameMode.SCALES.size - 1, GameMode.SCALES.indexOf(gm.scale).coerceAtLeast(0)) { i ->
@@ -298,7 +394,7 @@ class FlagsPage(private val a: MainActivity) : Page {
         scaleRow.addView(scaleValue, LinearLayout.LayoutParams(ui.dp(52), WRAP))
         scaleValue.textAlignment = View.TEXT_ALIGNMENT_VIEW_END
         c.addView(scaleRow)
-        c.addView(ui.label("Frame rate cap", "Steadier frames and less heat, at a fixed rate."))
+        c.addView(ui.label("Frame rate cap"))
         c.addView(ui.segmented(GameMode.FPS.map { if (it == 0) "Off" else "$it" }, GameMode.FPS.indexOf(gm.fps).coerceAtLeast(0)) {
             gm.fps = GameMode.FPS[it]
         })
@@ -338,18 +434,18 @@ class FlagsPage(private val a: MainActivity) : Page {
     }
 
     private fun detailCard() {
-        val c = ui.card(list, "Grass and detail")
+        val c = ui.card(list, "Grass and detail", icon = R.drawable.ic_leaf)
         val noGrass = store[F.GRASS_MIN] == "0" && store[F.GRASS_MAX] == "0"
-        c.addView(ui.toggle("No grass", "Draw distance for terrain grass set to zero.", noGrass) { v ->
+        c.addView(ui.toggle("No grass", "Removes terrain grass", noGrass) { v ->
             store.setAll(mapOf(F.GRASS_MIN to if (v) "0" else null, F.GRASS_MAX to if (v) "0" else null))
             changed()
         })
-        c.addView(ui.toggle("Still grass", "Grass motion factor set to zero (the reduced-motion setting for grass).", store[F.GRASS_MOTION] == "0") { v ->
+        c.addView(ui.toggle("Still grass", "Grass stops swaying", store[F.GRASS_MOTION] == "0") { v ->
             store.set(F.GRASS_MOTION, if (v) "0" else null)
             changed()
         })
         val lowLod = F.LOD.all { store[it] == "0" }
-        c.addView(ui.toggle("Lowest mesh detail", "Meshes and unions switch to their lowest level of detail straight away. A big win on busy maps.", lowLod) { v ->
+        c.addView(ui.toggle("Lowest mesh detail", "Big win on busy maps", lowLod) { v ->
             store.setAll(F.LOD.associateWith { if (v) "0" else null })
             changed()
         })

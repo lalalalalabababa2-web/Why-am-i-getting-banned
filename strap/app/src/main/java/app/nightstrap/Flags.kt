@@ -263,7 +263,7 @@ object Presets {
     val all = listOf(
         Preset(
             "Lowest possible",
-            "Every allowlisted flag at its cheapest: graphics level 1, lowest textures, no MSAA, no grass, meshes at their lowest detail from the first stud, frozen lighting, gray sky.",
+            "Everything at minimum. Max FPS, looks rough.",
             mapOf(
                 F.MSAA to "1", F.QUALITY to "1", F.TEX_ON to "True", F.TEX to "0",
                 F.GRASS_MIN to "0", F.GRASS_MAX to "0", F.GRASS_MOTION to "0",
@@ -272,7 +272,7 @@ object Presets {
         ),
         Preset(
             "Smooth",
-            "Low settings that still look like Roblox: graphics level 5, low textures, no MSAA, no grass.",
+            "Low settings that still look fine.",
             mapOf(
                 F.MSAA to "1", F.QUALITY to "5", F.TEX_ON to "True", F.TEX to "1",
                 F.GRASS_MIN to "0", F.GRASS_MAX to "0",
@@ -280,17 +280,17 @@ object Presets {
         ),
         Preset(
             "Pretty",
-            "For a phone with headroom: graphics level 21, highest textures, 4x MSAA.",
+            "High detail, 4x anti-aliasing.",
             mapOf(F.MSAA to "4", F.QUALITY to "21", F.TEX_ON to "True", F.TEX to "3"),
         ),
         Preset(
             "Highest possible",
-            "Every allowlisted flag at its best: graphics level 21, highest textures, 8x MSAA, no display scaling (full resolution), full mesh detail out to 10,000 studs. Expect heat.",
+            "Everything maxed. Expect heat.",
             mapOf(
                 F.MSAA to "8", F.QUALITY to "21", F.TEX_ON to "True", F.TEX to "3", F.DPI to "True",
             ) + highLod,
         ),
-        Preset("Defaults", "Clears every allowlisted flag, so Roblox decides.", emptyMap()),
+        Preset("Defaults", "Roblox decides.", emptyMap()),
     )
 
     fun apply(store: FlagStore, p: Preset) =
@@ -322,4 +322,65 @@ class Profiles(ctx: Context) {
     var active: String?
         get() = prefs.getString("active", null)?.takeIf { get(it) != null }
         set(v) = prefs.edit().putString("active", v).apply()
+}
+
+/**
+ * Known flags with a value for performance and/or for looks. The 18 on Roblox's allowlist work;
+ * the rest exist in current Roblox builds (checked against the app's own flag names) but Roblox
+ * ignores them since the allowlist. They're kept for when Roblox widens it, and labelled.
+ * Network and physics flags are left out on purpose: they don't lower ping, and the ones that
+ * changed anything were desync tricks Roblox blocked.
+ */
+object FlagLibrary {
+    class Entry(val name: String, val category: String, val about: String, val perf: String?, val quality: String?)
+
+    val CATEGORIES = listOf("All", "Graphics", "Detail", "Lighting", "Textures", "Frame rate", "Interface", "API")
+
+    val all = listOf(
+        // Graphics
+        Entry("DFIntDebugFRMQualityLevelOverride", "Graphics", "Graphics level, 1 lowest to 21 highest.", "1", "21"),
+        Entry("FIntDebugForceMSAASamples", "Graphics", "Anti-aliasing samples. 1 is off.", "1", "8"),
+        Entry("DFFlagDisableDPIScale", "Graphics", "Render at the screen's full resolution.", null, "True"),
+        Entry("FFlagDebugSkyGray", "Graphics", "Flat gray sky instead of the skybox.", "True", null),
+        Entry("DFIntDebugDynamicRenderKiloPixels", "Graphics", "Pixel budget for the 3D view, in thousands.", "800", null),
+        // Detail
+        Entry("FIntFRMMinGrassDistance", "Detail", "Where grass starts to fade. 0 with max 0 removes it.", "0", null),
+        Entry("FIntFRMMaxGrassDistance", "Detail", "Where grass is gone. 0 removes grass.", "0", null),
+        Entry("FIntGrassMovementReducedMotionFactor", "Detail", "Grass sway with reduced motion. 0 is still.", "0", null),
+        Entry("DFIntCSGLevelOfDetailSwitchingDistance", "Detail", "First mesh detail step, in studs.", "0", "2500"),
+        Entry("DFIntCSGLevelOfDetailSwitchingDistanceL12", "Detail", "Second mesh detail step.", "0", "5000"),
+        Entry("DFIntCSGLevelOfDetailSwitchingDistanceL23", "Detail", "Third mesh detail step.", "0", "7500"),
+        Entry("DFIntCSGLevelOfDetailSwitchingDistanceL34", "Detail", "Last mesh detail step.", "0", "10000"),
+        Entry("FFlagUserHideCharacterParticlesInFirstPerson", "Detail", "Hide your own particles in first person.", "True", null),
+        // Lighting
+        Entry("DFFlagDebugPauseVoxelizer", "Lighting", "Freeze voxel lighting updates.", "True", null),
+        Entry("FIntRenderLocalLightUpdatesMax", "Lighting", "Most local lights updated per frame.", "1", null),
+        Entry("FIntRenderLocalLightUpdatesMin", "Lighting", "Fewest local lights updated per frame.", "1", null),
+        Entry("FIntRenderLocalLightFadeInMs", "Lighting", "Light fade-in time. 0 pops them in.", "0", null),
+        Entry("FFlagDebugForceFSMCPULightCulling", "Lighting", "Cull lights on the CPU, easing the GPU.", "True", null),
+        // Textures
+        Entry("DFFlagTextureQualityOverrideEnabled", "Textures", "Turns on the texture quality override.", "True", "True"),
+        Entry("DFIntTextureQualityOverride", "Textures", "Texture quality, 0 lowest to 3 highest.", "0", "3"),
+        Entry("FIntDebugTextureManagerSkipMips", "Textures", "Skip texture detail levels. Higher is blurrier.", "8", "0"),
+        Entry("FIntTerrainArraySliceSize", "Textures", "Terrain texture size. Lower is lighter.", "4", null),
+        Entry("DFIntTextureCompositorActiveJobs", "Textures", "Avatar texture jobs. 0 frees the CPU.", "0", null),
+        // Frame rate
+        Entry("DFIntTaskSchedulerTargetFps", "Frame rate", "Old FPS cap flag. Use Roblox's Max Frame Rate setting.", "240", null),
+        Entry("DFIntMaxFrameBufferSize", "Frame rate", "Frames queued ahead of the screen.", "1", null),
+        Entry("FFlagEnableQuickGameLaunch", "Frame rate", "Start games a little sooner.", "True", null),
+        // Interface
+        Entry("FFlagDebugDisplayFPS", "Interface", "Roblox's own FPS counter.", "True", null),
+        Entry("FIntRobloxGuiBlurIntensity", "Interface", "Menu background blur. 0 turns it off.", "0", null),
+        Entry("FFlagHandleAltEnterFullscreenManually", "Interface", "PC only: Alt+Enter fullscreen.", null, null),
+        // API
+        Entry("FFlagDebugGraphicsPreferVulkan", "API", "Render with Vulkan.", "True", null),
+        Entry("FFlagDebugGraphicsPreferOpenGL", "API", "Render with OpenGL ES.", null, null),
+        Entry("FFlagDebugGraphicsPreferD3D11", "API", "PC only: Direct3D 11.", null, null),
+    )
+
+    /** Every entry with a value for [quality] (looks) or not (performance); allowlisted ones only unless [ignoredToo]. */
+    fun bundle(quality: Boolean, ignoredToo: Boolean): Map<String, String> =
+        all.filter { ignoredToo || it.name in Allowlist }
+            .mapNotNull { e -> (if (quality) e.quality else e.perf)?.let { e.name to it } }
+            .toMap()
 }

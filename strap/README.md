@@ -19,6 +19,11 @@ never modifies the Roblox app itself.
 
 - **Flags**
   - presets from *Lowest possible* to *Highest possible* (every allowlisted flag at its limit)
+  - **flag library**: the 18 flags Roblox uses plus the well-known performance and graphics flags
+    still present in current Roblox (checked against the app's own flag names), each with a
+    performance value and/or a quality value, marked *works* or *ignored*; categories, search,
+    and one-tap *Max FPS* / *Max looks* sets. Network flags are left out on purpose: no flag
+    lowers ping, and the ones that changed anything were desync tricks Roblox blocked.
   - **Android Game Mode** (Android 13+): render Roblox at 30–90% resolution, cap its frame
     rate, or choose a performance or battery mode, through `cmd game`
   - undo, and what changed since you last applied
@@ -31,7 +36,8 @@ never modifies the Roblox app itself.
 - **Launch**
   - **search games by name** (Roblox's own search), with likes, visits, server size and last update
   - join by place ID, game link, private-server or share link, or server (job) ID
-  - **server browser** (fullest or emptiest first, with ping and server FPS)
+  - **server browser**: fullest, emptiest or **lowest ping** (up to 100 servers sorted by their
+    players' average ping), plus *Best ping* to join that server in one tap
   - saved games with **home-screen shortcuts** and app-icon shortcuts
   - recent games and servers, with *Rejoin server* and the server's city, including games
     joined inside Roblox (from its log)
@@ -62,7 +68,7 @@ never modifies the Roblox app itself.
     support and the server log, and offers fixes
   - reading the file back and Roblox's log lines
   - **backup and restore** of everything
-  - dark, light or system theme
+  - dark, black (AMOLED), light or system theme
 
 ## Setup on the phone
 

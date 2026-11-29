@@ -25,6 +25,25 @@ import java.io.File
 class NightstrapTest {
 
     @Test
+    fun flagLibraryIsSound() {
+        val names = FlagLibrary.all.map { it.name }
+        assertEquals("duplicate names", names.size, names.toSet().size)
+        for (e in FlagLibrary.all) {
+            assertTrue(e.name, FlagNames.isValid(e.name))
+            assertTrue("${e.name} category", e.category in FlagLibrary.CATEGORIES)
+            e.perf?.let { assertNull("${e.name} perf", FlagNames.problem(e.name, it)) }
+            e.quality?.let { assertNull("${e.name} quality", FlagNames.problem(e.name, it)) }
+        }
+        // Every allowlisted flag is in the library.
+        for (n in Allowlist.names) assertTrue(n, n in names)
+        val perf = FlagLibrary.bundle(quality = false, ignoredToo = false)
+        assertTrue(perf.keys.all { it in Allowlist })
+        assertEquals("1", perf[F.QUALITY])
+        assertEquals("21", FlagLibrary.bundle(quality = true, ignoredToo = false)[F.QUALITY])
+        assertTrue(FlagLibrary.bundle(quality = false, ignoredToo = true).size > perf.size)
+    }
+
+    @Test
     fun linksParse() {
         assertEquals(Roblox.Target.Place(920587237, null), Roblox.parse("920587237"))
         assertEquals(Roblox.Target.Place(920587237, null), Roblox.parse("https://www.roblox.com/games/920587237/Adopt-Me"))
@@ -305,6 +324,40 @@ class NightstrapTest {
         val line = "RequestedLayerState{SurfaceView[com.roblox.client/com.roblox.client.startup.MainGameActivity](BLAST)#4321 parentId=4320 z=-2}"
         val cut = line.removePrefix("RequestedLayerState{").replace(Regex("(#[0-9]+).*$"), "$1")
         assertEquals("SurfaceView[com.roblox.client/com.roblox.client.startup.MainGameActivity](BLAST)#4321", cut)
+    }
+
+    /** Taps Browse, opens the real library dialog, picks a category, and draws it. */
+    @Test
+    fun flagLibraryOpens() {
+        val a = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        fun find(v: View, text: String): View? {
+            if (v is android.widget.TextView && v.text?.toString() == text) return v
+            if (v is ViewGroup) for (i in 0 until v.childCount) find(v.getChildAt(i), text)?.let { return it }
+            return null
+        }
+        val browse = find(a.window.decorView, "Browse")!!
+        browse.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        val d = org.robolectric.shadows.ShadowDialog.getLatestDialog()!!
+        assertTrue(d.isShowing)
+        val root = d.window!!.decorView
+        find(root, "Textures")!!.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(find(root, "DFIntTextureQualityOverride") != null)
+        find(root, "FPS: 0")!!.performClick() // adds DFIntTextureQualityOverride = 0
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("0", a.store["DFIntTextureQualityOverride"])
+        root.measure(
+            View.MeasureSpec.makeMeasureSpec(1233, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.AT_MOST),
+        )
+        root.layout(0, 0, root.measuredWidth, root.measuredHeight)
+        val b = Bitmap.createBitmap(root.measuredWidth, root.measuredHeight, Bitmap.Config.ARGB_8888)
+        val c = Canvas(b)
+        c.drawColor(0xFF202020.toInt())
+        root.draw(c)
+        save(b, File(File("build/screens").apply { mkdirs() }, "library.png"))
+        a.store.set("DFIntTextureQualityOverride", null)
     }
 
     /** Starts the real activity and draws every tab, viewport and full length, to build/screens. */

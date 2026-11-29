@@ -54,7 +54,7 @@ class RobloxPage(private val a: MainActivity) : Page {
     private fun build() {
         list.removeAllViews()
 
-        val sc = ui.card(list, "Roblox app")
+        val sc = ui.card(list, "Roblox app", icon = R.drawable.ic_tab_roblox)
         statusLine = ui.body("").apply { setPadding(0, ui.dp(4), 0, 0) }
         sc.addView(statusLine)
         sc.addView(ui.row(
@@ -65,21 +65,21 @@ class RobloxPage(private val a: MainActivity) : Page {
             },
         ))
 
-        val uc = ui.card(list, "Screen time and storage", "How long Roblox was on screen each day, from Android's own records, and what it takes up.")
+        val uc = ui.card(list, "Screen time and storage", "From Android's own records", icon = R.drawable.ic_chart)
         usageBox = ui.vbox()
         uc.addView(usageBox)
 
-        val pc = ui.card(list, "Permissions", "What Roblox may use. Turning one off is the same as in Android's settings; Roblox asks again when it needs it.")
+        val pc = ui.card(list, "Permissions", "What Roblox may use", icon = R.drawable.ic_shield, info = "The same switches as in Android's settings. Roblox asks again when it needs one you turned off.")
         permBox = ui.vbox()
         pc.addView(permBox)
 
-        val bc = ui.card(list, "Battery and background")
+        val bc = ui.card(list, "Battery and background", icon = R.drawable.ic_battery)
         batteryBox = ui.vbox()
         bc.addView(batteryBox)
 
         val cc = ui.card(
-            list, "Speed up Roblox's app",
-            "Compiles Roblox's Java and Kotlin code ahead of time in full (\"speed\"), so its menus, chat and loading screens start faster. The game engine itself is native code and runs the same. Takes a minute or two; Android may slim it back down later.",
+            list, "Speed up the app", "Faster menus and loading", icon = R.drawable.ic_bolt,
+            info = "Compiles Roblox's Java and Kotlin code ahead of time in full (\"speed\"), so its menus, chat and loading screens start faster. The game engine is native code and runs the same. Takes a minute or two; Android may slim it back down later.",
         )
         speedOut = ui.output().apply { visibility = View.GONE }
         cc.addView(ui.row(
@@ -90,7 +90,7 @@ class RobloxPage(private val a: MainActivity) : Page {
         cc.addView(ui.space(8))
         cc.addView(speedOut)
 
-        val kc = ui.card(list, "Clean up")
+        val kc = ui.card(list, "Clean up", icon = R.drawable.ic_trash)
         cleanOut = ui.output().apply { visibility = View.GONE }
         kc.addView(ui.row(
             ui.button("Clear cache", Ui.Kind.Secondary) { act(cleanOut, "Clearing the cache…") { m -> RobloxControl.clearCache(m) } },
@@ -106,7 +106,7 @@ class RobloxPage(private val a: MainActivity) : Page {
         kc.addView(ui.space(8))
         kc.addView(cleanOut)
 
-        val lc = ui.card(list, "Roblox's log", "Its own lines in the system log while it runs: errors, joins, what it loaded.")
+        val lc = ui.card(list, "Roblox's log", "Its own lines, live", icon = R.drawable.ic_code)
         logOut = ui.output().apply { visibility = View.GONE; maxLines = 400 }
         lc.addView(ui.row(
             ui.button("Show log", Ui.Kind.Secondary) { act(logOut, "Reading…") { m -> RobloxControl.log(m) } },
@@ -202,7 +202,7 @@ class RobloxPage(private val a: MainActivity) : Page {
         val unrestricted = RobloxControl.batteryUnrestricted(a)
         batteryBox.addView(ui.toggle(
             "Unrestricted battery",
-            "Battery saving leaves Roblox alone, so a game in the background isn't cut off as quickly.",
+            "Not cut off in the background",
             unrestricted,
         ) { on -> act(null, "") { m -> RobloxControl.setBatteryUnrestricted(m, on) } })
 
@@ -218,11 +218,11 @@ class RobloxPage(private val a: MainActivity) : Page {
             if (bg != null) {
                 batteryBox.addView(ui.toggle(
                     "Run in the background",
-                    "Off stops Roblox doing anything once you leave it, like Android's \"Restricted\" battery setting.",
+                    "Off is Android's \"Restricted\"",
                     bg,
                 ) { on -> act(null, "") { mm -> RobloxControl.setBackground(mm, on) } })
             }
-            batteryBox.addView(ui.label("Standby bucket", "How often Android lets Roblox run in the background. Active is the most; Android moves it around as you use it."))
+            batteryBox.addView(ui.label("Standby bucket", "How often it may run in the background"))
             val idx = RobloxControl.BUCKETS.indexOfFirst { it.first == bucket }
             batteryBox.addView(ui.segmented(RobloxControl.BUCKETS.map { it.second }, idx) { i ->
                 act(null, "") { mm -> RobloxControl.setBucket(mm, RobloxControl.BUCKETS[i].first) }

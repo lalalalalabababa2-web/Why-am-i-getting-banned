@@ -51,6 +51,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var content: FrameLayout
     private lateinit var modePill: TextView
     private lateinit var tabBar: LinearLayout
+    private lateinit var tabRow: LinearLayout
+    private lateinit var indicator: View
+    private val entered = HashSet<Int>()
     private val tabs = ArrayList<Pair<ImageView, TextView>>()
     private lateinit var pages: List<Page>
     private var current = 0
@@ -70,11 +73,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        C.apply((resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_NO)
+        prefs = Prefs(this)
+        C.apply(
+            dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_NO,
+            amoled = prefs.theme == 3,
+        )
         enableEdgeToEdge()
         ui = Ui(this)
         store = FlagStore(this)
-        prefs = Prefs(this)
         favorites = Favorites(this)
 
         val root = LinearLayout(this).apply {
@@ -82,20 +88,34 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(C.bg)
         }
 
-        val header = ui.hbox().apply { setPadding(ui.dp(20), ui.dp(14), ui.dp(16), ui.dp(8)) }
-        val titles = ui.vbox()
-        titles.addView(ui.text("Nightstrap", 22f, C.text, bold = true))
-        titles.addView(ui.caption("Roblox flags, launcher and overlay for Android"))
+        val header = ui.hbox().apply { setPadding(ui.dp(18), ui.dp(12), ui.dp(16), ui.dp(10)) }
+        header.addView(ui.iconChip(R.drawable.ic_moon, C.accent, 40))
+        val titles = ui.vbox().apply { setPadding(ui.dp(12), 0, 0, 0) }
+        titles.addView(ui.text("Nightstrap", 22f, C.text, bold = true).apply { letterSpacing = -0.01f })
+        titles.addView(ui.caption("for Roblox"))
         header.addView(titles, LinearLayout.LayoutParams(0, WRAP, 1f))
         modePill = ui.badge("", C.text3)
         modePill.setOnClickListener { showTab(TAB_SETUP) }
+        Motion.press(modePill)
         header.addView(modePill)
         root.addView(header)
 
         content = FrameLayout(this)
         root.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
-        tabBar = ui.hbox().apply { setBackgroundColor(C.surface) }
+        // Tab bar: a soft pill slides behind the active tab's icon.
+        tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(C.surface)
+            if (C.shadowCards) elevation = ui.dp(8).toFloat()
+        }
+        if (!C.shadowCards) tabBar.addView(View(this).apply { setBackgroundColor(C.border) }, LinearLayout.LayoutParams(MATCH, 1))
+        val bar = FrameLayout(this)
+        indicator = View(this).apply { background = ui.shape(blend(C.surface, C.accent, if (C.dark) 0.20f else 0.12f), 16f) }
+        bar.addView(indicator, FrameLayout.LayoutParams(ui.dp(58), ui.dp(32)).apply { topMargin = ui.dp(6) })
+        tabRow = ui.hbox()
+        bar.addView(tabRow, FrameLayout.LayoutParams(MATCH, WRAP))
+        tabBar.addView(bar)
         listOf(
             "Flags" to R.drawable.ic_tab_flags,
             "Launch" to R.drawable.ic_tab_launch,
@@ -104,17 +124,20 @@ class MainActivity : AppCompatActivity() {
             "Setup" to R.drawable.ic_tab_setup,
         ).forEachIndexed { index, (label, icon) ->
             val tab = ui.vbox().apply {
-                gravity = Gravity.CENTER
-                background = ui.pressable(0x00000000, 14f)
-                setPadding(0, ui.dp(4), 0, ui.dp(4))
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(0, ui.dp(10), 0, ui.dp(4))
                 setOnClickListener { showTab(index) }
+                contentDescription = label
             }
             val img = ImageView(this).apply { setImageResource(icon) }
-            val txt = ui.text(label, 12f, C.text3, bold = true).apply { gravity = Gravity.CENTER }
+            val txt = ui.text(label, 11.5f, C.text3, bold = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, ui.dp(6), 0, 0)
+            }
             tab.addView(img, LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)))
             tab.addView(txt)
             tabs += img to txt
-            tabBar.addView(tab, LinearLayout.LayoutParams(0, WRAP, 1f))
+            tabRow.addView(tab, LinearLayout.LayoutParams(0, WRAP, 1f))
         }
         root.addView(tabBar)
         setContentView(root)
@@ -126,7 +149,7 @@ class MainActivity : AppCompatActivity() {
             val imeUp = ime.bottom > bars.bottom
             v.setPadding(bars.left, bars.top, bars.right, if (imeUp) ime.bottom else 0)
             tabBar.visibility = if (imeUp) View.GONE else View.VISIBLE
-            tabBar.setPadding(0, ui.dp(6), 0, ui.dp(6) + bars.bottom)
+            tabBar.setPadding(0, 0, 0, ui.dp(4) + bars.bottom)
             WindowInsetsCompat.CONSUMED
         }
 
@@ -171,6 +194,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun showTab(i: Int) {
+        val changed = i.coerceIn(0, pages.size - 1) != current || content.childCount == 0
         current = i.coerceIn(0, pages.size - 1)
         content.removeAllViews()
         val page = pages[current]
@@ -181,8 +205,37 @@ class MainActivity : AppCompatActivity() {
             img.imageTintList = ColorStateList.valueOf(c)
             txt.setTextColor(c)
         }
+        moveIndicator(animate = changed && indicator.width > 0)
         page.refresh()
         updatePill()
+        // First visit: cards rise in one by one. Later visits: a quick fade.
+        if (entered.add(current)) Motion.enter(cardsOf(page.view)) else if (changed) Motion.pageIn(page.view)
+    }
+
+    private fun moveIndicator(animate: Boolean) {
+        val tab = tabRow.getChildAt(current) ?: return
+        if (tab.width == 0 || indicator.width == 0) {
+            tabRow.post { moveIndicator(false) }
+            return
+        }
+        val x = tab.left + (tab.width - indicator.width) / 2f
+        if (animate) {
+            indicator.animate().translationX(x).setDuration(300)
+                .setInterpolator(android.view.animation.OvershootInterpolator(1.0f)).start()
+        } else {
+            indicator.translationX = x
+        }
+    }
+
+    /** The cards of a page: the children of the first scrolling list in it. */
+    private fun cardsOf(v: View): List<View> {
+        fun find(x: View): android.widget.ScrollView? = when (x) {
+            is android.widget.ScrollView -> x
+            is android.view.ViewGroup -> (0 until x.childCount).firstNotNullOfOrNull { find(x.getChildAt(it)) }
+            else -> null
+        }
+        val list = find(v)?.getChildAt(0) as? android.view.ViewGroup ?: return emptyList()
+        return (0 until list.childCount).map { list.getChildAt(it) }
     }
 
     fun refreshAll() {
@@ -200,7 +253,7 @@ class MainActivity : AppCompatActivity() {
             Method.ROOT -> "Root" to C.good
             else -> "Manual" to C.warn
         }
-        modePill.text = label
+        modePill.text = "●  $label"
         modePill.setTextColor(color)
         modePill.background = ui.shape((color and 0x00FFFFFF) or 0x22000000, 999f)
     }

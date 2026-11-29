@@ -226,6 +226,21 @@ object Roblox {
         return ServerPage(list, o.optString("nextPageCursor").takeIf { it.isNotBlank() && it != "null" })
     }
 
+    /**
+     * Up to [pages] × 25 open servers (fullest first, where ping averages mean the most), sorted by
+     * the servers' average ping. Blocking.
+     */
+    fun lowestPing(placeId: Long, pages: Int = 4): List<Server> {
+        val all = ArrayList<Server>()
+        var cursor: String? = null
+        for (n in 0 until pages) {
+            val page = servers(placeId, true, cursor)
+            all += page.servers
+            cursor = page.next ?: break
+        }
+        return all.distinctBy { it.id }.sortedWith(compareBy<Server> { it.ping ?: Int.MAX_VALUE }.thenByDescending { it.playing })
+    }
+
     private fun connect(url: String): HttpURLConnection = (URL(url).openConnection() as HttpURLConnection).apply {
         connectTimeout = 10_000
         readTimeout = 15_000
