@@ -56,6 +56,7 @@ class FlagsPage(private val a: MainActivity) : Page {
         presetsCard()
         renderingCard()
         detailCard()
+        gameModeCard()
         allFlagsCard()
         renderAll()
         refresh()
@@ -100,6 +101,18 @@ class FlagsPage(private val a: MainActivity) : Page {
             if (ignored > 0) append(", $ignored outside Roblox's allowlist")
             append(". ").append(how)
             append(" Roblox reads them when it starts.")
+            if (p.appliedAt > 0L) {
+                val (add, rem, chg) = store.diff(p.appliedJson)
+                if (add + rem + chg > 0) {
+                    append("\n\nSince you applied: ")
+                    append(listOfNotNull(
+                        if (add > 0) "$add added" else null,
+                        if (rem > 0) "$rem removed" else null,
+                        if (chg > 0) "$chg changed" else null,
+                    ).joinToString(", "))
+                    append(".")
+                }
+            }
         }
     }
 
@@ -113,7 +126,12 @@ class FlagsPage(private val a: MainActivity) : Page {
         c.addView(statusBody)
         c.addView(ui.row(
             ui.button("Check file", Ui.Kind.Secondary) { checkFile() },
-            ui.button("Remove from phone", Ui.Kind.Danger) { confirmRemove() },
+            ui.button("Undo", Ui.Kind.Secondary) {
+                if (store.undo()) {
+                    build(); a.toast("Undone")
+                } else a.toast("Nothing to undo")
+            },
+            ui.button("Remove", Ui.Kind.Danger) { confirmRemove() },
         ))
     }
 
@@ -157,11 +175,7 @@ class FlagsPage(private val a: MainActivity) : Page {
             val count = runCatching { org.json.JSONObject(profiles.get(n)!!).length() }.getOrDefault(0)
             box.addView(ui.listRow(
                 n, "$count flag${if (count == 1) "" else "s"}" + if (n == profiles.active) " · in use" else "",
-                ui.button("Delete", Ui.Kind.Ghost) {
-                    a.dialog("Delete \"$n\"?").setPositiveButton("Delete") { _, _ ->
-                        profiles.delete(n); d.dismiss(); refresh()
-                    }.setNegativeButton("Cancel", null).show()
-                },
+                ui.button("Share", Ui.Kind.Ghost) { profiles.get(n)?.let { a.share(it) } },
                 onClick = {
                     profiles.get(n)?.let { store.importJson(it, replace = true) }
                     profiles.active = n
@@ -169,8 +183,16 @@ class FlagsPage(private val a: MainActivity) : Page {
                     build()
                     a.toast("Switched to \"$n\". Tap Apply to write it.")
                 },
+                onLongClick = {
+                    a.dialog("Delete \"$n\"?").setPositiveButton("Delete") { _, _ ->
+                        profiles.delete(n); d.dismiss(); refresh()
+                    }.setNegativeButton("Cancel", null).show()
+                },
             ))
         }
+        box.addView(ui.caption("Tap to switch, hold to delete. Share sends the profile as JSON; Import JSON takes it back.").apply {
+            setPadding(0, ui.dp(8), 0, 0)
+        })
         d = a.dialog("Switch profile", view = ScrollView(a).apply { addView(box) }).setNegativeButton("Close", null).create()
         d.show()
     }
@@ -257,6 +279,62 @@ class FlagsPage(private val a: MainActivity) : Page {
         c.addView(boolToggle(F.VOXEL, "Freeze lighting updates", "Stops the voxel lighting from recalculating. Easier on the GPU; lights and shadows can go stale."))
         c.addView(boolToggle(F.SKY, "Gray sky", "Swaps the skybox for flat gray. A small saving, and it looks plain."))
         c.addView(boolToggle(F.DPI, "Ignore display scaling", "A PC flag for high-DPI screens. What it does on a phone depends on the phone."))
+    }
+
+    /** Android's Game Mode: resolution and frame rate set by the system, outside Roblox's flags. */
+    private fun gameModeCard() {
+        val gm = GameMode.Settings(a)
+        val c = ui.card(
+            list, "Android Game Mode",
+            "Set by Android itself, not by flags: render Roblox at a lower resolution (the biggest FPS gain there is), cap its frame rate, or pick a performance or battery mode. Android 13+, Shizuku or root; Roblox restarts to pick it up.",
+        )
+        c.addView(ui.label("Render resolution", "Below 100% Roblox draws fewer pixels and Android scales them up."))
+        val scaleValue = ui.text(if (gm.scale == 0) "100%" else "${gm.scale}%", 15f, C.accent, bold = true)
+        val scaleRow = ui.hbox()
+        scaleRow.addView(ui.slider(GameMode.SCALES.size - 1, GameMode.SCALES.indexOf(gm.scale).coerceAtLeast(0)) { i ->
+            gm.scale = GameMode.SCALES[i]
+            scaleValue.text = if (gm.scale == 0) "100%" else "${gm.scale}%"
+        }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        scaleRow.addView(scaleValue, LinearLayout.LayoutParams(ui.dp(52), WRAP))
+        scaleValue.textAlignment = View.TEXT_ALIGNMENT_VIEW_END
+        c.addView(scaleRow)
+        c.addView(ui.label("Frame rate cap", "Steadier frames and less heat, at a fixed rate."))
+        c.addView(ui.segmented(GameMode.FPS.map { if (it == 0) "Off" else "$it" }, GameMode.FPS.indexOf(gm.fps).coerceAtLeast(0)) {
+            gm.fps = GameMode.FPS[it]
+        })
+        c.addView(ui.label("Mode"))
+        c.addView(ui.segmented(GameMode.MODES, gm.mode) { gm.mode = it })
+        val out = ui.output().apply { visibility = View.GONE }
+        fun run(work: (Method) -> Exec) {
+            val m = a.method()
+            out.visibility = View.VISIBLE
+            if (m == Method.MANUAL) {
+                out.text = "Needs Shizuku or root (Setup tab)."
+                return
+            }
+            out.text = "Asking Android…"
+            a.background({ work(m) }) { r ->
+                val e = r.getOrElse { Exec.fail(it.message ?: "failed") }
+                out.text = e.text.ifBlank { "Done (exit ${e.code})." } + "\n\nRestart Roblox to see it."
+            }
+        }
+        c.addView(ui.row(
+            ui.button("Apply to Roblox", Ui.Kind.Primary) { run { m -> GameMode.apply(m, gm) } },
+            ui.button("Reset", Ui.Kind.Secondary) {
+                gm.scale = 0; gm.fps = 0; gm.mode = 0
+                val m = a.method()
+                if (m == Method.MANUAL) {
+                    build()
+                    return@button
+                }
+                a.background({ GameMode.reset(m) }) { r ->
+                    a.toast(if (r.getOrNull()?.ok == true) "Game Mode reset. Restart Roblox." else "Android didn't take the reset")
+                    build()
+                }
+            },
+        ))
+        c.addView(ui.space(8))
+        c.addView(out)
     }
 
     private fun detailCard() {

@@ -144,6 +144,8 @@ object FlagNames {
 class FlagStore(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("flags", Context.MODE_PRIVATE)
     private val map = LinkedHashMap<String, String>()
+    private val history = ArrayDeque<String>()
+    private var lastSnapshot = 0L
 
     init {
         prefs.getString("json", null)?.let { s ->
@@ -160,30 +162,76 @@ class FlagStore(ctx: Context) {
     operator fun get(name: String): String? = map[name]
 
     fun set(name: String, value: String?) {
+        if (map[name] == value) return
+        snapshot()
         if (value == null) map.remove(name) else map[name] = value
         save()
     }
 
     fun setAll(values: Map<String, String?>) {
+        snapshot()
         for ((k, v) in values) if (v == null) map.remove(k) else map[k] = v
         save()
     }
 
     fun clear() {
+        snapshot()
         map.clear()
         save()
     }
 
-    /** ClientAppSettings.json as it is written to the phone. */
-    fun toJson(): String {
-        if (map.isEmpty()) return "{}\n"
-        val sb = StringBuilder("{\n")
-        map.entries.forEachIndexed { i, (k, v) ->
-            sb.append("  ").append(JSONObject.quote(k)).append(": ").append(JSONObject.quote(v))
-            if (i < map.size - 1) sb.append(',')
-            sb.append('\n')
+    /** Remembers the list before a change. Quick runs (a slider being dragged) count as one change. */
+    private fun snapshot() {
+        val now = System.currentTimeMillis()
+        if (now - lastSnapshot > 800 || history.isEmpty()) {
+            val json = toJson()
+            if (history.lastOrNull() != json) {
+                history.addLast(json)
+                if (history.size > 30) history.removeFirst()
+            }
         }
-        return sb.append("}\n").toString()
+        lastSnapshot = now
+    }
+
+    val canUndo: Boolean get() = history.isNotEmpty()
+
+    /** Back to the list as it was before the last change. */
+    fun undo(): Boolean {
+        val prev = history.removeLastOrNull() ?: return false
+        map.clear()
+        runCatching {
+            val o = JSONObject(prev)
+            for (k in o.keys()) map[k] = o.optString(k)
+        }
+        lastSnapshot = 0
+        save()
+        return true
+    }
+
+    /** What changed against a written file: added, removed, changed. */
+    fun diff(json: String?): Triple<Int, Int, Int> {
+        val old = LinkedHashMap<String, String>()
+        json?.let { runCatching { val o = JSONObject(it); for (k in o.keys()) old[k] = o.optString(k) } }
+        val added = map.keys.count { it !in old }
+        val removed = old.keys.count { it !in map }
+        val changed = map.count { (k, v) -> old[k] != null && old[k] != v }
+        return Triple(added, removed, changed)
+    }
+
+    /** ClientAppSettings.json as it is written to the phone. */
+    fun toJson(): String = json(map)
+
+    companion object {
+        fun json(map: Map<String, String>): String {
+            if (map.isEmpty()) return "{}\n"
+            val sb = StringBuilder("{\n")
+            map.entries.forEachIndexed { i, (k, v) ->
+                sb.append("  ").append(JSONObject.quote(k)).append(": ").append(JSONObject.quote(v))
+                if (i < map.size - 1) sb.append(',')
+                sb.append('\n')
+            }
+            return sb.append("}\n").toString()
+        }
     }
 
     /** Reads pasted JSON. Throws [org.json.JSONException] when it is not a JSON object. */
@@ -191,6 +239,8 @@ class FlagStore(ctx: Context) {
         val o = JSONObject(text.trim())
         val incoming = LinkedHashMap<String, String>()
         for (k in o.keys()) FlagNames.normalize(k, o.opt(k))?.let { incoming[k.trim()] = it }
+        snapshot()
+        lastSnapshot = 0
         if (replace) map.clear()
         map.putAll(incoming)
         save()

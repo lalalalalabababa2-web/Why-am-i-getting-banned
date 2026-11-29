@@ -244,7 +244,9 @@ class MainActivity : AppCompatActivity() {
         }) { r ->
             val w = r.getOrElse { Exec.fail(it.message ?: it.javaClass.simpleName) }
             if (w.ok) {
-                prefs.markApplied(store.fingerprint(), Roblox.versionCode(this), json)
+                val profiles = Profiles(this)
+                val label = profiles.active?.takeIf { profiles.get(it)?.trim() == json.trim() } ?: "Custom"
+                prefs.markApplied(store.fingerprint(), Roblox.versionCode(this), json, label)
                 if (restart) {
                     if (!Roblox.launch(this)) toast("Flags written, but Roblox isn't installed")
                 } else {

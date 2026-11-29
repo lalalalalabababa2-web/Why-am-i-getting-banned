@@ -19,17 +19,22 @@ never modifies the Roblox app itself.
 
 - **Flags**
   - presets from *Lowest possible* to *Highest possible* (every allowlisted flag at its limit)
+  - **Android Game Mode** (Android 13+): render Roblox at 30–90% resolution, cap its frame
+    rate, or choose a performance or battery mode, through `cmd game`
+  - undo, and what changed since you last applied
   - controls for graphics API, MSAA, texture quality, graphics level 1–21, frozen lighting, gray
     sky, grass and mesh level of detail
-  - **profiles** you can save and switch between
+  - **profiles** you can save, switch and share
   - a searchable raw list with an explanation of each allowlisted flag, JSON import and copy
 - **Keep flags applied:** when you open the app, join from it, or the overlay sees Roblox update,
   the last applied file is put back if it went missing or Roblox cleared it.
 - **Launch**
+  - **search games by name** (Roblox's own search), with likes, visits, server size and last update
   - join by place ID, game link, private-server or share link, or server (job) ID
   - **server browser** (fullest or emptiest first, with ping and server FPS)
   - saved games with **home-screen shortcuts** and app-icon shortcuts
-  - recent games and servers, with *Rejoin server*
+  - recent games and servers, with *Rejoin server* and the server's city, including games
+    joined inside Roblox (from its log)
   - optional restart of Roblox before each join
 - **Overlay**
   - a floating panel: FPS, 1% low, a frame-time graph, CPU, Roblox CPU and RAM, free RAM, CPU, GPU
@@ -37,10 +42,17 @@ never modifies the Roblox app itself.
   - drag it, fold it, snap it to a corner, set size and opacity
   - click-through mode, hidden automatically when Roblox isn't in front
   - a Quick Settings tile and a notification with Stop and Restart Roblox
-  - **session history** and average FPS per graphics API (Vulkan vs OpenGL on your phone)
+  - **server location**: Roblox logs the server it joins; Nightstrap reads that line and looks
+    the IP up (ipinfo.io), like the PC bootstrappers
+  - **while playing**: clear background apps, Do Not Disturb, the top refresh rate held, heat
+    warnings, a summary notification after each session; works with the panel hidden too
+  - **automatic benchmark**: 2–4 setups (stock, your flags, profiles, presets) applied in turn,
+    Roblox relaunched into a saved game, FPS measured after loading; winner applied in one tap
+  - **session history**, a 7-day play-time chart, average FPS per graphics API
 - **Setup**
   - Shizuku and root status
-  - a **checkup** that tests access, the file, its permissions and SELinux label, and offers fixes
+  - a **checkup** that tests access, the file, its permissions and SELinux label, Game Mode
+    support and the server log, and offers fixes
   - reading the file back and Roblox's log lines
   - **backup and restore** of everything
   - dark, light or system theme

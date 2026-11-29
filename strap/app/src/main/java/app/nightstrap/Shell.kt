@@ -151,6 +151,8 @@ class Prefs(ctx: Context) {
     val appliedRobloxVersion: Long get() = p.getLong("appliedRobloxVersion", 0)
     /** The exact file last written, so it can be put back as it was. */
     val appliedJson: String? get() = p.getString("appliedJson", null)
+    /** The profile that was applied, or "Custom". */
+    val appliedLabel: String get() = p.getString("appliedLabel", null) ?: "Custom"
 
     /** The graphics API the applied flags ask for, for comparing FPS between them. */
     val appliedApi: String
@@ -163,7 +165,8 @@ class Prefs(ctx: Context) {
             }
         }
 
-    fun markApplied(fingerprint: String, robloxVersion: Long, json: String) = p.edit()
+    fun markApplied(fingerprint: String, robloxVersion: Long, json: String, label: String = appliedLabel) = p.edit()
+        .putString("appliedLabel", label)
         .putLong("appliedAt", System.currentTimeMillis())
         .putString("appliedFingerprint", fingerprint)
         .putLong("appliedRobloxVersion", robloxVersion)
@@ -242,7 +245,8 @@ object Writer {
      * updated and cleared its own folder. Blocking; returns what it did, or null if nothing.
      */
     fun ensureApplied(ctx: Context, prefs: Prefs): String? {
-        if (!prefs.keepApplied) return null
+        // A benchmark writes its own flags for a while; don't fight it.
+        if (!prefs.keepApplied || OverlayService.benchmarking) return null
         val json = prefs.appliedJson ?: return null
         val m = resolve(prefs)
         if (m == Method.MANUAL) return null

@@ -118,6 +118,93 @@ object Roblox {
         return BitmapFactory.decodeFile(f.absolutePath)
     }
 
+    /** The rest of a game's page: likes, visits, size, last update. */
+    data class Details(val visits: Long, val maxPlayers: Int, val favorites: Long, val updated: String, val up: Long, val down: Long) {
+        val likePct: Int? get() = if (up + down > 0) (100 * up / (up + down)).toInt() else null
+    }
+
+    /** Blocking. */
+    fun details(universeId: Long): Details {
+        val g = JSONObject(http("https://games.roblox.com/v1/games?universeIds=$universeId")).getJSONArray("data").getJSONObject(0)
+        val v = runCatching {
+            JSONObject(http("https://games.roblox.com/v1/games/votes?universeIds=$universeId")).getJSONArray("data").getJSONObject(0)
+        }.getOrNull()
+        return Details(
+            g.optLong("visits"), g.optInt("maxPlayers"), g.optLong("favoritedCount"), g.optString("updated").take(10),
+            v?.optLong("upVotes") ?: 0, v?.optLong("downVotes") ?: 0,
+        )
+    }
+
+    data class Hit(val game: Game, val up: Long, val down: Long) {
+        val likePct: Int? get() = if (up + down > 0) (100 * up / (up + down)).toInt() else null
+    }
+
+    /** Roblox's own search, the one its app uses. Blocking. */
+    fun search(query: String): List<Hit> {
+        val url = "https://apis.roblox.com/search-api/omni-search?searchQuery=" + URLEncoder.encode(query, "UTF-8") +
+            "&pageToken=&sessionId=" + java.util.UUID.randomUUID() + "&pageType=all"
+        val hits = parseSearch(http(url)).take(20)
+        if (hits.isEmpty()) return hits
+        // Icons for all of them in one request.
+        val icons = runCatching {
+            val ids = hits.joinToString(",") { it.game.universeId.toString() }
+            val a = JSONObject(http("https://thumbnails.roblox.com/v1/games/icons?universeIds=$ids&returnPolicy=PlaceHolder&size=150x150&format=Png&isCircular=false"))
+                .getJSONArray("data")
+            (0 until a.length()).associate { a.getJSONObject(it).optLong("targetId") to a.getJSONObject(it).optString("imageUrl") }
+        }.getOrDefault(emptyMap())
+        return hits.map { h -> h.copy(game = h.game.copy(iconUrl = icons[h.game.universeId]?.ifBlank { null })) }
+    }
+
+    fun parseSearch(json: String): List<Hit> {
+        val out = ArrayList<Hit>()
+        val groups = JSONObject(json).optJSONArray("searchResults") ?: return out
+        for (i in 0 until groups.length()) {
+            val g = groups.optJSONObject(i) ?: continue
+            if (g.optString("contentGroupType") != "Game") continue
+            val contents = g.optJSONArray("contents") ?: continue
+            for (j in 0 until contents.length()) {
+                val c = contents.optJSONObject(j) ?: continue
+                if (c.optBoolean("isSponsored")) continue
+                val place = c.optLong("rootPlaceId")
+                if (place <= 0 || out.any { it.game.placeId == place }) continue
+                out += Hit(
+                    Game(place, c.optLong("universeId"), c.optString("name"), c.optString("creatorName"), c.optLong("playerCount"), null),
+                    c.optLong("totalUpVotes"), c.optLong("totalDownVotes"),
+                )
+            }
+        }
+        return out
+    }
+
+    fun webUrl(placeId: Long) = "https://www.roblox.com/games/$placeId"
+
+    /** A server Roblox said it joined, from its log. */
+    data class Join(val jobId: String?, val placeId: Long?, val ip: String)
+
+    private val joinRe = Regex("Joining game '([0-9a-fA-F-]{8,})' place (\\d+) at ([0-9a-fA-F.:]+)")
+    private val udmuxRe = Regex("Connecting to UDMUX server ([0-9a-fA-F.:]+?):(\\d+)")
+
+    /** Reads Roblox's "! Joining game '<job>' place <id> at <ip>" and "Connecting to UDMUX server <ip>:<port>" lines. */
+    fun parseJoin(line: String): Join? {
+        joinRe.find(line)?.let { return Join(it.groupValues[1], it.groupValues[2].toLongOrNull(), it.groupValues[3]) }
+        udmuxRe.find(line)?.let { return Join(null, null, it.groupValues[1]) }
+        return null
+    }
+
+    private val geoCache = HashMap<String, String>()
+
+    /** "City, Region, CC" for an IP, from ipinfo.io (what the PC bootstrappers use). Blocking, cached. */
+    fun geo(ip: String): String? {
+        synchronized(geoCache) { geoCache[ip]?.let { return it } }
+        val o = runCatching { JSONObject(http("https://ipinfo.io/$ip/json")) }.getOrNull() ?: return null
+        val parts = listOf(o.optString("city"), o.optString("region"), o.optString("country"))
+            .filter { it.isNotBlank() }.distinct()
+        if (parts.isEmpty()) return null
+        val s = parts.joinToString(", ")
+        synchronized(geoCache) { geoCache[ip] = s }
+        return s
+    }
+
     data class Server(val id: String, val playing: Int, val maxPlayers: Int, val ping: Int?, val fps: Double?)
     class ServerPage(val servers: List<Server>, val next: String?)
 
@@ -191,7 +278,7 @@ class Favorites(ctx: Context) {
 
 /** The last games and servers joined through Nightstrap, newest first. */
 class Recents(ctx: Context) {
-    data class Recent(val placeId: Long, val jobId: String?, val name: String, val at: Long)
+    data class Recent(val placeId: Long, val jobId: String?, val name: String, val at: Long, val where: String = "")
 
     private val prefs = ctx.getSharedPreferences("recents", Context.MODE_PRIVATE)
 
@@ -199,14 +286,25 @@ class Recents(ctx: Context) {
         val a = JSONArray(prefs.getString("list", "[]"))
         (0 until a.length()).map {
             val o = a.getJSONObject(it)
-            Recent(o.optLong("placeId"), o.optString("jobId").ifBlank { null }, o.optString("name"), o.optLong("at"))
+            Recent(o.optLong("placeId"), o.optString("jobId").ifBlank { null }, o.optString("name"), o.optLong("at"), o.optString("where"))
         }
     }.getOrDefault(emptyList())
 
-    fun add(placeId: Long, jobId: String?, name: String?) {
+    fun add(placeId: Long, jobId: String?, name: String?, where: String = "") {
         val known = name?.ifBlank { null } ?: all().firstOrNull { it.placeId == placeId && it.name.isNotBlank() }?.name ?: ""
-        val r = Recent(placeId, jobId?.ifBlank { null }, known, System.currentTimeMillis())
+        val r = Recent(placeId, jobId?.ifBlank { null }, known, System.currentTimeMillis(), where)
         save((listOf(r) + all().filter { it.placeId != placeId || it.jobId != r.jobId }).take(15))
+    }
+
+    /** A server joined inside Roblox, seen in its log: recorded once, with where it is. */
+    fun noteJoin(j: Roblox.Join, where: String?) {
+        val place = j.placeId ?: return
+        val list = all()
+        if (j.jobId != null && list.any { it.jobId == j.jobId }) {
+            if (where != null) save(list.map { if (it.jobId == j.jobId) it.copy(where = where) else it })
+            return
+        }
+        add(place, j.jobId, null, where ?: "")
     }
 
     fun setName(placeId: Long, name: String) = save(all().map { if (it.placeId == placeId) it.copy(name = name) else it })
@@ -216,7 +314,7 @@ class Recents(ctx: Context) {
     private fun save(list: List<Recent>) {
         val a = JSONArray()
         list.forEach {
-            a.put(JSONObject().put("placeId", it.placeId).put("jobId", it.jobId ?: "").put("name", it.name).put("at", it.at))
+            a.put(JSONObject().put("placeId", it.placeId).put("jobId", it.jobId ?: "").put("name", it.name).put("at", it.at).put("where", it.where))
         }
         prefs.edit().putString("list", a.toString()).apply()
     }

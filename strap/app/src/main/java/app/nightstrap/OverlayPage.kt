@@ -1,14 +1,53 @@
 package app.nightstrap
 
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.text.DateFormat
+import java.util.Calendar
 import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
-/** The performance overlay: on/off, what it shows, how it looks, and past sessions. */
+/** Minutes played per day, as bars, with the day under each. */
+private class PlayChart(ctx: Context, private val minutes: List<Int>) : View(ctx) {
+    private val d = ctx.resources.displayMetrics.density
+    private val bar = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = C.accent }
+    private val empty = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = C.surface3 }
+    private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = C.text3; textSize = 11 * d; textAlign = Paint.Align.CENTER }
+    private val value = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = C.text2; textSize = 10.5f * d; textAlign = Paint.Align.CENTER }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) =
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), (130 * d).roundToInt())
+
+    override fun onDraw(c: Canvas) {
+        val n = minutes.size
+        val slot = width / n.toFloat()
+        val top = 16 * d
+        val bottom = height - 20 * d
+        val max = (minutes.maxOrNull() ?: 0).coerceAtLeast(1)
+        val cal = Calendar.getInstance()
+        cal.add(Calendar.DAY_OF_YEAR, -(n - 1))
+        for (i in 0 until n) {
+            val cx = slot * i + slot / 2
+            val bw = slot * 0.5f
+            val h = (bottom - top) * minutes[i] / max
+            val r = RectF(cx - bw / 2, bottom - h.coerceAtLeast(3 * d), cx + bw / 2, bottom)
+            c.drawRoundRect(r, 4 * d, 4 * d, if (minutes[i] > 0) bar else empty)
+            if (minutes[i] > 0) c.drawText(if (minutes[i] >= 60) "${minutes[i] / 60}h" else "${minutes[i]}m", cx, r.top - 4 * d, value)
+            val day = cal.getDisplayName(Calendar.DAY_OF_WEEK, Calendar.SHORT, Locale.getDefault()) ?: ""
+            c.drawText(if (i == n - 1) "Today" else day, cx, height - 4 * d, label)
+            cal.add(Calendar.DAY_OF_YEAR, 1)
+        }
+    }
+}
+
+/** The overlay and session tracker: on/off, what it shows, what it does while you play, benchmarks, history. */
 class OverlayPage(private val a: MainActivity) : Page {
     private val ui = a.ui
     private val list = ui.vbox(16, 8)
@@ -18,8 +57,14 @@ class OverlayPage(private val a: MainActivity) : Page {
     private lateinit var state: TextView
     private lateinit var note: TextView
     private lateinit var toggleButton: TextView
+    private lateinit var benchBox: LinearLayout
     private lateinit var apiBox: LinearLayout
-    private lateinit var sessionBox: LinearLayout
+    private lateinit var historyBox: LinearLayout
+
+    // benchmark choices
+    private var benchGame: Roblox.Game? = null
+    private val benchPicks = linkedSetOf("preset:Defaults", "current")
+    private var benchSeconds = 60
 
     init {
         build()
@@ -28,14 +73,17 @@ class OverlayPage(private val a: MainActivity) : Page {
     private fun build() {
         list.removeAllViews()
 
-        val c = ui.card(list, "Performance overlay", "A small panel over Roblox with FPS, frame times, CPU, RAM and temperatures. Drag it to move, tap it to fold, hold it to come back here.")
+        val c = ui.card(list, "Performance overlay", "A small panel over Roblox with FPS, frame times, CPU, RAM, temperatures and the server's location. Drag it to move, tap to fold, hold to come back here.")
         state = ui.text("", 15f, C.text, bold = true).apply { setPadding(0, ui.dp(10), 0, 0) }
         note = ui.caption("").apply { setPadding(0, ui.dp(4), 0, 0) }
         toggleButton = ui.button("", Ui.Kind.Primary) { a.toggleOverlay() }
         c.addView(state)
         c.addView(note)
         c.addView(ui.row(toggleButton))
-        c.addView(ui.caption("Also in Quick Settings: edit your tiles and add \"Nightstrap overlay\".").apply { setPadding(0, ui.dp(10), 0, 0) })
+        c.addView(ui.toggle("Show the panel", "Off keeps the session history, server location and while-playing options running with nothing on screen.", settings.showPanel) {
+            settings.showPanel = it; OverlayService.refresh(a)
+        })
+        c.addView(ui.caption("Also in Quick Settings: edit your tiles and add \"Nightstrap overlay\".").apply { setPadding(0, ui.dp(4), 0, 0) })
 
         val sc = ui.card(list, "Show")
         sc.addView(ui.space(8))
@@ -80,13 +128,28 @@ class OverlayPage(private val a: MainActivity) : Page {
             settings.compact = it; OverlayService.refresh(a)
         })
 
-        val ac = ui.card(list, "Vulkan or OpenGL?", "Average FPS the overlay measured with each graphics API you applied. Play a few minutes with each to compare.")
+        val pc = ui.card(list, "While playing", "Done when Roblox comes to the front and undone when it leaves. Needs the overlay running and Shizuku or root.")
+        pc.addView(ui.toggle("Clear background apps", "Closes cached apps when a session starts, for more free RAM.", settings.killBackground) { settings.killBackground = it })
+        pc.addView(ui.toggle("Do Not Disturb", "Priority-only notifications while you play; back to how it was after.", settings.dnd) { settings.dnd = it })
+        pc.addView(ui.toggle("Lock the top refresh rate", "Keeps the screen at its highest Hz instead of adapting. Some phones (Samsung among them) manage this themselves and may ignore it.", settings.maxRefresh) { settings.maxRefresh = it })
+        pc.addView(ui.toggle("Say which server", "A notification with the server's city when you join.", settings.serverNotice) { settings.serverNotice = it })
+        pc.addView(ui.toggle("Session summary", "A notification with time played, FPS and heat when you stop.", settings.summaryNotice) { settings.summaryNotice = it })
+        pc.addView(ui.label("Heat warning", "One notification when the CPU stays this hot for 15 seconds."))
+        pc.addView(ui.segmented(OverlaySettings.HEAT.map { if (it == 0) "Off" else "$it °C" }, OverlaySettings.HEAT.indexOf(settings.heatLimit).coerceAtLeast(0)) {
+            settings.heatLimit = OverlaySettings.HEAT[it]
+        })
+
+        val bc = ui.card(list, "Benchmark", "Finds the fastest setup on your phone: each one is applied in turn, Roblox reopens the game, and FPS is measured once it has loaded. Your flags go back afterwards.")
+        benchBox = ui.vbox()
+        bc.addView(benchBox)
+
+        val ac = ui.card(list, "Vulkan or OpenGL?", "Average FPS the overlay measured with each graphics API you applied.")
         apiBox = ui.vbox()
         ac.addView(apiBox)
 
-        val hc = ui.card(list, "Sessions")
-        sessionBox = ui.vbox()
-        hc.addView(sessionBox)
+        val hc = ui.card(list, "Play time and sessions")
+        historyBox = ui.vbox()
+        hc.addView(historyBox)
         hc.addView(ui.row(ui.button("Clear history", Ui.Kind.Danger) {
             a.dialog("Clear session history?").setPositiveButton("Clear") { _, _ -> Sessions(a).clear(); refresh() }
                 .setNegativeButton("Cancel", null).show()
@@ -97,27 +160,129 @@ class OverlayPage(private val a: MainActivity) : Page {
         val dm = a.resources.displayMetrics
         val margin = ui.dp(12)
         val w = ui.dp(170)
-        val h = ui.dp(170)
+        val h = ui.dp(190)
         settings.x = if (corner % 2 == 0) margin else dm.widthPixels - w - margin
         settings.y = if (corner < 2) ui.dp(40) else dm.heightPixels - h - ui.dp(60)
         OverlayService.refresh(a)
         a.toast("Moved. Drag the panel to fine-tune.")
     }
 
+    // ---- benchmark
+
+    /** Everything that can be benchmarked: stock, the flags being edited, saved profiles, presets. */
+    private fun setups(): List<Pair<String, Bench.Setup>> {
+        val out = ArrayList<Pair<String, Bench.Setup>>()
+        out += "preset:Defaults" to Bench.Setup("Stock", "{}\n")
+        out += "current" to Bench.Setup("Your flags", a.store.toJson())
+        val profiles = Profiles(a)
+        for (n in profiles.names()) profiles.get(n)?.let { out += "p:$n" to Bench.Setup(n, it) }
+        for (p in Presets.all) if (p.name != "Defaults") out += "preset:${p.name}" to Bench.Setup(p.name, FlagStore.json(p.flags))
+        return out
+    }
+
+    private fun games(): List<Roblox.Game> {
+        val fav = a.favorites.all()
+        val rec = Recents(a).all().filter { it.name.isNotBlank() && fav.none { f -> f.placeId == it.placeId } }
+            .distinctBy { it.placeId }.map { Roblox.Game(it.placeId, 0, it.name, "", 0, null) }
+        return fav + rec
+    }
+
+    private fun renderBench() {
+        benchBox.removeAllViews()
+        val games = games()
+        if (benchGame == null || games.none { it.placeId == benchGame?.placeId }) benchGame = games.firstOrNull()
+        val g = benchGame
+        if (g == null) {
+            benchBox.addView(ui.body("Save a game on the Launch tab first; the benchmark plays it.").apply { setPadding(0, ui.dp(8), 0, 0) })
+        } else {
+            benchBox.addView(ui.label("Game"))
+            benchBox.addView(ui.listRow(g.name, "place ${g.placeId}", ui.text("Change", 14f, C.accent, bold = true), onClick = {
+                a.dialog("Benchmark game").setItems(games.map { it.name }.toTypedArray()) { _, i ->
+                    benchGame = games[i]; renderBench()
+                }.show()
+            }))
+            val all = setups()
+            benchPicks.retainAll(all.map { it.first }.toSet())
+            benchBox.addView(ui.label("Compare", "Pick two to four."))
+            benchBox.addView(ui.multiChips(all.map { it.first to it.second.label }, benchPicks) { key, on ->
+                if (on) benchPicks += key else benchPicks -= key
+            })
+            benchBox.addView(ui.label("Measure each for"))
+            val lengths = listOf(30, 60, 90)
+            benchBox.addView(ui.segmented(lengths.map { "$it s" }, lengths.indexOf(benchSeconds).coerceAtLeast(1)) { benchSeconds = lengths[it] })
+            benchBox.addView(ui.row(ui.button("Start benchmark", Ui.Kind.Primary) { startBench(g, all) }))
+            benchBox.addView(ui.caption("Takes about a minute and a half per setup. Later runs start hotter, so a few FPS either way is noise.").apply {
+                setPadding(0, ui.dp(8), 0, 0)
+            })
+        }
+
+        val last = Bench.last(a) ?: return
+        benchBox.addView(ui.divider())
+        val fmt = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+        benchBox.addView(ui.text("Last run: ${last.game}", 15f, C.text, bold = true).apply { setPadding(0, ui.dp(8), 0, 0) })
+        benchBox.addView(ui.caption("${fmt.format(Date(last.at))} · ${last.seconds} s each"))
+        val w = last.winner
+        for (r in last.results) {
+            val sub = r.note ?: listOfNotNull(
+                r.low1?.let { "1% low ${it.roundToInt()}" },
+                r.avgCpu?.let { "CPU ${it.roundToInt()}%" },
+                r.maxTemp?.let { "max %.0f °C".format(it) },
+            ).joinToString(" · ")
+            benchBox.addView(ui.listRow(
+                (if (r === w) "★ " else "") + r.label, sub,
+                ui.text(r.avgFps?.let { "${it.roundToInt()} fps" } ?: "–", 15f, if (r === w) C.good else C.accent, bold = true),
+            ))
+        }
+        if (w != null) {
+            benchBox.addView(ui.row(ui.button("Apply ${w.label}", Ui.Kind.Secondary) {
+                a.store.importJson(w.json, replace = true)
+                a.applyFlags(restart = false)
+            }))
+        }
+    }
+
+    private fun startBench(g: Roblox.Game, all: List<Pair<String, Bench.Setup>>) {
+        val chosen = all.filter { it.first in benchPicks }.map { it.second }
+        when {
+            chosen.size < 2 -> { a.toast("Pick at least two setups"); return }
+            chosen.size > 4 -> { a.toast("Four at most"); return }
+            a.method() == Method.MANUAL -> { a.toast("A benchmark needs Shizuku or root (Setup tab)"); return }
+            !android.provider.Settings.canDrawOverlays(a) -> { a.requestOverlayPermission(); return }
+            Roblox.info(a) == null -> { a.toast("Roblox isn't installed"); return }
+        }
+        val minutes = (chosen.size * (benchSeconds + 50) + 59) / 60
+        a.dialog(
+            "Start the benchmark?",
+            "${chosen.joinToString(", ") { it.label }} on ${g.name}, about $minutes minutes. Roblox will close and reopen for each; don't touch the phone until the notification says it's done.",
+        ).setPositiveButton("Start") { _, _ ->
+            OverlayService.benchmark(a, Bench.Plan(g.placeId, g.name, benchSeconds, chosen))
+            a.toast("Benchmark running")
+        }.setNegativeButton("Cancel", null).show()
+    }
+
+    // ---- refresh
+
     override fun refresh() {
         if (!::state.isInitialized) return
         val on = OverlayService.running
-        state.text = if (on) "On" else "Off"
+        state.text = when {
+            OverlayService.benchmarking -> "Benchmark running"
+            on -> "On"
+            else -> "Off"
+        }
         state.setTextColor(if (on) C.good else C.text3)
         toggleButton.text = if (on) "Stop overlay" else "Start overlay"
         note.text = when {
             !android.provider.Settings.canDrawOverlays(a) -> "Starting it asks to let Nightstrap display over other apps."
-            a.method() == Method.MANUAL -> "Without Shizuku or root it can show battery, RAM, clock and thermal status, but not FPS, CPU or Roblox's own numbers."
+            a.method() == Method.MANUAL -> "Without Shizuku or root it can show battery, RAM, clock and thermal status, but not FPS, CPU, Roblox's own numbers or the server."
             else -> "FPS comes from Roblox's frames on screen, through ${a.method().label}."
         }
 
+        renderBench()
+
         apiBox.removeAllViews()
-        val by = Sessions(a).byApi()
+        val sessions = Sessions(a)
+        val by = sessions.byApi()
         if (by.isEmpty()) {
             apiBox.addView(ui.body("No measured sessions yet.").apply { setPadding(0, ui.dp(6), 0, 0) })
         } else {
@@ -126,26 +291,38 @@ class OverlayPage(private val a: MainActivity) : Page {
             }
         }
 
-        sessionBox.removeAllViews()
-        val all = Sessions(a).all()
+        historyBox.removeAllViews()
+        val all = sessions.all()
         if (all.isEmpty()) {
-            sessionBox.addView(ui.body("Play with the overlay on and each session of 30 seconds or more shows up here.").apply { setPadding(0, ui.dp(6), 0, 0) })
-        } else {
-            val fmt = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-            all.take(15).forEachIndexed { i, s ->
-                if (i > 0) sessionBox.addView(ui.divider())
-                val parts = buildList {
-                    add(if (s.seconds >= 3600) "${s.seconds / 3600} h ${s.seconds / 60 % 60} min" else "${(s.seconds + 30) / 60} min")
-                    s.low1?.let { add("1% ${it.roundToInt()}") }
-                    s.maxCpuTemp?.let { add("CPU max %.0f°C".format(it)) }
-                    s.batteryUsed?.let { add("-$it% battery") }
-                    add(s.api)
-                }
-                sessionBox.addView(ui.listRow(
-                    fmt.format(Date(s.start)), parts.joinToString(" · "),
-                    ui.text(s.avgFps?.let { "${it.roundToInt()} fps" } ?: "–", 15f, C.accent, bold = true),
-                ))
+            historyBox.addView(ui.body("Play with the overlay on and each session of 30 seconds or more shows up here.").apply { setPadding(0, ui.dp(6), 0, 0) })
+            return
+        }
+        val week = sessions.minutesPerDay(7)
+        val total = week.sum()
+        val weekAvg = all.filter { it.start > System.currentTimeMillis() - 7 * 86_400_000L && it.avgFps != null }
+            .let { l -> if (l.isEmpty()) null else l.sumOf { it.avgFps!!.toDouble() * it.seconds } / l.sumOf { it.seconds } }
+        historyBox.addView(ui.text(
+            "This week: " + (if (total >= 60) "${total / 60} h ${total % 60} min" else "$total min") +
+                (weekAvg?.let { " · ${it.roundToInt()} fps average" } ?: ""),
+            15f, C.text, bold = true,
+        ).apply { setPadding(0, ui.dp(8), 0, ui.dp(4)) })
+        historyBox.addView(PlayChart(a, week), LinearLayout.LayoutParams(MATCH, WRAP))
+        val fmt = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+        all.take(12).forEach { s ->
+            historyBox.addView(ui.divider())
+            val parts = buildList {
+                add(if (s.seconds >= 3600) "${s.seconds / 3600} h ${s.seconds / 60 % 60} min" else "${(s.seconds + 30) / 60} min")
+                s.low1?.let { add("1% ${it.roundToInt()}") }
+                s.maxCpuTemp?.let { add("CPU max %.0f°C".format(it)) }
+                s.batteryUsed?.let { add("-$it% battery") }
+                add(s.api)
+                if (s.label.isNotBlank() && s.label != "Custom") add(s.label)
+                if (s.where.isNotBlank()) add(s.where)
             }
+            historyBox.addView(ui.listRow(
+                fmt.format(Date(s.start)), parts.joinToString(" · "),
+                ui.text(s.avgFps?.let { "${it.roundToInt()} fps" } ?: "–", 15f, C.accent, bold = true),
+            ))
         }
     }
 }

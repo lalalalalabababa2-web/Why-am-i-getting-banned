@@ -116,6 +116,7 @@ class NightstrapTest {
             fps = 58.6f, fpsSource = "frames", low1 = 41f, frameTimes = frames, robloxOnScreen = true, robloxRunning = true,
             cpu = 47f, robloxCpu = 31f, robloxRamMb = 1384, ramFreeMb = 2950, ramTotalMb = 7420,
             cpuTemp = 44.5f, gpuTemp = 41.2f, batteryTemp = 36.4f, batteryPct = 71, charging = false,
+            serverWhere = "Singapore, SG",
         )
         val out = File("build/screens").apply { mkdirs() }
         for (compact in listOf(false, true)) {
@@ -149,6 +150,74 @@ class NightstrapTest {
         C.apply(true)
     }
 
+    @Test
+    fun joinLinesParse() {
+        val j = Roblox.parseJoin("[FLog::Output] ! Joining game '8f2c41aa-1111-2222-3333-444455556666' place 606849621 at 10.36.2.14")!!
+        assertEquals("8f2c41aa-1111-2222-3333-444455556666", j.jobId)
+        assertEquals(606849621L, j.placeId)
+        assertEquals("10.36.2.14", j.ip)
+        val u = Roblox.parseJoin("[FLog::Output] Connecting to UDMUX server 128.116.97.3:58123, and RCC server 10.36.2.14:58123")!!
+        assertEquals("128.116.97.3", u.ip)
+        assertNull(u.jobId)
+        assertNull(Roblox.parseJoin("something else entirely"))
+        assertTrue(StatsSampler.isPrivate("10.36.2.14"))
+        assertTrue(!StatsSampler.isPrivate("128.116.97.3"))
+    }
+
+    @Test
+    fun searchParses() {
+        val json = """{"searchResults":[
+            {"contentGroupType":"Game","contents":[
+              {"universeId":383310974,"name":"Adopt Me!","playerCount":483375,"totalUpVotes":90,"totalDownVotes":10,"creatorName":"Uplift Games","rootPlaceId":920587237,"isSponsored":false},
+              {"universeId":1,"name":"Ad","playerCount":1,"rootPlaceId":2,"isSponsored":true}]},
+            {"contentGroupType":"User","contents":[{"name":"someone"}]}]}"""
+        val hits = Roblox.parseSearch(json)
+        assertEquals(1, hits.size)
+        assertEquals(920587237L, hits[0].game.placeId)
+        assertEquals(90, hits[0].likePct)
+    }
+
+    @Test
+    fun undoAndDiff() {
+        val a = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val st = a.store
+        st.clear()
+        st.set(F.SKY, "True")
+        val applied = st.toJson()
+        Thread.sleep(900)
+        st.set(F.MSAA, "4")
+        Thread.sleep(900)
+        st.set(F.SKY, null)
+        assertEquals(Triple(1, 1, 0), st.diff(applied))
+        assertTrue(st.undo())
+        assertEquals("True", st[F.SKY])
+        assertTrue(st.undo())
+        assertNull(st[F.MSAA])
+    }
+
+    @Test
+    fun gameModeScript() {
+        val on = GameMode.script(50, 60, 1)
+        assertTrue(on.contains("--downscale 0.50 --fps 60"))
+        assertTrue(on.contains("cmd game mode 4 com.roblox.client"))
+        val off = GameMode.script(0, 0, 0)
+        assertTrue(off.startsWith("cmd game reset com.roblox.client"))
+    }
+
+    @Test
+    fun playTimePerDay() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val s = Sessions(ctx)
+        s.clear()
+        val now = System.currentTimeMillis()
+        s.add(Session(now - 60_000, 1800, 60f, null, null, null, "Default"))
+        s.add(Session(now - 2 * 86_400_000L, 3600, 50f, null, null, null, "Vulkan"))
+        val week = s.minutesPerDay(7, now)
+        assertEquals(30, week[6])
+        assertEquals(60, week[4])
+        s.clear()
+    }
+
     /** Starts the real activity and draws every tab, viewport and full length, to build/screens. */
     @Test
     fun everyTabDraws() {
@@ -159,12 +228,20 @@ class NightstrapTest {
             set("FFlagSomethingNotAllowed", "True")
         }
         Favorites(ApplicationProvider.getApplicationContext()).add(Roblox.Game(920587237, 383310974, "Adopt Me!", "Uplift Games", 250000, null))
-        Recents(ApplicationProvider.getApplicationContext()).add(606849621, "8f2c41aa-1111-2222-3333-444455556666", "Jailbreak")
+        Recents(ApplicationProvider.getApplicationContext()).add(606849621, "8f2c41aa-1111-2222-3333-444455556666", "Jailbreak", "Singapore, SG")
         Sessions(ApplicationProvider.getApplicationContext()).apply {
             clear()
             add(Session(System.currentTimeMillis() - 3_600_000, 1260, 58.4f, 41f, 44.5f, 6, "Vulkan"))
             add(Session(System.currentTimeMillis() - 7_200_000, 900, 51.2f, 33f, 46.0f, 5, "OpenGL"))
         }
+        Bench.save(ApplicationProvider.getApplicationContext(), Bench.Run(
+            System.currentTimeMillis(), "Adopt Me!", 60,
+            listOf(
+                Bench.Result("Stock", "{}", 47.2f, 31f, 44f, 38f, null),
+                Bench.Result("Smooth", "{}", 58.9f, 46f, 42f, 33f, null),
+                Bench.Result("Lowest possible", "{}", 59.6f, 52f, 41f, 30f, null),
+            ),
+        ))
         val a = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         val out = File("build/screens").apply { mkdirs() }
         for ((i, name) in listOf("flags", "launch", "overlay", "setup").withIndex()) {

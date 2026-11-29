@@ -36,6 +36,8 @@ data class Stats(
     val charging: Boolean = false,
     /** PowerManager thermal status: 0 none … 6 shutdown. */
     val thermal: Int? = null,
+    /** Where the game server is ("Singapore, SG"), from Roblox's log and the server's IP. */
+    val serverWhere: String? = null,
 )
 
 /**
@@ -97,7 +99,11 @@ class FpsMath {
  * (the shell user can read SurfaceFlinger, /proc and the thermal service, which apps can't); with
  * neither it reports what an app may read itself: memory, battery and thermal status.
  */
-class StatsSampler(private val ctx: Context, private val onStats: (Stats) -> Unit) {
+class StatsSampler(
+    private val ctx: Context,
+    private val onJoin: (Roblox.Join, String?) -> Unit = { _, _ -> },
+    private val onStats: (Stats) -> Unit,
+) {
     @Volatile private var stopped = false
     @Volatile private var proc: Process? = null
     private val fps = FpsMath()
@@ -107,6 +113,8 @@ class StatsSampler(private val ctx: Context, private val onStats: (Stats) -> Uni
     private var prevRoblox: Long? = null
     private var temps = Triple<Float?, Float?, Float?>(null, null, null)
     private var onScreen: Boolean? = null
+    @Volatile private var join: Roblox.Join? = null
+    @Volatile private var where: String? = null
 
     fun start() {
         thread(name = "nightstrap-stats", isDaemon = true) { loop() }
@@ -191,6 +199,7 @@ class StatsSampler(private val ctx: Context, private val onStats: (Stats) -> Uni
                 l.startsWith("@S ") -> cpuLine = l.substring(3)
                 l.startsWith("@A ") -> onScreen = l.contains(Roblox.PKG)
                 l.startsWith("@H ") -> (thermalLines ?: ArrayList<String>().also { thermalLines = it }) += l
+                l.startsWith("@J ") -> handleJoin(l.substring(3))
             }
         }
         thermalLines?.let { temps = parseThermal(it) }
@@ -234,6 +243,9 @@ class StatsSampler(private val ctx: Context, private val onStats: (Stats) -> Uni
             }
         }
         prevRoblox = robloxTicks
+        if (running == false) {
+            join = null; where = null
+        }
 
         return Stats(
             fps = f, fpsSource = source, low1 = if (source == "frames") fps.onePercentLow() else null,
@@ -241,7 +253,28 @@ class StatsSampler(private val ctx: Context, private val onStats: (Stats) -> Uni
             robloxOnScreen = onScreen, robloxRunning = running,
             cpu = cpu, robloxCpu = rcpu, robloxRamMb = rss,
             cpuTemp = temps.first, gpuTemp = temps.second, skinTemp = temps.third,
+            serverWhere = where,
         )
+    }
+
+    /**
+     * Roblox logs "! Joining game '<job>' place <id> at <ip>" and then "Connecting to UDMUX server
+     * <ip>:<port>". The UDMUX address is the public one, so that is the one located.
+     */
+    private fun handleJoin(line: String) {
+        val j = Roblox.parseJoin(line) ?: return
+        val merged = if (j.jobId != null) j else join?.copy(ip = j.ip) ?: j
+        join = merged
+        where = null
+        onJoin(merged, null)
+        if (isPrivate(merged.ip)) return
+        thread(isDaemon = true) {
+            val w = Roblox.geo(merged.ip) ?: return@thread
+            if (join == merged) {
+                where = w
+                onJoin(merged, w)
+            }
+        }
     }
 
     /** Adds what any app may read: memory, battery, thermal status. */
@@ -272,6 +305,7 @@ class StatsSampler(private val ctx: Context, private val onStats: (Stats) -> Uni
          * Nightstrap even if Shizuku keeps it. Each tick prints tagged lines and then "@E".
          */
         fun script(appPid: Int): String = """
+            ( logcat -v raw -T 1 2>/dev/null | grep --line-buffered -F -e 'Joining game' -e 'Connecting to UDMUX' | while IFS= read -r l; do [ -d /proc/$appPid ] || break; echo "@J ${'$'}l"; done ) &
             n=0; L=""
             while [ -d /proc/$appPid ]; do
               if [ ${'$'}((n % 3)) -eq 0 ]; then
@@ -300,6 +334,14 @@ class StatsSampler(private val ctx: Context, private val onStats: (Stats) -> Uni
             done
         """.trimIndent()
 
+        fun isPrivate(ip: String): Boolean {
+            if (ip.contains(':')) return ip.startsWith("fd") || ip.startsWith("fe80") || ip == "::1"
+            val p = ip.split('.').mapNotNull { it.toIntOrNull() }
+            if (p.size != 4) return true
+            return p[0] == 10 || p[0] == 127 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && p[1] in 16..31) ||
+                (p[0] == 100 && p[1] in 64..127) || (p[0] == 169 && p[1] == 254)
+        }
+
         /** Hottest CPU, GPU and skin sensor from the thermal HAL (types 0, 1 and 3). */
         fun parseThermal(lines: List<String>): Triple<Float?, Float?, Float?> {
             val max = HashMap<Int, Float>()
@@ -325,10 +367,13 @@ data class Session(
     val maxCpuTemp: Float?,
     val batteryUsed: Int?,
     val api: String,
+    val label: String = "",
+    val where: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().put("start", start).put("seconds", seconds)
         .put("avgFps", avgFps?.toDouble() ?: -1.0).put("low1", low1?.toDouble() ?: -1.0)
         .put("maxCpuTemp", maxCpuTemp?.toDouble() ?: -999.0).put("batteryUsed", batteryUsed ?: -1).put("api", api)
+        .put("label", label).put("where", where)
 
     companion object {
         fun from(o: JSONObject) = Session(
@@ -338,6 +383,8 @@ data class Session(
             o.optDouble("maxCpuTemp", -999.0).takeIf { it > -999 }?.toFloat(),
             o.optInt("batteryUsed", -1).takeIf { it >= 0 },
             o.optString("api", "Default"),
+            o.optString("label"),
+            o.optString("where"),
         )
     }
 }
@@ -362,6 +409,22 @@ class Sessions(ctx: Context) {
             (list.sumOf { it.avgFps!!.toDouble() * it.seconds } / secs).toFloat() to secs
         }
 
+    /** Minutes played on each of the last [days] days, oldest first (today last). */
+    fun minutesPerDay(days: Int = 7, now: Long = System.currentTimeMillis()): List<Int> {
+        val cal = java.util.Calendar.getInstance().apply {
+            timeInMillis = now
+            set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val todayStart = cal.timeInMillis
+        val out = IntArray(days)
+        for (s in all()) {
+            val dayIndex = Math.floorDiv(s.start - todayStart, 86_400_000L).toInt() + days - 1
+            if (dayIndex in 0 until days) out[dayIndex] += (s.seconds + 30) / 60
+        }
+        return out.toList()
+    }
+
     private fun save(list: List<Session>) {
         val a = JSONArray()
         list.forEach { a.put(it.toJson()) }
@@ -370,7 +433,11 @@ class Sessions(ctx: Context) {
 }
 
 /** Starts a session when Roblox comes on screen and saves it once Roblox has been gone 5 s. */
-class SessionTracker(private val ctx: Context) {
+class SessionTracker(
+    private val ctx: Context,
+    private val onBegin: () -> Unit = {},
+    private val onEnd: (Session?) -> Unit = {},
+) {
     private var start = 0L
     private var lastSeen = 0L
     private var fpsSum = 0.0
@@ -381,6 +448,8 @@ class SessionTracker(private val ctx: Context) {
     private var batteryStart: Int? = null
     private var batteryLast: Int? = null
     private var api = "Default"
+    private var label = ""
+    private var where = ""
 
     val active get() = start != 0L
     val startedAt get() = start
@@ -391,8 +460,12 @@ class SessionTracker(private val ctx: Context) {
         if (inGame) {
             if (!active) {
                 start = now; fpsSum = 0.0; fpsN = 0; lowSum = 0.0; lowN = 0; maxTemp = null
-                batteryStart = s.batteryPct; api = Prefs(ctx).appliedApi
+                batteryStart = s.batteryPct
+                Prefs(ctx).let { api = it.appliedApi; label = it.appliedLabel }
+                where = ""
+                onBegin()
             }
+            s.serverWhere?.let { where = it }
             lastSeen = now
             if (s.fpsSource == "frames") s.fps?.let { fpsSum += it; fpsN++ }
             s.low1?.let { lowSum += it; lowN++ }
@@ -406,17 +479,18 @@ class SessionTracker(private val ctx: Context) {
     fun finish() {
         if (!active) return
         val secs = ((lastSeen - start) / 1000).toInt()
+        var saved: Session? = null
         if (secs >= 30) {
             val used = batteryStart?.let { b -> batteryLast?.let { (b - it).coerceAtLeast(0) } }
-            Sessions(ctx).add(
-                Session(
-                    start, secs,
-                    if (fpsN > 0) (fpsSum / fpsN).toFloat() else null,
-                    if (lowN > 0) (lowSum / lowN).toFloat() else null,
-                    maxTemp, used, api,
-                ),
+            saved = Session(
+                start, secs,
+                if (fpsN > 0) (fpsSum / fpsN).toFloat() else null,
+                if (lowN > 0) (lowSum / lowN).toFloat() else null,
+                maxTemp, used, api, label, where,
             )
+            Sessions(ctx).add(saved)
         }
         start = 0
+        onEnd(saved)
     }
 }

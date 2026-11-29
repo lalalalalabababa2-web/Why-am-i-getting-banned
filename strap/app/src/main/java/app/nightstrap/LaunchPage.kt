@@ -26,6 +26,9 @@ class LaunchPage(private val a: MainActivity) : Page {
     private lateinit var result: LinearLayout
     private lateinit var favBox: LinearLayout
     private lateinit var recentBox: LinearLayout
+    private lateinit var searchInput: EditText
+    private lateinit var searchBox: LinearLayout
+    private val naming = HashSet<Long>()
 
     init {
         build()
@@ -64,6 +67,17 @@ class LaunchPage(private val a: MainActivity) : Page {
         ))
         result = ui.vbox()
         jc.addView(result)
+
+        val sc = ui.card(list, "Search games", "By name, with Roblox's own search.")
+        searchInput = ui.input("e.g. tower defense", type = InputType.TYPE_CLASS_TEXT).apply {
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setOnEditorActionListener { _, _, _ -> search(); true }
+        }
+        sc.addView(ui.space(8))
+        sc.addView(searchInput)
+        sc.addView(ui.row(ui.button("Search", Ui.Kind.Primary) { search() }))
+        searchBox = ui.vbox()
+        sc.addView(searchBox)
 
         val fc = ui.card(list, "Saved games", "Tap to join. Hold for servers, a home-screen shortcut, or to remove it.")
         favBox = ui.vbox()
@@ -172,9 +186,75 @@ class LaunchPage(private val a: MainActivity) : Page {
         return r
     }
 
+    private fun search() {
+        val q = searchInput.text.toString().trim()
+        if (q.isEmpty()) return
+        searchBox.removeAllViews()
+        searchBox.addView(ui.caption("Searching…").apply { setPadding(0, ui.dp(10), 0, 0) })
+        a.background({ Roblox.search(q) }) { r ->
+            searchBox.removeAllViews()
+            val hits = r.getOrElse {
+                searchBox.addView(ui.text("Search failed: ${it.message}", 13f, C.bad).apply { setPadding(0, ui.dp(10), 0, 0) })
+                return@background
+            }
+            if (hits.isEmpty()) {
+                searchBox.addView(ui.body("Nothing found for \"$q\".").apply { setPadding(0, ui.dp(10), 0, 0) })
+                return@background
+            }
+            searchBox.addView(ui.space(6))
+            hits.forEachIndexed { i, h ->
+                if (i > 0) searchBox.addView(ui.divider())
+                val row = ui.hbox().apply { setPadding(0, ui.dp(6), 0, ui.dp(6)) }
+                row.addView(iconView(h.game, 44))
+                val t = ui.vbox().apply { setPadding(ui.dp(12), 0, ui.dp(8), 0) }
+                t.addView(ui.text(h.game.name, 14.5f, C.text, bold = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                val sub = listOfNotNull(
+                    "${compact(h.game.playing)} playing",
+                    h.likePct?.let { "$it% likes" },
+                    h.game.creator.ifBlank { null },
+                ).joinToString(" · ")
+                t.addView(ui.caption(sub).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                row.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f))
+                row.addView(ui.text("Open", 14f, C.accent, bold = true))
+                row.background = ui.pressable(0x00000000, 12f)
+                row.setOnClickListener { gameDialog(h.game) }
+                searchBox.addView(row)
+            }
+        }
+    }
+
+    private fun gameDialog(g: Roblox.Game) {
+        val box = ui.vbox(20, 4)
+        box.addView(gameCard(g))
+        a.dialog(g.name, view = ScrollView(a).apply { addView(box) }).setNegativeButton("Close", null).show()
+    }
+
+    private fun compact(n: Long): String = when {
+        n >= 1_000_000_000 -> "%.1fB".format(n / 1e9)
+        n >= 1_000_000 -> "%.1fM".format(n / 1e6)
+        n >= 10_000 -> "%.0fK".format(n / 1e3)
+        n >= 1_000 -> "%.1fK".format(n / 1e3)
+        else -> n.toString()
+    }
+
     private fun gameCard(g: Roblox.Game): View {
         val box = ui.vbox()
         box.addView(gameHeader(g, compact = false))
+        val details = ui.caption("").apply { visibility = View.GONE; setPadding(0, 0, 0, ui.dp(4)) }
+        box.addView(details)
+        if (g.universeId > 0) {
+            a.background({ Roblox.details(g.universeId) }) { r ->
+                r.getOrNull()?.let { d ->
+                    details.text = listOfNotNull(
+                        d.likePct?.let { "$it% likes" },
+                        "${compact(d.visits)} visits",
+                        if (d.maxPlayers > 0) "${d.maxPlayers} per server" else null,
+                        if (d.updated.isNotBlank()) "updated ${d.updated}" else null,
+                    ).joinToString(" · ")
+                    details.visibility = View.VISIBLE
+                }
+            }
+        }
         val saved = a.favorites.contains(g.placeId)
         box.addView(ui.row(
             ui.button("Join", Ui.Kind.Primary) { join(g.placeId, job.text.toString().trim().ifBlank { null }, g.name) },
@@ -184,6 +264,17 @@ class LaunchPage(private val a: MainActivity) : Page {
                 Shortcuts.update(a)
                 (v as TextView).text = "Saved"
                 renderFavorites()
+            },
+            topGap = 4,
+        ))
+        box.addView(ui.row(
+            ui.button("Copy link", Ui.Kind.Ghost) { a.copy("Game link", Roblox.webUrl(g.placeId)) },
+            ui.button("Share", Ui.Kind.Ghost) {
+                a.startActivity(android.content.Intent.createChooser(
+                    android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(android.content.Intent.EXTRA_TEXT, "${g.name} ${Roblox.webUrl(g.placeId)}"),
+                    g.name,
+                ))
             },
             topGap = 4,
         ))
@@ -296,7 +387,12 @@ class LaunchPage(private val a: MainActivity) : Page {
             if (i > 0) recentBox.addView(ui.divider())
             val now = System.currentTimeMillis()
             val ago = if (now - r.at < 60_000) "Just now" else DateUtils.getRelativeTimeSpanString(r.at, now, DateUtils.MINUTE_IN_MILLIS)
-            val sub = if (r.jobId != null) "$ago · server ${r.jobId.take(8)}" else "$ago · place ${r.placeId}"
+            val sub = listOfNotNull(
+                ago.toString(),
+                r.where.ifBlank { null },
+                if (r.jobId != null) "server ${r.jobId.take(8)}" else "place ${r.placeId}",
+            ).joinToString(" · ")
+            if (r.name.isBlank() && naming.add(r.placeId)) fillName(r.placeId)
             recentBox.addView(ui.listRow(
                 r.name.ifBlank { "Place ${r.placeId}" }, sub,
                 ui.text(if (r.jobId != null) "Rejoin server" else "Join", 14f, C.accent, bold = true),

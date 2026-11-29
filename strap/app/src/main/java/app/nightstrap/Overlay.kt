@@ -50,9 +50,41 @@ class OverlaySettings(ctx: Context) {
             "fps" to "FPS", "low" to "1% low", "graph" to "Frame graph", "cpu" to "CPU", "rcpu" to "Roblox CPU",
             "rram" to "Roblox RAM", "ram" to "Free RAM", "ctemp" to "CPU temp", "gtemp" to "GPU temp",
             "btemp" to "Battery temp", "batt" to "Battery", "clock" to "Clock", "session" to "Session time",
+            "server" to "Server location",
         )
-        val DEFAULT = setOf("fps", "low", "graph", "cpu", "rram", "ctemp", "batt")
+        val DEFAULT = setOf("fps", "low", "graph", "cpu", "rram", "ctemp", "batt", "server")
+        val HEAT = listOf(0, 42, 45, 48)
     }
+
+    /** Off: the service still tracks sessions, server location and automations, with no panel. */
+    var showPanel: Boolean
+        get() = p.getBoolean("showPanel", true)
+        set(v) = p.edit().putBoolean("showPanel", v).apply()
+
+    var dnd: Boolean
+        get() = p.getBoolean("dnd", false)
+        set(v) = p.edit().putBoolean("dnd", v).apply()
+
+    var maxRefresh: Boolean
+        get() = p.getBoolean("maxRefresh", false)
+        set(v) = p.edit().putBoolean("maxRefresh", v).apply()
+
+    var killBackground: Boolean
+        get() = p.getBoolean("killBackground", false)
+        set(v) = p.edit().putBoolean("killBackground", v).apply()
+
+    /** CPU °C that triggers a heat warning; 0 = off. */
+    var heatLimit: Int
+        get() = p.getInt("heatLimit", 0)
+        set(v) = p.edit().putInt("heatLimit", v).apply()
+
+    var summaryNotice: Boolean
+        get() = p.getBoolean("summaryNotice", true)
+        set(v) = p.edit().putBoolean("summaryNotice", v).apply()
+
+    var serverNotice: Boolean
+        get() = p.getBoolean("serverNotice", true)
+        set(v) = p.edit().putBoolean("serverNotice", v).apply()
 
     var shown: Set<String>
         get() = p.getStringSet("shown", DEFAULT)!!.toSet()
@@ -160,6 +192,7 @@ internal class Panel(
     private val sp = when (settings.size) { 0 -> 11f; 2 -> 15f; else -> 13f }
     private val rows = HashMap<String, Pair<TextView, TextView>>()
     private val fpsText: TextView
+    private val banner: TextView
     private var graph: FrameGraph? = null
     private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
     private val handler = Handler(Looper.getMainLooper())
@@ -170,6 +203,8 @@ internal class Panel(
         setPadding(pad, (6 * d).roundToInt(), pad, (6 * d).roundToInt())
         background = GradientDrawable().apply { setColor(OC.bg); cornerRadius = 12 * d }
         val shown = settings.shown
+        banner = tv(sp * 0.9f, bold = true).apply { setTextColor(OC.graph); visibility = GONE }
+        addView(banner, LayoutParams(WRAP, WRAP))
         fpsText = tv(sp * 1.25f, bold = true).apply { text = "– FPS" }
         // WRAP_CONTENT children: a MATCH_PARENT one wouldn't count toward the panel's width.
         if ("fps" in shown || "low" in shown) addView(fpsText, LayoutParams(WRAP, WRAP))
@@ -215,11 +250,13 @@ internal class Panel(
     private companion object {
         val LABELS = mapOf(
             "cpu" to "CPU", "rcpu" to "Roblox", "rram" to "Rbx RAM", "ram" to "Free RAM", "ctemp" to "CPU temp",
-            "gtemp" to "GPU temp", "btemp" to "Batt temp", "batt" to "Battery", "clock" to "Time", "session" to "Session",
+            "gtemp" to "GPU temp", "btemp" to "Batt temp", "batt" to "Battery", "clock" to "Time", "session" to "Session", "server" to "Server",
         )
     }
 
-    fun render(s: Stats, sessionStart: Long) {
+    fun render(s: Stats, sessionStart: Long, status: String? = null, hot: Boolean = false) {
+        banner.text = status ?: ""
+        banner.visibility = if (status == null) GONE else VISIBLE
         val shown = settings.shown
         val f = s.fps
         val head = StringBuilder()
@@ -234,12 +271,13 @@ internal class Panel(
         line("rcpu", s.robloxCpu?.let { "${it.roundToInt()}%" })
         line("rram", s.robloxRamMb?.let { "$it MB" })
         line("ram", if (s.ramTotalMb > 0) "%.1f / %.1f GB".format(s.ramFreeMb / 1024f, s.ramTotalMb / 1024f) else null)
-        line("ctemp", s.cpuTemp?.let { "%.1f °C".format(it) }, s.cpuTemp?.let { OC.temp(it) } ?: OC.text)
+        line("ctemp", s.cpuTemp?.let { "%.1f °C".format(it) + if (hot) " !" else "" }, s.cpuTemp?.let { OC.temp(it) } ?: OC.text)
         line("gtemp", s.gpuTemp?.let { "%.1f °C".format(it) }, s.gpuTemp?.let { OC.temp(it) } ?: OC.text)
         line("btemp", s.batteryTemp?.let { "%.1f °C".format(it) }, s.batteryTemp?.let { OC.temp(it) } ?: OC.text)
         line("batt", s.batteryPct?.let { "$it%" + if (s.charging) " ⚡" else "" })
         line("clock", DateFormat.getTimeInstance(DateFormat.SHORT).format(Date()))
         line("session", if (sessionStart > 0) elapsed(System.currentTimeMillis() - sessionStart) else null)
+        line("server", s.serverWhere)
     }
 
     private fun elapsed(ms: Long): String {
@@ -286,18 +324,30 @@ internal class Panel(
 
 /**
  * The performance overlay: a foreground service that keeps a panel over other apps and feeds it
- * from [StatsSampler]. It also saves play sessions, and puts the flags back after a Roblox update.
+ * from [StatsSampler]. It also saves play sessions, runs the while-playing automations and
+ * benchmarks, says which server you joined, and puts the flags back after a Roblox update.
  */
 class OverlayService : Service() {
     companion object {
         const val CHANNEL = "overlay"
+        const val CHANNEL_INFO = "info"
         private const val NOTIFICATION = 7
+        private const val NOTE_SERVER = 8
+        private const val NOTE_SUMMARY = 9
+        private const val NOTE_HEAT = 10
+        private const val NOTE_BENCH = 11
         const val ACTION_STOP = "app.nightstrap.overlay.STOP"
         const val ACTION_REFRESH = "app.nightstrap.overlay.REFRESH"
         const val ACTION_RESTART_ROBLOX = "app.nightstrap.overlay.RESTART_ROBLOX"
+        const val ACTION_BENCHMARK = "app.nightstrap.overlay.BENCHMARK"
 
         @Volatile
         var running = false
+            private set
+
+        /** A benchmark is writing its own flags; keep-applied stays out of the way. */
+        @Volatile
+        var benchmarking = false
             private set
 
         fun start(ctx: Context) = ContextCompat.startForegroundService(ctx, Intent(ctx, OverlayService::class.java))
@@ -309,12 +359,20 @@ class OverlayService : Service() {
             if (running) ctx.startService(Intent(ctx, OverlayService::class.java).setAction(ACTION_REFRESH))
         }
 
+        fun benchmark(ctx: Context, plan: Bench.Plan) = ContextCompat.startForegroundService(
+            ctx, Intent(ctx, OverlayService::class.java).setAction(ACTION_BENCHMARK).putExtra("plan", plan.toJson()),
+        )
+
         fun createChannel(ctx: Context) {
-            val ch = NotificationChannel(CHANNEL, "Performance overlay", NotificationManager.IMPORTANCE_LOW).apply {
+            val nm = ctx.getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(NotificationChannel(CHANNEL, "Performance overlay", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "Shown while the overlay is on"
                 setShowBadge(false)
-            }
-            ctx.getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+            })
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_INFO, "Sessions and servers", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Which server you joined, session summaries, heat warnings, benchmark results"
+                setShowBadge(false)
+            })
         }
     }
 
@@ -325,7 +383,12 @@ class OverlayService : Service() {
     private var params: WindowManager.LayoutParams? = null
     private var sampler: StatsSampler? = null
     private lateinit var tracker: SessionTracker
+    private lateinit var automations: PlayAutomations
     private var last = Stats()
+    private var hotTicks = 0
+    private var heatWarned = false
+    private var bench: BenchRunner? = null
+    private var notedServer: String? = null
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
@@ -343,7 +406,8 @@ class OverlayService : Service() {
         super.onCreate()
         running = true
         settings = OverlaySettings(this)
-        tracker = SessionTracker(this)
+        automations = PlayAutomations(this)
+        tracker = SessionTracker(this, onBegin = ::sessionBegan, onEnd = ::sessionEnded)
         wm = getSystemService(WindowManager::class.java)
         createChannel(this)
         ServiceCompat.startForeground(
@@ -365,21 +429,23 @@ class OverlayService : Service() {
             },
             ContextCompat.RECEIVER_EXPORTED,
         )
-        sampler = StatsSampler(this) { s -> main.post { onStats(s) } }.also { it.start() }
+        sampler = StatsSampler(this, onJoin = { j, where -> main.post { joined(j, where) } }) { s -> main.post { onStats(s) } }
+            .also { it.start() }
         thread { Writer.ensureApplied(this, Prefs(this)) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopSelf()
-            ACTION_REFRESH -> if (panel != null) {
-                removePanel(); showPanel(); panel?.render(last, tracker.startedAt)
-            }
+            ACTION_REFRESH -> rebuildPanel()
             ACTION_RESTART_ROBLOX -> thread {
                 val m = Writer.resolve(Prefs(this))
                 if (m != Method.MANUAL) Writer.forceStop(m)
                 Thread.sleep(400)
                 main.post { Roblox.launch(this) }
+            }
+            ACTION_BENCHMARK -> intent.getStringExtra("plan")?.let { s ->
+                if (bench == null) runCatching { Bench.Plan.from(s) }.getOrNull()?.let { startBench(it) }
             }
         }
         return START_NOT_STICKY
@@ -387,6 +453,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         running = false
+        bench?.cancel()
         sampler?.stop()
         tracker.finish()
         removePanel()
@@ -397,15 +464,224 @@ class OverlayService : Service() {
     private fun onStats(s: Stats) {
         last = s
         tracker.onStats(s)
+        bench?.tick(s)
+
+        // Heat: one warning per session after 15 s at or over the limit.
+        val limit = settings.heatLimit
+        val t = s.cpuTemp
+        hotTicks = if (limit > 0 && t != null && t >= limit) hotTicks + 1 else 0
+        if (hotTicks == 15 && !heatWarned) {
+            heatWarned = true
+            notify(NOTE_HEAT, "Your phone is running hot", "CPU at %.0f °C. A lighter preset (Smooth) or a lower render resolution cools it down.".format(t))
+        }
+
         val p = panel ?: return
-        // Hide while Roblox isn't in front, when we can tell.
-        val hide = settings.hideOutsideRoblox && s.robloxOnScreen == false
+        val hide = bench == null && (!settings.showPanel || (settings.hideOutsideRoblox && s.robloxOnScreen == false))
         p.visibility = if (hide) View.GONE else View.VISIBLE
-        if (!hide) p.render(s, tracker.startedAt)
+        if (!hide) p.render(s, tracker.startedAt, bench?.status(), hotTicks >= 15)
+    }
+
+    private fun joined(j: Roblox.Join, where: String?) {
+        if (j.jobId != null && where == null) lastJoinAt = System.currentTimeMillis()
+        Recents(this).noteJoin(j, where)
+        if (where != null && where != notedServer && settings.serverNotice && bench == null) {
+            notedServer = where
+            notify(NOTE_SERVER, "Server in $where", "Roblox joined a server in $where.")
+        }
+    }
+
+    private fun sessionBegan() {
+        heatWarned = false
+        hotTicks = 0
+        notedServer = null
+        if (bench != null) return
+        val m = Writer.resolve(Prefs(this))
+        thread {
+            val msg = automations.begin(m)
+            if (msg != null) main.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    private fun sessionEnded(s: Session?) {
+        val m = Writer.resolve(Prefs(this))
+        thread { automations.end(m) }
+        if (s == null || !settings.summaryNotice || bench != null) return
+        val parts = buildList {
+            add(if (s.seconds >= 3600) "${s.seconds / 3600} h ${s.seconds / 60 % 60} min" else "${(s.seconds + 30) / 60} min")
+            s.avgFps?.let { add("${it.roundToInt()} fps avg") }
+            s.low1?.let { add("1% low ${it.roundToInt()}") }
+            s.maxCpuTemp?.let { add("CPU max %.0f °C".format(it)) }
+            s.batteryUsed?.let { add("-$it% battery") }
+        }
+        notify(NOTE_SUMMARY, "Session over" + if (s.where.isNotBlank()) " · ${s.where}" else "", parts.joinToString(" · "))
+    }
+
+    private fun notify(id: Int, title: String, text: String) {
+        val open = PendingIntent.getActivity(
+            this, id, Intent(this, MainActivity::class.java).putExtra("tab", 2),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        runCatching {
+            getSystemService(NotificationManager::class.java).notify(
+                id,
+                NotificationCompat.Builder(this, CHANNEL_INFO)
+                    .setSmallIcon(R.drawable.ic_tab_overlay)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                    .setContentIntent(open)
+                    .setAutoCancel(true)
+                    .build(),
+            )
+        }
+    }
+
+    // ---- benchmark
+
+    private fun startBench(plan: Bench.Plan) {
+        val m = Writer.resolve(Prefs(this))
+        if (m == Method.MANUAL) {
+            Toast.makeText(this, "A benchmark needs Shizuku or root", Toast.LENGTH_LONG).show()
+            return
+        }
+        benchmarking = true
+        bench = BenchRunner(plan, m)
+        rebuildPanel()
+        Toast.makeText(this, "Benchmark started. Leave the phone alone until it's done.", Toast.LENGTH_LONG).show()
+    }
+
+    /**
+     * Per setup: write its flags, close Roblox, open the game by deep link, wait until Roblox says it
+     * joined (or the game has been on screen 20 s), let it settle 10 s, then measure.
+     */
+    private inner class BenchRunner(private val plan: Bench.Plan, private val m: Method) {
+        private var i = 0
+        private var phase = "start"
+        private var since = System.currentTimeMillis()
+        private var launchedAt = 0L
+        private var joinedAt = 0L
+        private var onScreenTicks = 0
+        private var fpsSum = 0.0
+        private var fpsN = 0
+        private var cpuSum = 0.0
+        private var cpuN = 0
+        private var maxTemp: Float? = null
+        private var low: Float? = null
+        private val results = ArrayList<Bench.Result>()
+        private val joinSeenAt get() = lastJoinAt
+
+        fun status(): String {
+            val n = "${i + 1}/${plan.setups.size} ${plan.setups.getOrNull(i)?.label ?: ""}"
+            val secs = ((System.currentTimeMillis() - since) / 1000).toInt()
+            return when (phase) {
+                "busy", "start" -> "BENCH $n · launching"
+                "wait" -> "BENCH $n · loading ${secs}s"
+                "warm" -> "BENCH $n · settling ${10 - secs}s"
+                "measure" -> "BENCH $n · measuring ${plan.seconds - secs}s"
+                else -> "BENCH $n"
+            }
+        }
+
+        fun tick(s: Stats) {
+            val now = System.currentTimeMillis()
+            when (phase) {
+                "start" -> {
+                    phase = "busy"
+                    val setup = plan.setups[i]
+                    thread {
+                        Writer.write(m, setup.json)
+                        Writer.forceStop(m)
+                        Thread.sleep(1500)
+                        main.post {
+                            launchedAt = System.currentTimeMillis()
+                            Roblox.open(this@OverlayService, Roblox.placeUri(plan.placeId, null))
+                            phase = "wait"; since = launchedAt; onScreenTicks = 0
+                        }
+                    }
+                }
+                "wait" -> {
+                    val inGame = s.robloxOnScreen == true && s.fpsSource == "frames" && (s.fps ?: 0f) > 1f
+                    onScreenTicks = if (inGame) onScreenTicks + 1 else 0
+                    val joined = joinSeenAt > launchedAt
+                    if ((joined && inGame) || onScreenTicks >= 20) {
+                        phase = "warm"; since = now
+                    } else if (now - since > 120_000) {
+                        record("Didn't get into the game within 2 minutes")
+                    }
+                }
+                "warm" -> if (now - since >= 10_000) {
+                    phase = "measure"; since = now
+                    fpsSum = 0.0; fpsN = 0; cpuSum = 0.0; cpuN = 0; maxTemp = null; low = null
+                }
+                "measure" -> {
+                    if (s.robloxOnScreen == false) {
+                        record("Roblox left the screen during the test")
+                        return
+                    }
+                    if (s.fpsSource == "frames") s.fps?.let { fpsSum += it; fpsN++ }
+                    s.low1?.let { low = it }
+                    s.cpu?.let { cpuSum += it; cpuN++ }
+                    s.cpuTemp?.let { t -> if (t > (maxTemp ?: Float.NEGATIVE_INFINITY)) maxTemp = t }
+                    if (now - since >= plan.seconds * 1000L) record(null)
+                }
+            }
+        }
+
+        private fun record(note: String?) {
+            val setup = plan.setups[i]
+            results += Bench.Result(
+                setup.label, setup.json,
+                if (fpsN > 0 && note == null) (fpsSum / fpsN).toFloat() else null,
+                if (note == null) low else null,
+                maxTemp, if (cpuN > 0) (cpuSum / cpuN).toFloat() else null, note,
+            )
+            i++
+            if (i < plan.setups.size) {
+                phase = "start"; since = System.currentTimeMillis()
+            } else {
+                finish()
+            }
+        }
+
+        private fun finish() {
+            val run = Bench.Run(System.currentTimeMillis(), plan.game, plan.seconds, results)
+            Bench.save(this@OverlayService, run)
+            end()
+            val w = run.winner
+            val text = results.joinToString(" · ") { r -> "${r.label} " + (r.avgFps?.let { "${it.roundToInt()} fps" } ?: "failed") }
+            notify(NOTE_BENCH, if (w != null) "Benchmark: ${w.label} wins" else "Benchmark finished", text)
+        }
+
+        fun cancel() {
+            if (bench === this) end()
+        }
+
+        /** Puts back the flags that were applied before the benchmark. */
+        private fun end() {
+            bench = null
+            benchmarking = false
+            val prefs = Prefs(this@OverlayService)
+            thread {
+                val json = prefs.appliedJson
+                if (json != null) Writer.write(m, json) else Writer.remove(m)
+            }
+            main.post { rebuildPanel() }
+        }
+    }
+
+    @Volatile private var lastJoinAt = 0L
+
+    // ---- panel
+
+    private fun rebuildPanel() {
+        if (!running) return
+        removePanel()
+        showPanel()
+        panel?.render(last, tracker.startedAt, bench?.status())
     }
 
     private fun showPanel() {
-        val locked = settings.locked
+        val locked = settings.locked && bench == null
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -425,7 +701,7 @@ class OverlayService : Service() {
             this, settings,
             onTap = {
                 settings.compact = !settings.compact
-                removePanel(); showPanel(); panel?.render(last, tracker.startedAt)
+                rebuildPanel()
             },
             onHold = {
                 startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("tab", 2))
@@ -438,6 +714,7 @@ class OverlayService : Service() {
             },
             onMoveEnd = { params?.let { settings.x = it.x; settings.y = it.y } },
         )
+        if (!settings.showPanel && bench == null) p.visibility = View.GONE
         runCatching { wm.addView(p, lp) }.onSuccess {
             panel = p
             params = lp
@@ -457,8 +734,8 @@ class OverlayService : Service() {
         val restart = PendingIntent.getService(this, 2, Intent(this, OverlayService::class.java).setAction(ACTION_RESTART_ROBLOX), flags)
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_tab_overlay)
-            .setContentTitle("Nightstrap overlay is on")
-            .setContentText("Drag it to move, tap to fold, hold to open Nightstrap")
+            .setContentTitle("Nightstrap is watching for Roblox")
+            .setContentText("Overlay, sessions and server location. Drag the panel to move it, hold it to open Nightstrap.")
             .setContentIntent(open)
             .setOngoing(true)
             .setSilent(true)

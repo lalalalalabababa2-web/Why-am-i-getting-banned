@@ -103,6 +103,27 @@ object Checkup {
         }
 
         if (m != Method.MANUAL) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                val gm = GameMode.status(m)
+                val t = gm.text
+                val ok = Regex("standard|performance|battery|custom", RegexOption.IGNORE_CASE).containsMatchIn(t) &&
+                    !Regex("not (a )?game|error|exception|unknown", RegexOption.IGNORE_CASE).containsMatchIn(t)
+                out += Item(
+                    "Android Game Mode", if (ok) true else null,
+                    if (ok) "Available for Roblox. ${t.lines().firstOrNull()?.trim()?.take(90) ?: ""}"
+                    else "Android didn't offer it for Roblox: ${t.take(140).ifBlank { "no answer" }}",
+                )
+            } else {
+                out += Item("Android Game Mode", null, "Needs Android 13 or newer.")
+            }
+            val log = Writer.exec(m, "logcat -d -v raw -t 50000 2>/dev/null | grep -c -F 'Connecting to UDMUX'")
+            val n = log.out.trim().toIntOrNull() ?: 0
+            out += Item(
+                "Server location", if (n > 0) true else null,
+                if (n > 0) "Roblox's join lines are in the system log, so the server's city can be shown."
+                else "No join lines in the log yet. Join a game with the overlay on, then check again.",
+            )
+
             val list = Writer.exec(m, "dumpsys SurfaceFlinger --list 2>/dev/null | grep -F 'SurfaceView[${Roblox.PKG}' | head -n 1")
             val flip = Writer.exec(m, "service call SurfaceFlinger 1013 2>&1")
             val flipOk = flip.out.contains("Parcel(") && !flip.out.contains("rror")
