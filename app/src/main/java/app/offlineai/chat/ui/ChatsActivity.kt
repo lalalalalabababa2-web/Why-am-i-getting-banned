@@ -141,7 +141,17 @@ class ChatsActivity : AppCompatActivity() {
             return
         }
         val current = app.chat.conversation.id
+        // under headings by when they were last written in (search results are a list of matches instead)
+        val now = System.currentTimeMillis()
+        var heading = ""
         chats.forEach { c ->
+            if (query.isBlank()) {
+                val h = ChatDates.section(c.updatedAt, now)
+                if (h != heading) {
+                    heading = h
+                    content.addView(sectionTitle(h).apply { isAccessibilityHeading = true })
+                }
+            }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -171,8 +181,9 @@ class ChatsActivity : AppCompatActivity() {
     private fun rowMenu(anchor: android.view.View, c: ChatSummary) {
         val pm = PopupMenu(this, anchor)
         pm.menu.add(0, 1, 0, "Rename")
-        pm.menu.add(0, 2, 1, "Export as Markdown")
-        pm.menu.add(0, 3, 2, "Delete")
+        pm.menu.add(0, 4, 1, "Share as text")
+        pm.menu.add(0, 2, 2, "Export as Markdown")
+        pm.menu.add(0, 3, 3, "Delete")
         pm.setOnMenuItemClickListener {
             when (it.itemId) {
                 1 -> rename(c)
@@ -182,10 +193,29 @@ class ChatsActivity : AppCompatActivity() {
                     exportOne.launch("$name.md")
                 }
                 3 -> confirmDelete(c)
+                4 -> shareAsText(c)
             }
             true
         }
         pm.show()
+    }
+
+    /** The whole chat, as Markdown, to another app on the phone (notes, messages, mail). */
+    private fun shareAsText(c: ChatSummary) {
+        if (io.isShutdown) return
+        io.execute {
+            val full = app.chats.load(c.id)?.let { ChatStore.toMarkdown(it) } ?: return@execute
+            // what one hand-over between apps can carry (about 1 MB); Export keeps the whole chat
+            val text = if (full.length > 300_000) full.substring(0, 300_000) + "\n\n(cut short here; Export saves the whole chat)" else full
+            main.post {
+                if (isFinishing) return@post
+                val send = android.content.Intent(android.content.Intent.ACTION_SEND)
+                    .setType("text/plain")
+                    .putExtra(android.content.Intent.EXTRA_SUBJECT, c.title.ifBlank { "Chat" })
+                    .putExtra(android.content.Intent.EXTRA_TEXT, text)
+                runCatching { startActivity(android.content.Intent.createChooser(send, "Share the chat")) }
+            }
+        }
     }
 
     private fun rename(c: ChatSummary) {
@@ -204,7 +234,9 @@ class ChatsActivity : AppCompatActivity() {
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
                 val title = field.text.toString().trim()
-                if (app.chat.conversation.id == c.id && !app.chat.generating) {
+                if (app.chat.conversation.id == c.id) {
+                    // the open chat: its copy in memory is the one saved from now on (a reply being
+                    // written saves it every few seconds), so the new title goes there
                     app.chat.conversation.title = title
                     app.chats.save(app.chat.conversation)
                 } else {
@@ -221,8 +253,9 @@ class ChatsActivity : AppCompatActivity() {
             .setTitle("Delete this chat?")
             .setMessage(c.title.ifBlank { "Untitled" })
             .setPositiveButton("Delete") { _, _ ->
-                app.chats.delete(c.id)
+                // first, so a reply still being written into it does not save it again
                 app.chat.forget(c.id)
+                app.chats.delete(c.id)
                 load()
             }
             .setNegativeButton("Cancel", null)
@@ -234,7 +267,7 @@ class ChatsActivity : AppCompatActivity() {
             .setTitle("Delete all chats?")
             .setMessage("This cannot be undone. Export them first if you want a copy.")
             .setPositiveButton("Delete all") { _, _ ->
-                app.chat.newChat()
+                app.chat.forgetAll()
                 app.chats.deleteAll()
                 load()
             }
@@ -265,7 +298,7 @@ class ChatsActivity : AppCompatActivity() {
                     ?: throw IllegalStateException("could not open the file")
                 "Imported ${app.chats.importJson(text)} chats"
             } catch (e: Exception) {
-                "Could not import: this does not look like an Offline AI chat export (${e.message})"
+                "Could not import: this does not look like an Nyx chat export (${e.message})"
             }
             main.post {
                 Toast.makeText(this, result, Toast.LENGTH_LONG).show()

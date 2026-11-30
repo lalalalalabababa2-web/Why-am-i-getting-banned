@@ -4,18 +4,24 @@ on:
   push:
     branches: [offline-ai]
   workflow_dispatch:
+    inputs:
+      only:
+        description: 'Leave empty for everything. "screens": only pictures of every screen, from the emulator. "images": only the picture models, on an ARM machine. "bench": only writing speed by llama.cpp version and attention path, on an ARM machine. "vision": only how fast pictures are read, on an ARM machine.'
+        required: false
+        default: ''
 
 # The same pinned actions as the Umbra browser's workflows.
 permissions:
   contents: write
 
 concurrency:
-  group: offline-ai-${{ github.ref }}
+  group: offline-ai-${{ github.ref }}-${{ inputs.only }}
   cancel-in-progress: true
 
 jobs:
   engine-tests:
     name: Engine tests (desktop, tiny random models)
+    if: inputs.only != 'screens' && inputs.only != 'images' && inputs.only != 'bench' && inputs.only != 'vision'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -48,6 +54,7 @@ jobs:
   # models. Once on an x86 runner and once on an ARM one (closer to a phone, still not a phone).
   real-models:
     name: Real models (${{ matrix.cpu }})
+    if: inputs.only != 'screens' && inputs.only != 'images' && inputs.only != 'bench' && inputs.only != 'vision'
     strategy:
       fail-fast: false
       matrix:
@@ -57,7 +64,8 @@ jobs:
           - cpu: arm64
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    # the ARM run also builds llama.cpp twice more (ggml's kernels, KleidiAI) and times both
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -66,7 +74,7 @@ jobs:
       - name: Tools
         run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
 
-      # about 15 GB of models; the x86 image carries SDKs these tests do not need
+      # about 21 GB of models; the x86 image carries SDKs these tests do not need
       - name: Disk space
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
@@ -86,6 +94,14 @@ jobs:
           get prism-ml/Bonsai-27B-gguf Bonsai-27B-Q1_0.gguf
           get mradermacher/Huihui-Qwen3.5-2B-abliterated-GGUF Huihui-Qwen3.5-2B-abliterated.Q4_K_M.gguf
           get mradermacher/Huihui-LFM2.5-1.2B-Instruct-abliterated-GGUF Huihui-LFM2.5-1.2B-Instruct-abliterated.Q4_K_M.gguf
+          # Spark-X2.6 (answers, thinking), pictures and video frames with Qwen3-VL and LFM2.5-VL, and
+          # LFM2.5-VL's DSpark block drafter (same words with and without it, and how fast)
+          get bartowski/Spark-X2.6-1.7B-GGUF Spark-X2.6-1.7B-Q4_K_M.gguf
+          get Qwen/Qwen3-VL-2B-Instruct-GGUF Qwen3VL-2B-Instruct-Q4_K_M.gguf
+          get Qwen/Qwen3-VL-2B-Instruct-GGUF mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf
+          get LiquidAI/LFM2.5-VL-3B-GGUF LFM2.5-VL-3B-Q4_K_M.gguf
+          get LiquidAI/LFM2.5-VL-3B-GGUF mmproj-LFM2.5-VL-3B-Q8_0.gguf
+          get LiquidAI/LFM2.5-VL-3B-DSpark-GGUF LFM2.5-VL-3B-DSpark-F16.gguf
           df -h . ; free -g ; nproc ; lscpu | grep -iE 'model name|flags' | cut -c1-300
 
       # Offline AI's ARM kernels for Bonsai's 1- and 2-bit weights, against plain C, with and
@@ -97,6 +113,10 @@ jobs:
           gcc -O2 -std=c11 -mcpu=native -I third_party/llama.cpp/ggml/src tools/host-test/test_kernels.c -lm -o tk-native
           gcc -O2 -std=c11 -march=armv8-a -I third_party/llama.cpp/ggml/src tools/host-test/test_kernels.c -lm -o tk-v80
           (./tk-native && ./tk-v80) 2>&1 | tee real.log
+          # the same kernels inside ggml's mul_mat (rows four at a time, 2x2 and 4x4, split row streams)
+          tools/host-test/q1q2_mulmat.sh 2>&1 | grep -v '^CMAKE' | tee -a real.log
+          # attention while writing (fa-decode.inc) against ggml's reference, and how fast
+          tools/host-test/fa_decode.sh 2>&1 | grep -v '^CMAKE' | tee -a real.log
 
       - name: Run
         env:
@@ -118,6 +138,21 @@ jobs:
           sudo systemd-run --scope -q -p MemoryMax=3G -p MemorySwapMax=0 \
             timeout 900 "$OUT/test_engine_real" "$OUT/models" third_party/llama.cpp real-models --one real-models/Bonsai-27B-Q1_0.gguf 2>&1 \
             | sed 's/^SPEED: /SPEED: [3 GB] /' | tee -a real.log || echo "  (stopped or failed: $?)" | tee -a real.log
+      # Google's 4-bit trained Gemma 4 files (all Q4_0, what the app now downloads) against the
+      # plain Q4_K_M one, each with ggml's own ARM kernels and with Arm's KleidiAI kernels.
+      - name: Gemma 4 QAT and KleidiAI
+        if: matrix.cpu == 'arm64'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          get() { curl -fsSL --retry 4 --retry-delay 10 -o "real-models/$2" "https://huggingface.co/$1/resolve/main/$2"; }
+          get unsloth/gemma-4-E2B-it-qat-GGUF gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
+          get unsloth/gemma-4-E4B-it-qat-GGUF gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf
+          get LiquidAI/LFM3-1.7B-GGUF LFM3-1.7B-QAD-Q4_0.gguf
+          tools/host-test/bench_kleidiai.sh real-models/gemma-4-E2B-it-Q4_K_M.gguf \
+            real-models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf real-models/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf \
+            real-models/LFM3-1.7B-QAD-Q4_0.gguf 2>&1 | tee -a real.log
+
       # GitHub keeps at most 10 notices a step, so the results go out as a few multi-line ones.
       - name: Results
         if: always()
@@ -169,6 +204,20 @@ jobs:
           USE_CCACHE: '1'
         run: ci/gradle.sh :app:assembleDebug :app:assembleDebugAndroidTest -PtestAbi=x86_64
 
+      # SDXS (683 MB) for the test that makes a real picture through the app's own native bridge
+      - name: Picture model for the tests (kept)
+        uses: actions/cache@v4
+        with:
+          path: test-pictures
+          key: test-pictures-sdxs-512-q8-v1
+
+      - name: Picture model for the tests
+        run: |
+          mkdir -p test-pictures
+          [ -s test-pictures/sdxs.gguf ] || curl -fsSL --retry 4 --retry-delay 10 -o test-pictures/sdxs.gguf \
+            "https://huggingface.co/concedo/sdxs-512-tinySDdistilled-GGUF/resolve/main/sdxs-512-tinySDdistilled_Q8_0.gguf"
+          ls -la test-pictures
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -193,6 +242,7 @@ jobs:
             adb shell input keyevent KEYCODE_WAKEUP || true
             adb shell wm dismiss-keyguard || true
             adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null || true
+            adb push test-pictures/sdxs.gguf /sdcard/Download/oa-sdxs.gguf > /dev/null || true
             adb logcat -c
             ./gradlew --no-daemon --console=plain :app:connectedDebugAndroidTest -PtestAbi=x86_64 || touch tests-failed
             adb logcat -d > logcat.txt
@@ -214,6 +264,7 @@ jobs:
 
   apk:
     name: Build the APK
+    if: inputs.only != 'screens' && inputs.only != 'images' && inputs.only != 'bench' && inputs.only != 'vision'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -251,6 +302,11 @@ jobs:
       - name: Compile the Kotlin code
         run: ci/gradle.sh :app:compileReleaseKotlin
 
+      # web search (WebSearch.kt is plain Java and org.json): result pages parsed, pages read, passages
+      # picked, with the Kotlin compiler of the Gradle distribution just used
+      - name: Web search
+        run: tools/host-test/web_search.sh
+
       - name: Build the APK (llama.cpp for ARM included)
         env:
           USE_CCACHE: '1'
@@ -265,12 +321,23 @@ jobs:
           ls -la OfflineAI.apk
           echo "--- native libraries"
           unzip -l OfflineAI.apk 'lib/*' | awk '{print $1, $4}'
-          for lib in libofflineai.so libllama.so libllama-common.so libggml.so libggml-base.so libc++_shared.so; do
+          for lib in libofflineai.so libllama.so libllama-common.so libggml.so libggml-base.so libggml-rpc.so libc++_shared.so; do
             unzip -l OfflineAI.apk "lib/arm64-v8a/$lib" > /dev/null || { echo "::error::$lib is missing from the APK"; exit 1; }
           done
           n=$(unzip -l OfflineAI.apk 'lib/arm64-v8a/libggml-cpu-*' | grep -c 'libggml-cpu-')
           echo "CPU variants: $n"
           [ "$n" -ge 1 ] || { echo "::error::no ggml CPU backend in the APK"; exit 1; }
+          # R8: the names the native engine calls stay, the app's own are renamed
+          unzip -p OfflineAI.apk 'classes*.dex' | strings > dex-strings.txt
+          for name in 'Lapp/offlineai/chat/engine/NativeEngine;' nativeChat nativeLoad nativeServe nativeGenerate \
+                      'Lapp/offlineai/chat/engine/ChatListener;' onPromptProgress onUpdate onMedia \
+                      'Lapp/offlineai/chat/engine/LoadListener;' onWarmup 'Lapp/offlineai/chat/engine/PictureListener;' onPreview; do
+            grep -qF -- "$name" dex-strings.txt || { echo "::error::R8 renamed or removed $name, which the native engine calls"; exit 1; }
+          done
+          for name in 'Lapp/offlineai/chat/data/DataCrypto;' 'Lapp/offlineai/chat/ChatController;' 'Lapp/offlineai/chat/pool/PoolWire;'; do
+            if grep -qF -- "$name" dex-strings.txt; then echo "::error::$name kept its name: the code is not renamed"; exit 1; fi
+          done
+          echo "R8: engine bridge kept, the rest renamed"
           BT=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
           "$ANDROID_HOME/build-tools/$BT/apksigner" verify --print-certs OfflineAI.apk
           "$ANDROID_HOME/build-tools/$BT/aapt2" dump badging OfflineAI.apk | head -5
@@ -281,6 +348,14 @@ jobs:
           path: OfflineAI.apk
           if-no-files-found: error
           retention-days: 30
+
+      # R8's mapping, to read the stack traces of crash reports from this build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: OfflineAI-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          retention-days: 90
 
   # Only a build whose on-device tests passed becomes the download, and only from this branch: a
   # run started by hand on another branch tests and builds it (the APK is in its artifacts) but
@@ -314,3 +389,309 @@ jobs:
           EOF
           gh release delete offline-ai-latest --cleanup-tag --yes 2>/dev/null || true
           gh release create offline-ai-latest OfflineAI.apk OfflineAI-source.zip --target "$GITHUB_SHA" --title "Offline AI $VERSION" --notes-file notes.md --latest=false
+
+  # A run started by hand on any other branch: its APK as a pre-release with a fixed link, so a
+  # build can be tried on a phone before it reaches offline-ai (and before its on-device tests end):
+  # https://github.com/<owner>/<repo>/releases/download/offline-ai-preview/OfflineAI.apk
+  preview:
+    name: Preview download
+    needs: [apk]
+    if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/offline-ai'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: OfflineAI-apk
+
+      - name: Publish the preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<NOTES
+          A preview of Nyx (Offline AI), built from ${GITHUB_SHA::7} on the \`${GITHUB_REF_NAME}\` branch (run ${GITHUB_RUN_NUMBER}). Published as soon as it was built, before its on-device tests finished: the tested build is the one at offline-ai-latest.
+
+          Install: open OfflineAI.apk on the phone and allow installs from your browser when Android asks. It installs over the other builds and keeps your models and chats.
+          NOTES
+          # The file in the release is replaced in place (never deleted first), so a failed
+          # publish leaves the previous build downloadable instead of a dead link. GitHub's API
+          # sometimes refuses a call for a moment: each step is tried a few times.
+          R=(--repo "$GITHUB_REPOSITORY")
+          try() { for i in 1 2 3 4; do "$@" && return 0; echo "attempt $i failed, retrying"; sleep $((15 * i)); done; return 1; }
+          if gh release view offline-ai-preview "${R[@]}" > /dev/null 2>&1; then
+            try gh release upload offline-ai-preview OfflineAI.apk --clobber "${R[@]}"
+            try gh release edit offline-ai-preview --title "Nyx preview (run ${GITHUB_RUN_NUMBER})" --notes-file notes.md "${R[@]}"
+          else
+            try gh release create offline-ai-preview OfflineAI.apk --target "$GITHUB_SHA" "${R[@]}" \
+              --title "Nyx preview (run ${GITHUB_RUN_NUMBER})" --notes-file notes.md --prerelease --latest=false
+          fi
+
+  # Pictures of every screen, dark and light, from the emulator: for looking at the interface after
+  # changing it. Started by hand with only=screens; builds only what the emulator needs and runs
+  # only ScreenshotTest.
+  screens:
+    name: Screenshots (Android 14 emulator)
+    if: inputs.only == 'screens'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          submodules: true
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Android NDK and CMake
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "ndk;29.0.13113456" "cmake;3.31.6" > /dev/null
+          sudo apt-get update -q && sudo apt-get install -y -q ccache ninja-build
+
+      - name: Restore the compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-x86-${{ hashFiles('.gitmodules', 'app/src/main/cpp/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-x86-${{ hashFiles('.gitmodules', 'app/src/main/cpp/CMakeLists.txt') }}-
+            ccache-x86-
+
+      # The tiny random models the screens load, made by llama.cpp's own tool (kept between runs).
+      - name: Test models (kept)
+        id: models
+        uses: actions/cache@v4
+        with:
+          path: app/src/androidTest/assets
+          key: test-models-${{ hashFiles('.gitmodules', 'tools/host-test/models.sh') }}
+      - name: Test models
+        if: steps.models.outputs.cache-hit != 'true'
+        run: |
+          tools/host-test/models.sh
+          mkdir -p app/src/androidTest/assets
+          cp build/host-test/models/qwen35-dense.gguf app/src/androidTest/assets/test-qwen35.gguf
+          cp build/host-test/models/llama-dense.gguf app/src/androidTest/assets/test-llama.gguf
+
+      - name: Build for the emulator
+        env:
+          USE_CCACHE: '1'
+        run: ci/gradle.sh :app:assembleDebug :app:assembleDebugAndroidTest -PtestAbi=x86_64
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Take the pictures
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          ram-size: 4096M
+          cores: 3
+          disable-animations: true
+          emulator-boot-timeout: 900
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
+          script: |
+            adb shell settings put system screen_off_timeout 1800000 || true
+            adb shell svc power stayon true || true
+            adb shell input keyevent KEYCODE_WAKEUP || true
+            adb shell wm dismiss-keyguard || true
+            adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null || true
+            adb logcat -c
+            ./gradlew --no-daemon --console=plain :app:connectedDebugAndroidTest -PtestAbi=x86_64 -Pandroid.testInstrumentationRunnerArguments.class=app.offlineai.chat.ScreenshotTest -Pandroid.testInstrumentationRunnerArguments.shots=1 || touch tests-failed
+            adb pull /sdcard/Download/oa-shots shots || true
+            adb logcat -d > logcat.txt
+
+      - name: Report
+        if: always()
+        run: |
+          ls -la shots 2>/dev/null | head -80 || echo "no pictures"
+          python3 ci/device_report.py
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: screens
+          path: |
+            shots
+            logcat.txt
+            app/build/outputs/androidTest-results
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The picture maker (stable-diffusion.cpp on llama.cpp's ggml, as in the app) with the real
+  # picture models, on an ARM machine: how long each takes, and the pictures to look at.
+  images:
+    name: Picture models (arm64)
+    if: inputs.only == 'images'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          submodules: true
+
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build python3-pil time
+
+      - name: Build
+        run: |
+          cmake -S tools/image-test -B build/image-test -G Ninja -DCMAKE_BUILD_TYPE=Release > configure.log 2>&1 || { tail -50 configure.log; exit 1; }
+          cmake --build build/image-test --target sdtest > build.log 2>&1 || { grep -E "error" build.log | head -60; exit 1; }
+
+      - name: Models
+        run: |
+          mkdir -p m && cd m
+          get() { curl -fsSL --retry 4 --retry-delay 10 -o "$1" "https://huggingface.co/$2/resolve/main/$3"; ls -la "$1"; }
+          get sdxs.gguf concedo/sdxs-512-tinySDdistilled-GGUF sdxs-512-tinySDdistilled_Q8_0.gguf
+          get turbo.gguf Green-Sky/SD-Turbo-GGUF sd_turbo-f16-q8_0.gguf
+          get lcm.gguf stduhpf/dreamshaper-8LCM-im-GGUF-sdcpp dreamshaper_8LCM-iq4_nl.gguf
+          get dmd2.gguf mrfatso/DMD2-dreamshaper-v1-5-GGUF DMD2-dreamshaper-v1-5-q4_0.gguf
+          get taesd.safetensors madebyollin/taesd diffusion_pytorch_model.safetensors
+
+      - name: Make pictures
+        run: |
+          mkdir -p pictures
+          T=build/image-test/sdtest
+          P="a photograph of an orange tabby cat sitting on a windowsill, soft morning light"
+          for spec in "sdxs 1 euler_a -" "turbo 2 euler_a tae" "lcm 4 lcm tae" "dmd2 4 lcm tae"; do
+            set -- $spec
+            D=""; [ "$4" = tae ] && D=m/taesd.safetensors
+            echo "== $1, 4 threads"
+            $T m/$1.gguf "$P" pictures/$1.ppm 512 512 $2 1 42 4 $3 $D 2>&1 | grep -E "generated|failed" || true
+          done
+
+      # The newer models in parts (FLUX.2 klein 4B, Z-Image Turbo): a diffusion model, the Qwen3 4B
+      # text encoder they share, and a decoder each. Time and peak memory for each picture as the app
+      # makes it, decoded in tiles (as when memory is short), and as it was before
+      # third_party/patches/sd/0002 (plain weights, the prompt padded to 512 tokens).
+      - name: Make pictures (FLUX.2 klein, Z-Image)
+        continue-on-error: true
+        run: |
+          cd m
+          get() { curl -fsSL --retry 4 --retry-delay 10 -o "$1" "https://huggingface.co/$2/resolve/main/$3"; ls -la "$1"; }
+          get klein.gguf leejet/FLUX.2-klein-4B-GGUF flux-2-klein-4b-Q4_0.gguf
+          get zimage.gguf leejet/Z-Image-Turbo-GGUF z_image_turbo-Q4_0.gguf
+          get qwen3-4b.gguf unsloth/Qwen3-4B-GGUF Qwen3-4B-Q4_K_M.gguf
+          get flux2-vae.safetensors Comfy-Org/Flux-2-Klein-4B split_files/vae/flux2-vae.safetensors
+          get flux1-vae.safetensors Comfy-Org/Z-Image-Turbo split_files/vae/ae.safetensors
+          cd ..
+          T=build/image-test/sdtest
+          P="a photograph of an orange tabby cat sitting on a windowsill, soft morning light, a handwritten sign that says HELLO"
+          run() {  # name steps vae size tag [VAR=value ...]
+            local name=$1 steps=$2 vae=$3 size=$4 tag=$5; shift 5
+            echo "== $name at $size, 4 threads, $tag"
+            env "$@" /usr/bin/time -f "  peak memory %M KB" $T m/$name.gguf "$P" pictures/$name-$size-$tag.ppm $size $size $steps 1 42 4 euler "" "" \
+              m/qwen3-4b.gguf m/$vae.safetensors 2>&1 | grep -E "loaded|repacked|generated|failed|peak memory" || true
+          }
+          run klein 4 flux2-vae 512 app
+          run klein 4 flux2-vae 512 app-tiled SDTEST_TILED=1
+          run klein 4 flux2-vae 512 before SD_CPU_REPACK=0 SD_KLEIN_PAD=512
+          run zimage 8 flux1-vae 512 app
+          run klein 4 flux2-vae 768 app
+
+      - name: Pictures to PNG
+        if: always()
+        run: |
+          python3 -c "
+          import glob
+          from PIL import Image
+          for f in glob.glob('pictures/*.ppm'): Image.open(f).save(f[:-4] + '.png')
+          "
+          rm -f pictures/*.ppm
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: pictures
+          path: |
+            pictures
+            build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Writing speed with long conversations, llama.cpp as the app has it against the version before
+  # the last update, each attention path (flash attention on/off, 16/8-bit conversation memory).
+  bench:
+    name: Engine speed by version (arm64)
+    if: inputs.only == 'bench'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          submodules: true
+
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+
+      - name: Models
+        run: |
+          mkdir -p real-models && cd real-models
+          get() { curl -fsSL --retry 4 --retry-delay 10 -o "$2" "https://huggingface.co/$1/resolve/main/$2"; ls -la "$2"; }
+          get unsloth/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf
+          get unsloth/gemma-4-E2B-it-qat-GGUF gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
+          nproc ; lscpu | grep -iE 'model name|flags' | cut -c1-300
+
+      - name: Run
+        run: |
+          set -o pipefail
+          tools/host-test/fa_decode.sh 2>&1 | grep -v '^CMAKE' | tee real.log
+          tools/host-test/bench_versions.sh 23f7aabc16c72f6f707dba227251c35d7bd1ed96 \
+            real-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf real-models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf 2>&1 | tee -a real.log
+
+      - name: Results
+        if: always()
+        run: python3 ci/real_report.py real.log arm64
+
+  # How fast real projectors read a large picture (the app's "Detailed" and "Normal"), plain and
+  # with the weights in the CPU's repacked layout. Started by hand with only=vision.
+  vision:
+    name: Picture reading speed (arm64)
+    if: inputs.only == 'vision'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          submodules: true
+
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+
+      - name: Models
+        run: |
+          mkdir -p real-models && cd real-models
+          get() { curl -fsSL --retry 4 --retry-delay 10 -o "${3:-$2}" "https://huggingface.co/$1/resolve/main/$2"; ls -la "${3:-$2}"; }
+          get prism-ml/Ternary-Bonsai-2-9B-gguf Ternary-Bonsai-2-9B-Q2_0.gguf
+          get prism-ml/Ternary-Bonsai-2-9B-gguf Ternary-Bonsai-2-9B-mmproj-Q8_0.gguf
+          get unsloth/gemma-4-E2B-it-qat-GGUF gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf
+          get unsloth/gemma-4-E2B-it-qat-GGUF mmproj-F16.gguf
+          get unsloth/Qwen3.5-0.8B-MTP-GGUF Qwen3.5-0.8B-Q4_K_M.gguf
+          get unsloth/Qwen3.5-0.8B-MTP-GGUF mmproj-F16.gguf mmproj-Qwen3.5-0.8B-F16.gguf
+          get LiquidAI/LFM2.5-VL-1.6B-GGUF LFM2.5-VL-1.6B-Q4_K_M.gguf
+          get LiquidAI/LFM2.5-VL-1.6B-GGUF mmproj-LFM2.5-VL-1.6b-Q8_0.gguf
+          nproc ; lscpu | grep -iE 'model name|flags' | cut -c1-300
+
+      - name: Run
+        env:
+          REAL_MODELS: ${{ github.workspace }}/real-models
+        run: |
+          set -o pipefail
+          # the attention kernel alone, against ggml's reference and its tiled path (fa-prefill.inc)
+          FA_ONLY_PREFILL=1 tools/host-test/fa_decode.sh 2>&1 | grep -v '^CMAKE' | tee real.log
+          tools/host-test/vision.sh 2>&1 | grep -v '^CMAKE' | tee -a real.log
+
+      - name: Results
+        if: always()
+        run: python3 ci/real_report.py real.log arm64

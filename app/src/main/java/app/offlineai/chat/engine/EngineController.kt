@@ -17,6 +17,8 @@ data class ModelInfo(
     val nParams: Long,
     val nCtxTrain: Int,
     val nCtx: Int,
+    /** The context asked for: more than [nCtx] when that much did not fit in this phone's memory. */
+    val nCtxAsked: Int = 0,
     val nThreads: Int,
     val supportsThinking: Boolean,
     val hasTemplate: Boolean,
@@ -28,6 +30,9 @@ data class ModelInfo(
     val vision: Boolean,
     val audio: Boolean,
     val computeBytes: Long,
+    /** The model's layers, and how many of them are on other phones. */
+    val nLayer: Int = 0,
+    val nRemoteLayers: Int = 0,
 ) {
     companion object {
         fun parse(json: String): ModelInfo {
@@ -40,6 +45,7 @@ data class ModelInfo(
                 nParams = j.optLong("n_params"),
                 nCtxTrain = j.optInt("n_ctx_train"),
                 nCtx = j.optInt("n_ctx"),
+                nCtxAsked = j.optInt("n_ctx_asked"),
                 nThreads = j.optInt("n_threads"),
                 supportsThinking = j.optBoolean("supports_thinking"),
                 hasTemplate = j.optBoolean("has_template"),
@@ -50,6 +56,8 @@ data class ModelInfo(
                 vision = j.optBoolean("vision"),
                 audio = j.optBoolean("audio"),
                 computeBytes = j.optLong("compute_bytes"),
+                nLayer = j.optInt("n_layer"),
+                nRemoteLayers = j.optInt("n_remote_layers"),
             )
         }
     }
@@ -72,8 +80,15 @@ data class LoadConfig(
     val imageMaxTokens: Int = 0,
     /** Full sliding-window cache (drafting and cheap rollbacks) or a compact one (less memory). */
     val swaFull: Boolean = true,
+    /** Parts of the model on other phones (Phones working together); empty: all of it here. */
+    val rpc: List<app.offlineai.chat.pool.RpcPart> = emptyList(),
+    /**
+     * Bytes the conversation memory and working space may take; the engine shortens the context
+     * to what fits (0: as asked). Decided from the free memory at load, so not part of the shape.
+     */
+    val memBudget: Long = 0,
 ) {
-    fun sameShape(o: LoadConfig) = copy(nThreads = 0) == o.copy(nThreads = 0)
+    fun sameShape(o: LoadConfig) = copy(nThreads = 0, memBudget = 0) == o.copy(nThreads = 0, memBudget = 0)
 
     fun toJson(): JSONObject = JSONObject()
         .put("n_ctx", nCtx)
@@ -88,6 +103,10 @@ data class LoadConfig(
         .put("mmproj", mmprojPath)
         .put("image_max_tokens", imageMaxTokens)
         .put("swa_full", swaFull)
+        .put("mem_budget", memBudget)
+        .put("rpc", org.json.JSONArray().apply {
+            rpc.forEach { put(JSONObject().put("endpoint", it.endpoint).put("share", it.share.toDouble())) }
+        })
 }
 
 data class LoadedModel(
@@ -98,7 +117,10 @@ data class LoadedModel(
     val info: ModelInfo,
     val loadMs: Long,
 ) {
-    val nCtx: Int get() = config.nCtx
+    /** The context it was loaded with: shorter than the setting when that did not fit. */
+    val nCtx: Int get() = info.nCtx.takeIf { it > 0 } ?: config.nCtx
+    /** The context was shortened to fit this phone's memory. */
+    val ctxFitted: Boolean get() = info.nCtx in 1 until config.nCtx
 }
 
 /** The outcome of one reply. */
@@ -123,6 +145,10 @@ data class ChatOutcome(
     val tMediaMs: Double = 0.0,
     /** Pages read back from storage during the turn: many means the model did not fit in free memory. */
     val nMajflt: Long = 0,
+    /** Separate answers a team reply was written from (0: not a team reply). */
+    val team: Int = 0,
+    /** Part of the model was on another phone, and that phone went away: the model has to load again. */
+    val lostPhone: Boolean = false,
 ) {
     companion object {
         fun parse(json: String): ChatOutcome {
@@ -148,10 +174,15 @@ data class ChatOutcome(
                 nMedia = s.optInt("n_media"),
                 tMediaMs = s.optDouble("t_media_ms", 0.0),
                 nMajflt = s.optLong("n_majflt"),
+                team = s.optInt("team"),
+                lostPhone = j.optBoolean("lost_phone"),
             )
         }
 
         fun failure(message: String) = ChatOutcome(false, "", "", message, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, "error")
+
+        /** Stopped before the engine started on it. */
+        fun stoppedEarly() = ChatOutcome(true, "", "", "", 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, "stopped")
     }
 }
 
@@ -187,6 +218,14 @@ class EngineController {
     private val cancelLoad = AtomicBoolean(false)
     /** The conversation to read ahead next, until the engine thread picks it up. */
     private val aheadRequest = AtomicReference<ByteArray?>(null)
+    /**
+     * Stop was pressed for the reply that is waiting or being written. The engine forgets a stop
+     * that comes before it starts on a reply (a reply can wait about a second behind a read-ahead
+     * step), so this one is kept until the reply ends and given to the engine again.
+     */
+    private val replyStopped = AtomicBoolean(false)
+    /** A reply is queued and the engine has not started on it. */
+    private val replyWaiting = AtomicBoolean(false)
 
     @Volatile var phase: Phase = Phase.IDLE
         private set
@@ -258,6 +297,15 @@ class EngineController {
         runCatching { NativeEngine.nativeAllowReadAhead(false) }
     }
 
+    /** A load is about to start (the app is asking the other phones first): the screens say so already. */
+    fun preparing(key: String, displayName: String) {
+        loadingName = displayName
+        loadingKey = key
+        loadProgress = 0f
+        if (phase == Phase.IDLE || phase == Phase.READY) phase = Phase.LOADING
+        announce()
+    }
+
     /** Loads a model, replacing the current one. [onDone] gets null on success or the reason it failed. */
     fun load(key: String, displayName: String, path: String, config: LoadConfig, onDone: ((String?) -> Unit)? = null) {
         endReadAhead()
@@ -317,6 +365,37 @@ class EngineController {
         cancelLoad.set(true)
     }
 
+    /** The second model of a team, loaded next to the model; null when there is none. */
+    data class Partner(val key: String, val displayName: String)
+
+    @Volatile
+    var partner: Partner? = null
+        private set
+
+    /** Loads [path] as the team partner, in place of any other. [onDone] gets null on success or the reason it failed. */
+    fun loadPartner(key: String, displayName: String, path: String, config: LoadConfig, onDone: ((String?) -> Unit)? = null) {
+        queue.put {
+            NativeEngine.nativeUnloadPartner()
+            partner = null
+            val err = NativeEngine.nativeLoadPartner(
+                path.toByteArray(Charsets.UTF_8), config.toJson().toString().toByteArray(Charsets.UTF_8),
+            )?.toString(Charsets.UTF_8)
+            if (err == null) partner = Partner(key, displayName)
+            announce()
+            if (onDone != null) main.post { onDone(err) }
+        }
+    }
+
+    fun unloadPartner() {
+        queue.put {
+            if (partner != null) {
+                NativeEngine.nativeUnloadPartner()
+                partner = null
+                announce()
+            }
+        }
+    }
+
     fun unload() {
         endReadAhead()
         if (phase == Phase.BUSY) NativeEngine.nativeStop()
@@ -341,12 +420,12 @@ class EngineController {
         queue.put { if (loaded != null) NativeEngine.nativeReleaseMedia() }
     }
 
-    /** Threads for the next step; takes effect between tokens, even in the middle of a reply. */
     /** Gentle mode while another app is in front (see [NativeEngine.nativeSetBackground]). */
     fun setBackground(on: Boolean, threads: Int) {
         runCatching { NativeEngine.nativeSetBackground(on, threads) }
     }
 
+    /** Threads for the next step; takes effect between tokens, even in the middle of a reply. */
     fun setThreads(n: Int) {
         if (n > 0) NativeEngine.nativeSetThreads(n)
     }
@@ -398,10 +477,13 @@ class EngineController {
         // a read-ahead in progress finishes the step it is on (about a second, and what it read is
         // what this reply needs first), then the reply takes over
         endReadAhead()
+        replyStopped.set(false)
+        replyWaiting.set(true)
         phase = Phase.BUSY
         announce()
         val bytes = request.toString().toByteArray(Charsets.UTF_8)
         queue.put {
+            replyWaiting.set(false)
             val model = loaded
             if (model == null) {
                 phase = Phase.IDLE
@@ -409,36 +491,63 @@ class EngineController {
                 main.post { listener.onDone(ChatOutcome.failure("No model is loaded.")) }
                 return@put
             }
+            if (replyStopped.get()) {
+                // stopped while it waited: nothing to write
+                phase = Phase.READY
+                announce()
+                main.post { listener.onDone(ChatOutcome.stoppedEarly()) }
+                return@put
+            }
             phase = Phase.BUSY
             activityLog?.invoke("writing:${model.key}")
-            val result = NativeEngine.nativeChat(bytes, object : ChatListener {
-                override fun onPromptProgress(done: Int, total: Int) {
-                    main.post { listener.onPromptProgress(done, total) }
-                }
+            // whatever happens below, the reply ends: a chat left waiting for it could never send again
+            var outcome: ChatOutcome? = null
+            try {
+                val result = NativeEngine.nativeChat(bytes, object : ChatListener {
+                    /** A stop pressed in the moment between the check above and the engine starting. */
+                    private fun keepStopped() {
+                        if (replyStopped.get()) NativeEngine.nativeStop()
+                    }
 
-                override fun onUpdate(reasoning: ByteArray, content: ByteArray, generated: Int) {
-                    val r = reasoning.toString(Charsets.UTF_8)
-                    val c = content.toString(Charsets.UTF_8)
-                    main.post { listener.onUpdate(r, c, generated) }
-                }
+                    override fun onPromptProgress(done: Int, total: Int) {
+                        keepStopped()
+                        main.post { listener.onPromptProgress(done, total) }
+                    }
 
-                override fun onMedia(index: Int, total: Int) {
-                    main.post { listener.onMedia(index, total) }
+                    override fun onUpdate(reasoning: ByteArray, content: ByteArray, generated: Int) {
+                        keepStopped()
+                        val r = reasoning.toString(Charsets.UTF_8)
+                        val c = content.toString(Charsets.UTF_8)
+                        main.post { listener.onUpdate(r, c, generated) }
+                    }
+
+                    override fun onMedia(index: Int, total: Int) {
+                        keepStopped()
+                        main.post { listener.onMedia(index, total) }
+                    }
+                })
+                outcome = try {
+                    ChatOutcome.parse(result.toString(Charsets.UTF_8))
+                } catch (e: Exception) {
+                    ChatOutcome.failure("The engine returned something unreadable.")
                 }
-            })
-            activityLog?.invoke("ready:${model.key}")
-            val outcome = try {
-                ChatOutcome.parse(result.toString(Charsets.UTF_8))
-            } catch (e: Exception) {
-                ChatOutcome.failure("The engine returned something unreadable.")
+            } finally {
+                activityLog?.invoke("ready:${model.key}")
+                phase = if (loaded != null) Phase.READY else Phase.IDLE
+                announce()
+                val done = outcome ?: ChatOutcome.failure("Something went wrong in the app while writing this reply.")
+                main.post { listener.onDone(done) }
             }
-            phase = if (loaded != null) Phase.READY else Phase.IDLE
-            announce()
-            main.post { listener.onDone(outcome) }
         }
     }
 
+    /**
+     * Stops the reply (or speed test) in progress. A reply still waiting is dropped when its turn
+     * comes, and what the engine is doing meanwhile (reading ahead) finishes its step instead of
+     * being cut off: a step cut short loses a hybrid model's whole memory of the conversation.
+     */
     fun stop() {
-        NativeEngine.nativeStop()
+        replyStopped.set(true)
+        if (!replyWaiting.get()) NativeEngine.nativeStop()
     }
 }

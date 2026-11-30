@@ -1,12 +1,12 @@
 package app.offlineai.chat.ui
 
+import app.offlineai.chat.data.MemoryStore
 import android.content.Context
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.DiffUtil
@@ -14,6 +14,7 @@ import androidx.recyclerview.widget.RecyclerView
 import app.offlineai.chat.App
 import app.offlineai.chat.R
 import app.offlineai.chat.data.ChatMessage
+import app.offlineai.chat.data.Gemini
 
 /**
  * The messages of the open conversation. Changes are applied precisely: a reply that grows is
@@ -24,6 +25,32 @@ class MessageAdapter(
     private val app: App,
     private val actions: Actions,
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+
+    /** Keeps [text] in Memory, after a chance to shorten it to what matters. */
+    private fun remember(context: android.content.Context, text: String) {
+        val field = android.widget.EditText(context).apply {
+            setText(text.trim().replace(Regex("\\s+"), " ").take(MemoryStore.MAX_CHARS))
+            setTextColor(Palette.text)
+            textSize = 15f * Palette.fontScale
+            background = rounded(Palette.surface2, context.dp(14).toFloat(), context.dp(1), Palette.border)
+            setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+            maxLines = 6
+        }
+        val box = android.widget.LinearLayout(context).apply {
+            setPadding(context.dp(20), context.dp(8), context.dp(20), 0)
+            addView(field, lp(MATCH, WRAP))
+        }
+        androidx.appcompat.app.AlertDialog.Builder(context)
+            .setTitle("Remember this")
+            .setMessage("Shorten it to what matters. Nyx keeps it in mind in every chat; Settings, Memory lists it.")
+            .setView(box)
+            .setPositiveButton("Remember") { _, _ ->
+                val ok = app.memory.add(field.text.toString())
+                android.widget.Toast.makeText(context, if (ok) "Remembered." else "Already remembered, or empty.", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
 
     interface Actions {
         fun editLast(text: String)
@@ -55,7 +82,7 @@ class MessageAdapter(
     override fun getItemId(position: Int): Long = ids.getOrPut(messages[position].id) { nextId++ }
 
     private fun fingerprint(m: ChatMessage) =
-        "${m.content.length}|${m.content.hashCode()}|${m.reasoning.length}|${m.stats}|${m.error}|${app.chat.streaming === m}|${m.attachments.size}"
+        "${m.content.length}|${m.content.hashCode()}|${m.reasoning.length}|${m.stats}|${m.error}|${app.chat.streaming === m}|${m.attachments.size}|${m.shown}/${m.versions.size}|${m.sources.size}|${m.webError.length}|${m.webRead}"
 
     /** Shows the conversation as it is now, changing only what changed. */
     fun submit() {
@@ -71,8 +98,17 @@ class MessageAdapter(
         diff.dispatchUpdatesTo(this)
     }
 
+    /** Messages already on screen once: only ones that come after arrive with motion. */
+    private val arrived = HashSet<String>()
+
+    private fun arrive(view: View, m: ChatMessage) {
+        if (arrived.add(m.id)) Motion.enter(view)
+    }
+
     /** A different conversation: everything is new. */
     fun reset() {
+        arrived.clear()
+        messages.forEach { arrived.add(it.id) }
         shown = messages.map { it.id to fingerprint(it) }
         notifyDataSetChanged()
     }
@@ -82,7 +118,14 @@ class MessageAdapter(
         val i = messages.indexOfFirst { it === app.chat.streaming }
         if (i >= 0) {
             notifyItemChanged(i, PAYLOAD_STREAM)
-            shown = messages.map { it.id to fingerprint(it) }
+            // only the reply being written changed: the others keep their fingerprints (all of them
+            // were worked out again for every few words before, a long chat's every message)
+            val m = messages[i]
+            shown = if (shown.size == messages.size && shown.getOrNull(i)?.first == m.id) {
+                shown.toMutableList().also { it[i] = m.id to fingerprint(m) }
+            } else {
+                messages.map { it.id to fingerprint(it) }
+            }
         }
     }
 
@@ -95,6 +138,7 @@ class MessageAdapter(
             is UserHolder -> holder.bind(m, position == messages.indexOfLast { it.role == "user" })
             is ReplyHolder -> holder.bind(m, position == messages.size - 1)
         }
+        arrive(holder.itemView, m)
     }
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>) {
@@ -109,11 +153,23 @@ class MessageAdapter(
             gravity = Gravity.END
         }
         private val bubble = ctx.text().apply {
-            background = rounded(Palette.surface3, ctx.dp(18).toFloat())
-            setPadding(ctx.dp(14), ctx.dp(10), ctx.dp(14), ctx.dp(10))
+            val r = ctx.dp(22).toFloat()
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(androidx.core.graphics.ColorUtils.blendARGB(Palette.surface2, Palette.accent, if (Palette.dark) 0.22f else 0.14f))
+                cornerRadii = floatArrayOf(r, r, r, r, ctx.dp(6).toFloat(), ctx.dp(6).toFloat(), r, r)
+            }
+            setPadding(ctx.dp(16), ctx.dp(11), ctx.dp(16), ctx.dp(11))
             maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.82).toInt()
         }
         private var mediaShown: List<app.offlineai.chat.data.Attachment>? = null
+        // the pages a web search for this message found (tap one to open it), or why it found none
+        private val web = ctx.text("", 12f, Palette.text3).apply {
+            gravity = Gravity.END
+            setPadding(ctx.dp(4), ctx.dp(6), ctx.dp(4), 0)
+            movementMethod = android.text.method.LinkMovementMethod.getInstance()
+            highlightColor = 0
+            visibility = View.GONE
+        }
 
         init {
             row.orientation = LinearLayout.VERTICAL
@@ -122,6 +178,41 @@ class MessageAdapter(
             row.setPadding(ctx.dp(48), ctx.dp(12), ctx.dp(14), ctx.dp(4))
             row.addView(media, lp(WRAP, WRAP).apply { gravity = Gravity.END })
             row.addView(bubble, lp(WRAP, WRAP).apply { gravity = Gravity.END })
+            row.addView(web, lp(WRAP, WRAP).apply { gravity = Gravity.END })
+        }
+
+        private fun bindWeb(m: ChatMessage) {
+            val ctx = itemView.context
+            when {
+                m.sources.isNotEmpty() -> {
+                    val sb = android.text.SpannableStringBuilder(
+                        if (m.webRead > 0) "Read ${m.webRead} website${if (m.webRead == 1) "" else "s"}, used: " else "Searched the web: ")
+                    m.sources.forEachIndexed { i, src ->
+                        if (i > 0) sb.append("  ")
+                        val start = sb.length
+                        sb.append("[${i + 1}] ${src.domain}")
+                        sb.setSpan(object : android.text.style.ClickableSpan() {
+                            override fun onClick(widget: View) {
+                                runCatching {
+                                    ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(src.url)))
+                                }.onFailure { android.widget.Toast.makeText(ctx, "No app here can open web pages.", android.widget.Toast.LENGTH_SHORT).show() }
+                            }
+
+                            override fun updateDrawState(ds: android.text.TextPaint) {
+                                ds.color = Palette.accent
+                                ds.isUnderlineText = false
+                            }
+                        }, start, sb.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    web.text = sb
+                    web.visibility = View.VISIBLE
+                }
+                m.webError.isNotEmpty() -> {
+                    web.text = "Not searched: ${m.webError}"
+                    web.visibility = View.VISIBLE
+                }
+                else -> web.visibility = View.GONE
+            }
         }
 
         fun bind(m: ChatMessage, isLastUser: Boolean) {
@@ -145,22 +236,22 @@ class MessageAdapter(
             }
             bubble.visibility = if (m.content.isBlank()) View.GONE else View.VISIBLE
             bubble.text = m.content
+            bindWeb(m)
             val menu = View.OnClickListener { v ->
-                val pm = PopupMenu(v.context, v)
-                pm.menu.add(0, 1, 0, "Copy")
-                pm.menu.add(0, 4, 1, "Select text")
-                if (isLastUser && !app.chat.generating) pm.menu.add(0, 2, 2, "Edit and send again")
-                if (!app.chat.generating) pm.menu.add(0, 3, 3, "Delete")
-                pm.setOnMenuItemClickListener {
-                    when (it.itemId) {
-                        1 -> v.context.copyText("message", m.content)
-                        2 -> app.chat.takeBackLast()?.let(actions::editLast)
-                        3 -> app.chat.delete(m)
-                        4 -> actions.selectText(m.content)
+                val act = v.context as? android.app.Activity ?: return@OnClickListener
+                val sheet = Sheet(act)
+                    .item("Copy", R.drawable.ic_copy) { v.context.copyText("message", m.content) }
+                    .item("Select text") { actions.selectText(m.content) }
+                if (m.content.isNotBlank()) {
+                    sheet.item("Remember this", R.drawable.ic_spark, "Nyx keeps it in mind in every chat (Settings, Memory)") {
+                        remember(v.context, m.content)
                     }
-                    true
                 }
-                pm.show()
+                if (isLastUser && !app.chat.generating) {
+                    sheet.item("Edit and send again", R.drawable.ic_refresh) { app.chat.takeBackLast()?.let(actions::editLast) }
+                }
+                if (!app.chat.generating) sheet.item("Delete", R.drawable.ic_close, danger = true) { app.chat.delete(m) }
+                sheet.show()
             }
             bubble.setOnClickListener(menu)
             bubble.setOnLongClickListener { menu.onClick(it); true }
@@ -178,11 +269,29 @@ class MessageAdapter(
         private val thinkWrap = LinearLayout(ctx)
         private val content = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         private val waiting = ctx.text("", 14f, Palette.text3)
+        private val dots = TypingDots(ctx)
         private val errorText = ctx.text("", 14f, Palette.danger)
-        private val stats = ctx.text("", 12f, Palette.text3)
+        private val stats = ctx.text("", 12f, Palette.text3).apply {
+            // one line; a tap shows all of it
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setOnClickListener { maxLines = if (maxLines == 1) 8 else 1 }
+        }
+        /** What went wrong or was left out (slow from memory, context full…): on its own line, in full. */
+        private val note = ctx.text("", 12f, Palette.caution)
         private val copy = ctx.iconButton(R.drawable.ic_copy, "Copy reply", Palette.text3) {}
         private val again = ctx.iconButton(R.drawable.ic_refresh, "Write again", Palette.text3) {}
+        /** A reply cut off by its length limit (or stopped): carry on from where it stopped. */
+        private val cont = ctx.pill("Continue") { app.chat.continueLast() }.apply {
+            minHeight = ctx.dp(32)
+            setPadding(ctx.dp(14), ctx.dp(4), ctx.dp(14), ctx.dp(4))
+        }
         private val more = ctx.iconButton(R.drawable.ic_more, "More", Palette.text3) {}
+        /** The versions Write again kept of the last reply: earlier, "2/3", later. */
+        private val prevVersion = ctx.iconButton(R.drawable.ic_back, "Earlier version of this reply", Palette.text3) {}
+        private val versionLabel = ctx.text("", 12f, Palette.text3)
+        private val nextVersion = ctx.iconButton(R.drawable.ic_chevron_right, "Later version of this reply", Palette.text3) {}
+        private val versionsBar = LinearLayout(ctx)
         private val footer = LinearLayout(ctx)
         private var message: ChatMessage? = null
         private var thinkingShown = ""
@@ -207,6 +316,7 @@ class MessageAdapter(
             thinkWrap.addView(thinkBody, lp(0, WRAP, 1f).apply { marginStart = ctx.dp(10) })
             col.addView(thinkWrap, lp(MATCH, WRAP).apply { setMargins(ctx.dp(8), ctx.dp(2), 0, ctx.dp(8)) })
 
+            col.addView(dots, lp(ctx.dp(44), ctx.dp(24)))
             col.addView(waiting)
             col.addView(content, lp(MATCH, WRAP))
             col.addView(errorText)
@@ -214,10 +324,18 @@ class MessageAdapter(
             footer.orientation = LinearLayout.HORIZONTAL
             footer.gravity = Gravity.CENTER_VERTICAL
             footer.addView(stats, lp(0, WRAP, 1f))
+            versionsBar.orientation = LinearLayout.HORIZONTAL
+            versionsBar.gravity = Gravity.CENTER_VERTICAL
+            versionsBar.addView(prevVersion, lp(ctx.dp(32), ctx.dp(36)))
+            versionsBar.addView(versionLabel)
+            versionsBar.addView(nextVersion, lp(ctx.dp(32), ctx.dp(36)))
+            footer.addView(versionsBar, lp(WRAP, WRAP))
             footer.addView(copy, lp(ctx.dp(36), ctx.dp(36)))
             footer.addView(again, lp(ctx.dp(36), ctx.dp(36)))
             footer.addView(more, lp(ctx.dp(36), ctx.dp(36)))
             col.addView(footer, lp(MATCH, WRAP).apply { topMargin = ctx.dp(2) })
+            col.addView(note, lp(MATCH, WRAP).apply { topMargin = ctx.dp(2) })
+            col.addView(cont, lp(WRAP, WRAP).apply { topMargin = ctx.dp(6) })
 
             content.setOnLongClickListener { showMenu(it); true }
         }
@@ -238,22 +356,52 @@ class MessageAdapter(
 
         private fun showMenu(v: View) {
             val m = message ?: return
-            val pm = PopupMenu(v.context, v)
-            pm.menu.add(0, 1, 0, "Copy")
-            pm.menu.add(0, 2, 1, "Select text")
-            if (!app.chat.generating) pm.menu.add(0, 3, 2, "Delete")
-            pm.setOnMenuItemClickListener {
-                when (it.itemId) {
-                    1 -> v.context.copyText("reply", m.content)
-                    2 -> actions.selectText(m.content)
-                    3 -> app.chat.delete(m)
+            val act = v.context as? android.app.Activity ?: return
+            val sheet = Sheet(act)
+                .item("Copy", R.drawable.ic_copy) { v.context.copyText("reply", m.content) }
+                .item("Select text") { actions.selectText(m.content) }
+            val readable = !m.error && m.content.isNotBlank() && app.chat.streaming !== m
+            if (readable) {
+                sheet.item("Remember this", R.drawable.ic_spark, "Nyx keeps it in mind in every chat (Settings, Memory)") {
+                    remember(v.context, m.content)
                 }
-                true
+                sheet.item("Translate or rewrite", R.drawable.ic_translate, "Tools: translate, humanize, summarize, fix") {
+                    v.context.startActivity(android.content.Intent(v.context, ToolsActivity::class.java)
+                        .putExtra(ToolsActivity.EXTRA_TEXT, m.content))
+                }
+                sheet.item(if (ReadAloud.isReading(m.id)) "Stop reading" else "Read aloud", R.drawable.ic_audio) {
+                    if (ReadAloud.isReading(m.id)) ReadAloud.stop() else ReadAloud.read(v.context, m.id, m.content)
+                }
+                sheet.item("Share", R.drawable.ic_arrow_down, "To another app on this phone") {
+                    val send = android.content.Intent(android.content.Intent.ACTION_SEND)
+                        .setType("text/plain")
+                        .putExtra(android.content.Intent.EXTRA_TEXT, m.content)
+                    runCatching { v.context.startActivity(android.content.Intent.createChooser(send, "Share the reply")) }
+                }
             }
-            pm.show()
+            if (app.chat.canAskGemini(m) && !app.settings.offlineOnly) {
+                val ready = app.geminiReady
+                sheet.item("Ask Gemini", R.drawable.ic_spark,
+                    if (ready) "${Gemini.label(app.settings.geminiModel)} writes this reply again, online (the chat goes to Google)"
+                    else "Google's Gemini, free with your own key: set it up in Settings, Gemini") {
+                    if (ready) app.chat.askGemini()
+                    else v.context.startActivity(android.content.Intent(v.context, SettingsActivity::class.java))
+                }
+            }
+            if (!app.chat.generating) {
+                sheet.item("Delete", R.drawable.ic_close, danger = true) {
+                    if (ReadAloud.isReading(m.id)) ReadAloud.stop()
+                    app.chat.delete(m)
+                }
+            }
+            sheet.show()
         }
 
         fun bind(m: ChatMessage, isLast: Boolean) {
+            // the pages a web search for the message before it found, for its [1], [2] (Markdown.CitationSpan)
+            val msgs = app.chat.conversation.messages
+            val at = msgs.indexOf(m)
+            itemView.setTag(R.id.tag_sources, if (at > 0) msgs.subList(0, at).lastOrNull { it.role == "user" }?.sources ?: emptyList<Any>() else emptyList<Any>())
             if (message !== m) {
                 // a different message in this view: start its text views from scratch
                 message = m
@@ -279,11 +427,17 @@ class MessageAdapter(
             val open = thinkingOpen[m.id] ?: (app.settings.expandThinking || (streaming && m.content.isBlank()))
             thinkWrap.visibility = if (hasThinking && open) View.VISIBLE else View.GONE
             if (hasThinking) {
-                thinkLabel.text = if (streaming && m.content.isBlank()) "Thinking…" else "Thoughts"
+                thinkLabel.text = when {
+                    m.team > 0 && streaming && m.content.isBlank() -> "Working it out together…"
+                    m.team > 0 -> "How they worked it out"
+                    streaming && m.content.isBlank() -> "Thinking…"
+                    else -> "Thoughts"
+                }
                 chevron.setImageDrawable(ContextCompat.getDrawable(ctx, if (open) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right)
                     ?.mutate()?.apply { setTint(Palette.text3) })
                 if (open) {
-                    val r = m.reasoning
+                    // raw while it streams (each update only appends); readable maths once it is done
+                    val r = if (streaming) m.reasoning else MathText.pretty(m.reasoning)
                     val e = thinkBody.editableText
                     if (e != null && r != thinkingShown) {
                         if (r.startsWith(thinkingShown) && thinkingShown.isNotEmpty()) e.append(r, thinkingShown.length, r.length)
@@ -309,26 +463,47 @@ class MessageAdapter(
             }
 
             if (streaming && m.content.isBlank() && !hasThinking) {
-                waiting.visibility = View.VISIBLE
                 val c = app.chat
-                waiting.text = if (c.promptTotal > 0 && c.promptDone < c.promptTotal) {
-                    "Reading… ${c.promptDone * 100 / c.promptTotal}%${c.promptEtaLabel()}"
-                } else {
-                    "…"
-                }
+                val web = c.webStatus
+                val reading = web != null || (c.promptTotal > 0 && c.promptDone < c.promptTotal)
+                waiting.visibility = if (reading) View.VISIBLE else View.GONE
+                dots.visibility = if (reading) View.GONE else View.VISIBLE
+                if (web != null) waiting.text = web
+                else if (reading) waiting.text = "Reading… ${c.promptDone * 100 / c.promptTotal}%${c.promptEtaLabel()}"
             } else {
                 waiting.visibility = View.GONE
+                dots.visibility = View.GONE
             }
 
             if (streaming) {
                 footer.visibility = View.GONE
+                cont.visibility = View.GONE
+                note.visibility = View.GONE
             } else {
                 footer.visibility = View.VISIBLE
-                stats.text = if (m.error) "" else m.stats
+                // which model wrote it, so a chat that changed models says who said what; what
+                // needs attention goes on its own line below
+                val parts = if (m.error) emptyList() else listOf(m.model).filter { it.isNotBlank() } + m.stats.split(" · ").filter { it.isNotBlank() }
+                val warn = parts.filter { isWarning(it) }.map { warningText(it) }
+                stats.text = parts.filterNot { isWarning(it) }.joinToString(" · ")
+                stats.maxLines = 1
+                note.text = warn.joinToString("\n")
+                note.visibility = if (warn.isEmpty()) View.GONE else View.VISIBLE
                 copy.visibility = if (m.error || m.content.isBlank()) View.GONE else View.VISIBLE
                 copy.setOnClickListener { ctx.copyText("reply", m.content) }
-                again.visibility = if (isLast && !app.chat.generating && app.engine.loaded != null) View.VISIBLE else View.GONE
+                val writer = app.engine.loaded != null || (app.settings.geminiAlways && app.geminiReady)
+                again.visibility = if (isLast && !m.greeting && !app.chat.generating && writer) View.VISIBLE else View.GONE
                 again.setOnClickListener { app.chat.regenerate() }
+                cont.visibility = if (isLast && app.chat.canContinue(m)) View.VISIBLE else View.GONE
+                val many = isLast && m.versions.size > 1 && !app.chat.generating
+                versionsBar.visibility = if (many) View.VISIBLE else View.GONE
+                if (many) {
+                    versionLabel.text = "${m.shown + 1}/${m.versions.size}"
+                    prevVersion.alpha = if (m.shown > 0) 1f else 0.3f
+                    nextVersion.alpha = if (m.shown < m.versions.size - 1) 1f else 0.3f
+                    prevVersion.setOnClickListener { app.chat.flipVersion(m, -1) }
+                    nextVersion.setOnClickListener { app.chat.flipVersion(m, +1) }
+                }
                 more.setOnClickListener { showMenu(it) }
             }
         }
@@ -351,4 +526,17 @@ class MessageAdapter(
     companion object {
         const val PAYLOAD_STREAM = "stream"
     }
+}
+
+
+/** Parts of a reply's stats line that need the reader's attention. */
+private fun isWarning(part: String): Boolean =
+    part.startsWith("slow because") || part.startsWith("slow:") || part.endsWith("left out to fit") || part == "context full" ||
+        part.endsWith(": written on the phone")
+
+private fun warningText(part: String): String = when {
+    // replies saved before the wording changed
+    part.startsWith("slow because") -> "Slow: the model did not fit in free memory. Close other apps, lower the context size in Settings, or pick a smaller model"
+    part == "context full" -> "Stopped: the conversation filled the context. Start a new chat or raise the context size"
+    else -> part.replaceFirstChar { it.uppercase() }
 }

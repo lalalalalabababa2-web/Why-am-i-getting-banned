@@ -1,0 +1,121 @@
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 6197f01c..c50a2447 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -31,6 +31,11 @@ namespace fs = std::filesystem;
+ // macro for nicer error messages on server crash
+ #define RPC_STATUS_ASSERT(x) if (!(x)) GGML_ABORT("Remote RPC server crashed or returned malformed response")
+ 
++// Nyx: a remote device that goes away (a phone that leaves the Wi-Fi) is counted here instead of
++// ending the app; the engine reads the count around every step (see ggml_backend_rpc_lost_count)
++static std::atomic<uint32_t> g_rpc_lost{0};
++static uint32_t ggml_backend_rpc_lost_count(void) { return g_rpc_lost.load(); }
++
+ // all RPC structures must be packed
+ #pragma pack(push, 1)
+ // ggml_tensor is serialized into rpc_tensor
+@@ -657,6 +662,9 @@ public:
+ 
+     bool start(const std::string & endpoint);
+     void work();
++    // Nyx: the connection is gone; from then on commands complete at once with zeroed answers
++    void fail(const char * why);
++    std::atomic_bool failed{false};
+ 
+     bool get_send_tensor_hash() const { return flags & RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH; }
+ 
+@@ -770,6 +778,13 @@ void rpc_dispatcher::busy_spin_release() {
+     GGML_ASSERT(previous > 0);
+ }
+ 
++void rpc_dispatcher::fail(const char * why) {
++    if (!failed.exchange(true)) {
++        g_rpc_lost.fetch_add(1);
++        LOG_ERROR("RPC connection lost: %s\n", why);
++    }
++}
++
+ bool rpc_dispatcher::start(const std::string & endpoint) {
+     std::string host;
+     int port;
+@@ -817,12 +832,20 @@ void rpc_dispatcher::work() {
+                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
+             const bool trace = rpc_log_debug_level() >= 3;
+             const auto t0 = std::chrono::steady_clock::now();
+-            if (msg_ptr->output) {
+-                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
+-                RPC_STATUS_ASSERT(status);
+-            } else {
+-                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+-                RPC_STATUS_ASSERT(status);
++            bool status = false;
++            if (!failed) {
++                if (msg_ptr->output) {
++                    status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
++                } else {
++                    status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
++                }
++            }
++            if (!status) {
++                // Nyx: the other side is gone: answer with zeros from now on instead of aborting
++                fail(rpc_cmd_name(msg_ptr->cmd));
++                if (msg_ptr->output) {
++                    memset(msg_ptr->output, 0, msg_ptr->output_size);
++                }
+             }
+             if (trace) {
+                 const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
+@@ -878,7 +901,11 @@ static void * ggml_backend_rpc_buffer_get_base(ggml_backend_buffer_t buffer) {
+         return ctx->base_ptr;
+     }
+     LOG_DBG2("[%s] remote_ptr: 0x%" PRIx64 "\n", __func__, ctx->remote_ptr);
+-    const auto response = ctx->dispatcher->call<RPC_CMD_BUFFER_GET_BASE>({ ctx->remote_ptr });
++    auto response = ctx->dispatcher->call<RPC_CMD_BUFFER_GET_BASE>({ ctx->remote_ptr });
++    if (response.base_ptr == 0) {
++        // Nyx: lost connection; ggml asserts on a null base, and nothing is sent any more anyway
++        response.base_ptr = 0x10000;
++    }
+     ctx->base_ptr = reinterpret_cast<void *>(response.base_ptr);
+     return ctx->base_ptr;
+ }
+@@ -1113,7 +1140,7 @@ static ggml_backend_buffer_t ggml_backend_rpc_buffer_type_alloc_buffer(ggml_back
+ static size_t get_alignment(const std::shared_ptr<rpc_dispatcher> & dispatcher, uint32_t device) {
+     const auto response = dispatcher->call<RPC_CMD_GET_ALIGNMENT>({ device });
+     LOG_DBG2("[%s] device: %u, alignment: %s\n", __func__, device, rpc_log_format_size(response.alignment).c_str());
+-    return response.alignment;
++    return response.alignment != 0 ? response.alignment : 64;  // Nyx: 0 after a lost connection
+ }
+ 
+ static size_t ggml_backend_rpc_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+@@ -1124,7 +1151,7 @@ static size_t ggml_backend_rpc_buffer_type_get_alignment(ggml_backend_buffer_typ
+ static size_t get_max_size(const std::shared_ptr<rpc_dispatcher> & dispatcher, uint32_t device) {
+     const auto response = dispatcher->call<RPC_CMD_GET_MAX_SIZE>({ device });
+     LOG_DBG2("[%s] device: %u, max_size: %s\n", __func__, device, rpc_log_format_size(response.max_size).c_str());
+-    return response.max_size;
++    return response.max_size != 0 ? response.max_size : SIZE_MAX;  // Nyx: 0 after a lost connection
+ }
+ 
+ static size_t ggml_backend_rpc_get_max_size(ggml_backend_buffer_type_t buft) {
+@@ -1345,6 +1372,9 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph)
+ 
+ static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
++    if (rpc_ctx->dispatcher->failed) {
++        return GGML_STATUS_FAILED;  // Nyx: the remote device is gone
++    }
+     rpc_ctx->dispatcher->graph_compute(rpc_ctx->device, cgraph);
+     return GGML_STATUS_SUCCESS;
+ }
+@@ -3099,6 +3129,12 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
+     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
+         return (void *)ggml_backend_rpc_start_server;
+     }
++    if (std::strcmp(name, "ggml_backend_rpc_lost_count") == 0) {
++        return (void *)ggml_backend_rpc_lost_count;
++    }
++    if (std::strcmp(name, "ggml_backend_rpc_get_device_memory") == 0) {
++        return (void *)ggml_backend_rpc_get_device_memory;
++    }
+     if (std::strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_rpc_comm_init;
+     }

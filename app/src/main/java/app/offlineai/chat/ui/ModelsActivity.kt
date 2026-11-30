@@ -15,13 +15,16 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import app.offlineai.chat.App
+import app.offlineai.chat.R
 import app.offlineai.chat.data.Catalog
 import app.offlineai.chat.data.CatalogModel
 import app.offlineai.chat.data.DownloadState
 import app.offlineai.chat.data.ExtraFile
 import app.offlineai.chat.data.LocalModel
 import app.offlineai.chat.data.ModelStore
+import app.offlineai.chat.data.PictureCatalog
 import app.offlineai.chat.engine.EngineController
 import java.io.File
 
@@ -34,6 +37,12 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
     private var importing: Pair<String, Int>? = null  // file name, percent
     private var importRow: TextView? = null
     private var knownLocal = emptySet<String>()
+    private lateinit var search: EditText
+    private lateinit var noMatch: TextView
+
+    /** A group of rows and the title and note above it, hidden together when a search leaves none. */
+    private class Section(val header: List<View>, val rows: List<Row>)
+    private val sections = mutableListOf<Section>()
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -55,6 +64,27 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             setBackgroundColor(Palette.bg)
         }
         root.addView(topBar("Models"), lp(MATCH, WRAP))
+        search = EditText(this).apply {
+            hint = "Search models"
+            isSingleLine = true
+            setHintTextColor(Palette.text3)
+            setTextColor(Palette.text)
+            textSize = 15f * Palette.fontScale
+            isSingleLine = true
+            background = rounded(Palette.surface2, dp(20).toFloat(), dp(1), Palette.border)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(
+                ContextCompat.getDrawable(context, R.drawable.ic_search)
+                    ?.mutate()?.apply { setTint(Palette.text3) }, null, null, null,
+            )
+            compoundDrawablePadding = dp(8)
+            setPaddingRelative(dp(12), dp(9), dp(14), dp(9))
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) = applyFilter()
+            })
+        }
+        root.addView(search, lp(MATCH, WRAP).apply { setMargins(dp(16), dp(4), dp(16), dp(8)) })
         val scroll = ScrollView(this)
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -91,47 +121,96 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
     private fun build() {
         content.removeAllViews()
         rows.clear()
+        sections.clear()
         importRow = null
         content.addView(info)
+        noMatch = text("No model matches that.", 14f, Palette.text2).apply {
+            setPadding(dp(20), dp(16), dp(20), dp(8))
+            visibility = View.GONE
+        }
+        content.addView(noMatch)
+
+        // the models that make pictures live on the Pictures screen; they are found from here too
+        content.addView(sectionTitle("Picture models"))
+        val here = PictureCatalog.models.count { java.io.File(app.models.dir, it.key).isFile }
+        content.addView(card().apply {
+            addView(text("Make pictures from words", 17f, bold = true))
+            addView(text(
+                "New: FLUX.2 klein 4B and Z-Image Turbo, which follow long prompts and can write words into the " +
+                    "picture. Also DreamShaper XL Turbo and RealVisXL Lightning (SDXL, 2.8 GB), Realistic Vision 6, " +
+                    "SD-Turbo, SDXS 512 (683 MB, about 8 s a picture) and more. They run here on the phone, like the " +
+                    "chat models, and carry on in the background." +
+                    if (here > 0) " $here on this phone." else "",
+                14f, Palette.text2,
+            ).apply { setPadding(0, dp(4), 0, dp(12)) })
+            addView(pill(if (here > 0) "Open Pictures" else "Choose a picture model", primary = true) {
+                startActivity(android.content.Intent(this@ModelsActivity, PicturesActivity::class.java))
+            }, lp(WRAP, WRAP))
+        })
 
         // the catalog, grouped by what you would pick it for
         val byId = Catalog.models.associateBy { it.id }
+        val placed = mutableSetOf<String>()
         fun group(title: String, note: String?, ids: List<String>) {
             val ms = ids.mapNotNull { byId[it] }
+            placed += ids
             if (ms.isEmpty()) return
-            content.addView(sectionTitle(title))
-            if (note != null) content.addView(text(note, 13f, Palette.text2).apply { setPadding(dp(20), 0, dp(20), dp(6)) })
-            ms.forEach { m -> addRow(Row(m.file, m, m.name, m.maker, m.blurb)) }
+            val header = mutableListOf<View>(sectionTitle(title))
+            if (note != null) header += text(note, 13f, Palette.text2).apply { setPadding(dp(20), 0, dp(20), dp(6)) }
+            header.forEach { content.addView(it) }
+            sections += Section(header, ms.map { m -> Row(m.file, m, m.name, m.maker, m.blurb).also { addRow(it) } })
         }
-        group("Best for this phone", null, listOf("gemma4-e4b", "qwen35-4b", "bonsai2-9b", "gemma4-e2b"))
+        group("Best for this phone", null, listOf("gemma4-e4b", "nemotron35-bolt-e4b", "qwen35-4b", "bonsai2-9b", "gemma4-e2b"))
+        group("New: Spark-X2.6",
+            "iFlytek's on-device models from October 2026, made for agent-style work: planning, tools, long instructions " +
+                "and code. They think before answering.",
+            listOf("spark-x26-4b", "spark-x26-1.7b"))
+        group("Pictures and video",
+            "From 2B to 8B. They look at photos, screenshots and documents, and at videos as a few frames with their " +
+                "times. Add picture support on a model's row once it is here.",
+            listOf("lfm3-vl-2b", "qwen3vl-2b", "lfm25-vl-3b", "qwen3vl-4b", "qwen3vl-8b"))
+        group("Translate and rewrite",
+            "Made for one job each. Tools (on the chat screen's menu) uses them when they are on the phone, and any " +
+                "chat model otherwise.",
+            listOf("index-translate-2b", "humanizer-12b"))
         group("Small and fast", "Under 2 GB. Quick replies, light on memory and battery; they know less.",
-            listOf("qwen35-2b", "lfm25-vl-1.6b", "lfm25-1.2b", "llama32-1b", "qwen35-0.8b", "gemma3-270m"))
+            listOf("lfm3-1.7b", "qwen35-2b", "lfm25-vl-1.6b", "lfm25-1.2b", "llama32-1b", "qwen35-0.8b", "gemma3-270m"))
         group("More 3-4B models", null, listOf("llama32-3b", "ministral3-3b", "granite41-3b", "phi4-mini"))
         group("Community", "Qwen3.5 4B tuned by people outside Alibaba.",
             listOf("qwopus35-4b-v3", "qwopus35-4b-coder", "qwen38-4b", "teichai-qwen35-4b", "adi-qwen35-4b-glm"))
         group("Uncensored (abliterated)",
             "Community copies of the models above with their refusals removed. They answer what the originals decline; " +
                 "what they say is up to you to judge.",
-            listOf("abl-gemma4-e4b", "abl-qwen35-4b", "abl-gemma4-e2b", "abl-qwen35-2b", "abl-llama32-3b", "abl-lfm25-1.2b",
-                "abl-qwen35-9b"))
+            listOf("abl-gemma4-e4b", "abl-qwen35-4b", "abl-spark-x26-4b", "abl-gemma4-e2b", "abl-qwen35-2b", "abl-llama32-3b",
+                "abl-lfm3-1.7b", "abl-lfm25-1.2b", "abl-qwen35-9b", "abl-qwen3vl-8b"))
         group("Bigger models",
             "8B to 27B, squeezed to 1-3 bits. Smarter on hard questions, but they need almost all of an 8 GB phone's " +
                 "free memory and write more slowly. Close other apps before loading one.",
-            listOf("lfm25-8b-a1b", "qwen35-9b-iq3", "qwen35-9b-q3km", "gemma4-12b", "bonsai-27b"))
+            listOf("ornith15-9b", "lfm25-8b-a1b", "qwen35-9b-iq3", "qwen35-9b-q3km", "gemma4-12b", "bonsai-27b"))
+        group("For two or more phones",
+            "Too big for one phone: they run across your phones on the same Wi-Fi, each holding part of the model " +
+                "(Settings, Phones together). Every word waits for the Wi-Fi, so they write slowly, but they know far more.",
+            listOf("bonsai2-27b", "qwen35-27b", "gemma4-31b", "gemma4-26b-a4b", "qwen35-35b-a3b"))
         // anything in the catalog not placed above still shows
-        val placed = setOf("gemma4-e4b", "qwen35-4b", "bonsai2-9b", "gemma4-e2b", "qwen35-2b", "lfm25-vl-1.6b", "lfm25-1.2b",
-            "llama32-1b", "qwen35-0.8b", "gemma3-270m", "llama32-3b", "ministral3-3b", "granite41-3b", "phi4-mini",
-            "qwopus35-4b-v3", "qwopus35-4b-coder", "qwen38-4b", "teichai-qwen35-4b", "adi-qwen35-4b-glm", "lfm25-8b-a1b",
-            "qwen35-9b-iq3", "qwen35-9b-q3km", "gemma4-12b", "bonsai-27b", "abl-gemma4-e4b", "abl-qwen35-4b", "abl-gemma4-e2b",
-            "abl-qwen35-2b", "abl-llama32-3b", "abl-lfm25-1.2b", "abl-qwen35-9b")
         group("Other", null, Catalog.models.map { it.id }.filter { it !in placed })
 
         val local = app.models.local()
         knownLocal = local.map { it.file.name }.toSet()
-        val others = local.filter { it.catalog == null }
+        val others = local.filter { it.catalog == null || it.legacy }
         if (others.isNotEmpty() || importing != null) {
-            content.addView(sectionTitle("Your files"))
-            others.forEach { f -> addRow(Row(f.file.name, null, f.displayName, "Added by you", null)) }
+            val header = sectionTitle("Your files")
+            content.addView(header)
+            sections += Section(listOf(header), others.map { f ->
+                val c = f.catalog
+                if (f.legacy && c != null) {
+                    Row(f.file.name, null, f.displayName, c.maker,
+                        "An older, heavier copy of ${c.name}. The ${c.name} above needs ${ModelStore.formatBytes(c.residentBytes)} " +
+                            "of memory instead of ${ModelStore.formatBytes(f.memBytes)} and writes faster: download it, then delete this one.",
+                    ).also { addRow(it) }
+                } else {
+                    Row(f.file.name, null, f.displayName, "Added by you", null).also { addRow(it) }
+                }
+            })
         }
         importing?.let { (name, pct) ->
             importRow = text("Copying $name… $pct%", 14f, Palette.text2).apply { setPadding(dp(20), dp(8), dp(20), dp(8)) }
@@ -151,7 +230,28 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             12f, Palette.text3,
         ).apply { setPadding(0, dp(12), 0, 0) }, lp(MATCH, WRAP))
         content.addView(add, lp(MATCH, WRAP))
+        applyFilter()
         refresh()
+    }
+
+    /** Shows the rows whose name, maker, description or abilities hold every word searched for. */
+    private fun applyFilter() {
+        if (!::noMatch.isInitialized) return
+        val words = search.text.toString().lowercase().split(' ').filter { it.isNotBlank() }
+        var shown = 0
+        for (sec in sections) {
+            var any = false
+            for (r in sec.rows) {
+                val show = words.all { it in r.searchText }
+                r.view.visibility = if (show) View.VISIBLE else View.GONE
+                if (show) {
+                    any = true
+                    shown++
+                }
+            }
+            sec.header.forEach { it.visibility = if (any) View.VISIBLE else View.GONE }
+        }
+        noMatch.visibility = if (words.isNotEmpty() && shown == 0) View.VISIBLE else View.GONE
     }
 
     private fun addRow(r: Row) {
@@ -165,17 +265,19 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
         } catch (e: Exception) {
             emptyMap()
         }
-        val localNow = app.models.local().map { it.file.name }.toSet()
-        if (localNow != knownLocal) {
+        // the folder is listed once per refresh (every second), not once for every row
+        val local = app.models.local().associateBy { it.file.name }
+        if (local.keys != knownLocal) {
             build()
             return
         }
         val free = app.models.freeBytes()
+        val freeRam = app.availableRam()
         info.text = "Models are kept in this app's own folder and never leave the phone. " +
             (if (free >= 0) "${ModelStore.formatBytes(free)} of storage free. " else "") +
-            "Memory: ${ModelStore.formatBytes(app.availableRam())} free of ${ModelStore.formatBytes(app.totalRam)}." +
+            "Memory: ${ModelStore.formatBytes(freeRam)} free of ${ModelStore.formatBytes(app.totalRam)}." +
             (if (app.settings.offlineOnly) "\nOffline only is on (Settings), so downloads are off." else "")
-        rows.forEach { it.update(downloads) }
+        rows.forEach { it.update(downloads, local, freeRam) }
         importing?.let { (name, pct) -> importRow?.text = "Copying $name… $pct%" }
     }
 
@@ -187,6 +289,20 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
         blurb: String?,
     ) {
         val view = card()
+        private val abilities = buildList {
+            val c = catalog
+            if (c != null) {
+                if (c.thinks) add("Thinks")
+                if (c.pictures != null) add("Pictures & video")
+                if (c.hears) add("Sound")
+                if (c.mtp || c.drafter != null) add("Drafting")
+                if (c.uncensored) add("Uncensored")
+                if (c.large) add("Big")
+            }
+        }
+        /** What a search looks through, in lower case. */
+        val searchText = listOf(title, tag, blurb ?: "", fileName, catalog?.family?.name ?: "", abilities.joinToString(" "))
+            .joinToString(" ").lowercase()
         private val status = text("", 13f, Palette.text2)
         private val extra = text("", 12f, Palette.text3)
         private val bar = ProgressBar(this@ModelsActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -194,8 +310,14 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             progressTintList = android.content.res.ColorStateList.valueOf(Palette.accent)
             progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Palette.surface3)
         }
-        private val actions = LinearLayout(this@ModelsActivity).apply { orientation = LinearLayout.HORIZONTAL }
+        // the row's buttons, going on to the next line when they do not fit side by side
+        private val actions = FlowLayout(this@ModelsActivity)
         private var actionsKey = ""
+
+        // download speed: bytes per millisecond, smoothed over the last few refreshes
+        private var lastDone = -1L
+        private var lastAt = 0L
+        private var rate = 0.0
 
         init {
             val head = LinearLayout(this@ModelsActivity).apply { orientation = LinearLayout.HORIZONTAL }
@@ -207,11 +329,15 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                 setPadding(0, dp(2), 0, 0)
             })
             if (blurb != null) view.addView(text(blurb, 14f, Palette.text2).apply { setPadding(0, dp(8), 0, 0) })
-            val can = mutableListOf<String>()
-            if (catalog?.pictures != null) can += if (catalog?.hears == true) "pictures and sound" else "pictures"
-            if (catalog?.mtp == true || catalog?.drafter != null) can += "drafting test (Settings)"
-            if (can.isNotEmpty()) {
-                view.addView(text("Can do: " + can.joinToString(" · "), 12f, Palette.text3).apply { setPadding(0, dp(6), 0, 0) })
+            if (abilities.isNotEmpty()) {
+                val chips = FlowLayout(this@ModelsActivity, 6)
+                for (a in abilities) {
+                    chips.addView(text(a, 11f, if (a == "Uncensored" || a == "Big") Palette.text2 else Palette.accent, bold = true).apply {
+                        background = rounded(Palette.surface2, dp(10).toFloat(), dp(1), Palette.border)
+                        setPadding(dp(8), dp(2), dp(8), dp(2))
+                    })
+                }
+                view.addView(chips, lp(MATCH, WRAP).apply { topMargin = dp(8) })
             }
             view.addView(bar, lp(MATCH, dp(4)).apply { topMargin = dp(10) })
             view.addView(status, lp(MATCH, WRAP).apply { topMargin = dp(6) })
@@ -250,10 +376,10 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             return lines.joinToString("\n") to keyParts.joinToString(",")
         }
 
-        fun update(downloads: Map<String, DownloadState>) {
+        fun update(downloads: Map<String, DownloadState>, localByName: Map<String, LocalModel>, freeRam: Long) {
             val d = downloads[fileName]
             val e = app.engine
-            val local = app.models.find(fileName)
+            val local = localByName[fileName]
             val loadedNow = e.loaded
             val isLoaded = loadedNow?.key == fileName
             val isLoading = e.isLoading && e.loadingKey == fileName
@@ -267,7 +393,8 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                     key = "loaded"
                     val i = loadedNow.info
                     status.setTextColor(Palette.positive)
-                    status.text = "In use · ${i.desc.ifBlank { i.arch }} · ${i.nCtx} context · " +
+                    status.text = "In use · ${i.desc.ifBlank { i.arch }} · ${i.nCtx} context" +
+                        (if (loadedNow.ctxFitted) " (fit to memory)" else "") + " · " +
                         (if (loadedNow.config.lowMemory) "low-memory mode" else "fast mode")
                 }
                 isLoading -> {
@@ -307,7 +434,25 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                             else -> "Paused"
                         }
                         DownloadManager.STATUS_PENDING -> "Starting…"
-                        else -> "Downloading ${ModelStore.formatBytes(d.done)} of ${if (total > 0) ModelStore.formatBytes(total) else "?"}"
+                        else -> {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (lastDone in 0..d.done && now - lastAt >= 500) {
+                                val recent = (d.done - lastDone).toDouble() / (now - lastAt)
+                                rate = if (rate <= 0.0) recent else rate * 0.7 + recent * 0.3
+                            }
+                            if (lastDone < 0 || now - lastAt >= 500) {
+                                lastDone = d.done
+                                lastAt = now
+                            }
+                            val speed = if (rate > 0.0) " · ${ModelStore.formatBytes((rate * 1000).toLong())}/s" else ""
+                            val left = if (rate > 0.0 && total > d.done) " · ${timeLeft(((total - d.done) / rate / 1000).toLong())} left" else ""
+                            "Downloading ${ModelStore.formatBytes(d.done)} of ${if (total > 0) ModelStore.formatBytes(total) else "?"}$speed$left"
+                        }
+                    }
+                    if (d.status != DownloadManager.STATUS_RUNNING) {
+                        // paused or starting: the next speed is measured afresh
+                        lastDone = -1L
+                        rate = 0.0
                     }
                 }
                 else -> {
@@ -315,6 +460,19 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                     if (failure != null) {
                         status.setTextColor(Palette.danger)
                         status.text = failure
+                    } else if (catalog != null) {
+                        // whether it would fit before it is downloaded, from the memory free right now
+                        val need = app.estimatedRam(catalog)
+                        val fits = need <= freeRam
+                        val shared = app.phonesFreeRam()
+                        val fitsShared = !fits && shared > 0 && need <= freeRam + shared
+                        status.setTextColor(if (fits || fitsShared) Palette.text2 else Palette.caution)
+                        status.text = "Not downloaded · needs about ${ModelStore.formatBytes(need)} of memory, " + when {
+                            fits -> "fits in what is free now"
+                            fitsShared -> "fits with your other phones (Phones together)"
+                            catalog.phones > 1 -> "needs ${catalog.phones - 1} more phone${if (catalog.phones > 2) "s" else ""} on the same Wi-Fi (Settings, Phones together)"
+                            else -> "more than is free now (close other apps first)"
+                        }
                     } else {
                         status.text = "Not downloaded"
                     }
@@ -327,13 +485,8 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             if (fullKey != actionsKey) {
                 actionsKey = fullKey
                 actions.removeAllViews()
-                val row1 = LinearLayout(this@ModelsActivity).apply { orientation = LinearLayout.HORIZONTAL }
-                val row2 = LinearLayout(this@ModelsActivity).apply { orientation = LinearLayout.HORIZONTAL }
-                actions.orientation = LinearLayout.VERTICAL
-                actions.addView(row1)
-                actions.addView(row2, lp(WRAP, WRAP).apply { topMargin = dp(8) })
-                fun add(v: View, second: Boolean = false) =
-                    (if (second) row2 else row1).addView(v, lp(WRAP, WRAP).apply { marginEnd = dp(8) })
+                @Suppress("UNUSED_PARAMETER")
+                fun add(v: View, second: Boolean = false) = actions.addView(v)
                 when (key) {
                     "loaded" -> add(pill("Unload") { app.engine.unload() })
                     "loading" -> add(pill("Cancel") { app.engine.cancelLoading() })
@@ -347,7 +500,7 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                 // picture support and the drafter, once the model itself is here
                 val c = catalog
                 if (c != null && (key == "local" || key == "loaded")) {
-                    val lm = app.models.find(fileName)
+                    val lm = local
                     val pics = c.pictures
                     if (pics != null && lm != null) {
                         val k = app.models.companionKey(fileName, "mmproj")
@@ -366,9 +519,15 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                         }, true)
                     }
                 }
-                row2.visibility = if (row2.childCount > 0) View.VISIBLE else View.GONE
             }
         }
+    }
+
+    /** "about 40 s", "12 min", "1 h 5 min". */
+    private fun timeLeft(seconds: Long): String = when {
+        seconds < 60 -> "under a minute"
+        seconds < 3600 -> "${(seconds + 30) / 60} min"
+        else -> "${seconds / 3600} h ${(seconds % 3600 + 30) / 60} min"
     }
 
     private fun downloadExtra(m: CatalogModel, kind: String, f: ExtraFile, title: String) {
@@ -401,7 +560,8 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             app.loadModel(model)
             finish()
         }
-        if (need > free && !app.lowMemoryFor(model)) {
+        // other phones taking part of it make room the free memory here does not show
+        if (need > free && !app.lowMemoryFor(model) && app.configFor(model).rpc.isEmpty()) {
             AlertDialog.Builder(this)
                 .setTitle("This may not fit right now")
                 .setMessage("${model.displayName} needs about ${ModelStore.formatBytes(need)} of memory and " +
@@ -422,6 +582,11 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             .setMessage("This frees ${ModelStore.formatBytes(model.sizeBytes)}. You can download it again later.")
             .setPositiveButton("Delete") { _, _ ->
                 if (app.engine.loaded?.key == model.file.name) app.engine.unload()
+                // a team partner goes too, and the team answers with the model alone from then on
+                if (app.settings.teamPartner == model.file.name) {
+                    app.settings.teamPartner = null
+                    app.applyTeamPartner()
+                }
                 // let the engine let go of the file first
                 main.postDelayed({
                     app.models.delete(model)
@@ -442,8 +607,20 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
         return true
     }
 
-    private fun download(m: CatalogModel) {
+    private fun download(m: CatalogModel, phonesChecked: Boolean = false) {
         if (offlineBlocked()) return
+        // a model for several phones, and no phone to share it with yet: say so before 8 GB come down
+        if (!phonesChecked && m.phones > 1 && app.phones.saved().none { it.enabled }) {
+            AlertDialog.Builder(this)
+                .setTitle("${m.name} needs ${m.phones} phones")
+                .setMessage("It is too big for one phone: it runs across ${m.phones} phones on the same Wi-Fi, each holding " +
+                    "part of it. Pair your other phone first (Phones together), then download it here.")
+                .setPositiveButton("Pair a phone") { _, _ -> startActivity(android.content.Intent(this, PhonesActivity::class.java)) }
+                .setNeutralButton("Download anyway") { _, _ -> download(m, phonesChecked = true) }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
         val free = app.models.freeBytes()
         if (free in 0 until m.sizeBytes + 200_000_000L) {
             AlertDialog.Builder(this)

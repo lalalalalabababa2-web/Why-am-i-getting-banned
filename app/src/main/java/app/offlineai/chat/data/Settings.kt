@@ -24,6 +24,15 @@ enum class MemoryMode(val label: String, val help: String) {
     LOW("Low memory", "Leaves the weights in the file, so Android can page them. Slower, but bigger models fit."),
 }
 
+/** When a model is split with other phones on the Wi-Fi (Phones working together). */
+enum class PoolMode(val label: String, val help: String) {
+    AUTO("When it does not fit here", "Other phones take part of a model only when it is too big for this phone's free memory. " +
+        "A model that fits runs here alone, which is faster."),
+    ALWAYS("Always", "Every model is shared with the other phones by their free memory, leaving this phone's memory for other apps. " +
+        "Each word waits for the Wi-Fi, so replies are slower."),
+    OFF("Never", "Models run on this phone alone."),
+}
+
 enum class ThemeMode(val label: String) { DARK("Dark"), LIGHT("Light"), SYSTEM("Same as the phone") }
 
 /** How closely pictures are looked at: pixels kept, and tokens a picture may take for models that scale with size. */
@@ -31,6 +40,8 @@ enum class PictureDetail(val label: String, val maxSide: Int, val maxTokens: Int
     LOW("Quick", 512, 160, "Smaller pictures: read in a few seconds, fewer details."),
     NORMAL("Normal", 768, 400, "A good balance for photos and screenshots."),
     HIGH("Detailed", 1024, 1024, "Small text and fine details; several times slower to read."),
+    FINEST("Finest", 1024, 768, "The whole picture plus close-ups of its parts, for the smallest text and details; " +
+        "3 to 5 times slower than Detailed."),
 }
 
 enum class Accent(val label: String, val dark: Int, val light: Int) {
@@ -40,6 +51,8 @@ enum class Accent(val label: String, val dark: Int, val light: Int) {
     AMBER("Amber", 0xFFE0B25C.toInt(), 0xFF85600D.toInt()),
     ROSE("Rose", 0xFFE59AA2.toInt(), 0xFFA54649.toInt()),
     VIOLET("Violet", 0xFFB3A5EA.toInt(), 0xFF62509F.toInt()),
+    // the phone's own accent, from the wallpaper (Android 12 and later; Slate before that)
+    SYSTEM("From the wallpaper", 0xFF8FA9C7.toInt(), 0xFF3C5F86.toInt()),
 }
 
 /** Everything the user can change, kept in one SharedPreferences file. */
@@ -72,6 +85,17 @@ class Settings(context: Context) {
     var kvQ8: Boolean
         get() = bool("kv_q8", false)
         set(v) = put("kv_q8", v)
+    /**
+     * The model leaves memory after a while away from the app (or in the game), so the phone and
+     * other apps keep their memory and Android does not close Nyx for it; it loads again on return.
+     */
+    var freeWhileAway: Boolean
+        get() = bool("free_while_away", true)
+        set(v) = put("free_while_away", v)
+    /** Minutes away (another app, the game) before the model leaves memory, with [freeWhileAway] on. */
+    var freeAwayMinutes: Int
+        get() = int("free_away_minutes", 2).coerceIn(1, 60)
+        set(v) = put("free_away_minutes", v)
     var promptBatch: Int
         get() = int("prompt_batch", 256)
         set(v) = put("prompt_batch", v)
@@ -110,6 +134,10 @@ class Settings(context: Context) {
     var readAhead: Boolean
         get() = bool("read_ahead", true)
         set(v) = put("read_ahead", v)
+    /** A change asked for to code in the chat comes back as only the changed lines, put into the code here (CodeEdits). */
+    var editCode: Boolean
+        get() = bool("edit_code", true)
+        set(v) = put("edit_code", v)
     var streamIntervalMs: Int
         get() = int("stream_interval", 50)
         set(v) = put("stream_interval", v)
@@ -166,9 +194,61 @@ class Settings(context: Context) {
     var maxTokens: Int
         get() = int("max_tokens", 4096)
         set(v) = put("max_tokens", v)
+    /**
+     * Most tokens a model may think before it has to answer (-1: no limit). On a phone a model
+     * can think for minutes; when the budget runs out it is told to answer, and does.
+     */
+    var thinkingBudget: Int
+        get() = int("thinking_budget", 1024)
+        set(v) = put("thinking_budget", v)
     var systemPrompt: String
         get() = str("system_prompt", "")
         set(v) = put("system_prompt", v)
+
+    /**
+     * Working together: each message is answered this many times separately, then the answers are
+     * checked against each other and the reply written from them (0: answered once, as usual).
+     */
+    var teamSize: Int
+        get() = int("team_size", 0)
+        set(v) = put("team_size", v)
+    /** The model that writes every second of those answers (its file), loaded next to the model; null: the model itself. */
+    var teamPartner: String?
+        get() = prefs.getString("team_partner", null)
+        set(v) = put("team_partner", v)
+
+    // ---- hidden as a game (see Disguise)
+    var disguised: Boolean
+        get() = bool("disguised", false)
+        set(v) = put("disguised", v)
+    var disguiseCode: String
+        get() = str("disguise_code", "")
+        set(v) = put("disguise_code", v)
+    var gamePlayer: String
+        get() = str("game_player", "")
+        set(v) = put("game_player", v)
+    var gameLevel: Int
+        get() = int("game_level", 1)
+        set(v) = put("game_level", v)
+    var gameSound: Boolean
+        get() = bool("game_sound", true)
+        set(v) = put("game_sound", v)
+
+    // ---- pictures
+    var pictureModel: String
+        get() = str("picture_model", "")
+        set(v) = put("picture_model", v)
+    var pictureStyle: String
+        get() = str("picture_style", "None")
+        set(v) = put("picture_style", v)
+    /** Steps picked for a picture model (its own number when none was picked). */
+    fun pictureSteps(id: String, def: Int): Int = int("picture_steps_$id", def)
+    fun setPictureSteps(id: String, n: Int) = put("picture_steps_$id", n)
+
+    /** 0 square, 1 portrait, 2 landscape. */
+    var pictureShape: Int
+        get() = int("picture_shape", 0)
+        set(v) = put("picture_shape", v)
 
     // ---- sampling
     var useRecommendedSampling: Boolean
@@ -194,6 +274,10 @@ class Settings(context: Context) {
     var autoFollow: Boolean
         get() = bool("auto_follow", true)
         set(v) = put("auto_follow", v)
+    /** The keyboard's Enter key sends the message instead of starting a new line. */
+    var enterSends: Boolean
+        get() = bool("enter_sends", false)
+        set(v) = put("enter_sends", v)
     var jumpButton: Boolean
         get() = bool("jump_button", true)
         set(v) = put("jump_button", v)
@@ -223,13 +307,105 @@ class Settings(context: Context) {
         get() = bool("offline_only", false)
         set(v) = put("offline_only", v)
 
+    /** Web search for the messages you send (the globe in the message box); off: nothing leaves the phone. */
+    var webSearch: Boolean
+        get() = bool("web_search", false) && !offlineOnly
+        set(v) = put("web_search", v)
+    /** With web search on: search every message (true) or only those that need it (Auto, false). */
+    var webAlways: Boolean
+        get() = bool("web_always", false)
+        set(v) = put("web_always", v)
+    /** Websites read for each search, 2 to 100: more find more, and take longer (not more tokens). */
+    var webSites: Int
+        get() = int("web_sites", 8).coerceIn(WebSearch.MIN_SITES, WebSearch.MAX_SITES)
+        set(v) = put("web_sites", v.coerceIn(WebSearch.MIN_SITES, WebSearch.MAX_SITES))
+    /** The game's icon and name the launcher was last shown (Disguise.refresh after an update). */
+    var gameIconShown: Int
+        get() = int("game_icon_shown", 0)
+        set(v) = put("game_icon_shown", v)
+    /** What web search sends was explained and agreed to, once. */
+    var webConsent: Boolean
+        get() = bool("web_consent", false)
+        set(v) = put("web_consent", v)
+    // ---- Gemini, online (Gemini.kt)
+    /** Your Gemini API key as stored: sealed with the app's Keystore key (App.geminiKey opens it). */
+    var geminiKeyStored: String
+        get() = str("gemini_key", "")
+        set(v) = put("gemini_key", v)
+    var geminiModel: String
+        get() = str("gemini_model", Gemini.DEFAULT_MODEL).ifBlank { Gemini.DEFAULT_MODEL }
+        set(v) = put("gemini_model", v)
+    /** Gemini writes every reply (else only when you tap Ask Gemini on one). */
+    var geminiAlways: Boolean
+        get() = bool("gemini_always", false)
+        set(v) = put("gemini_always", v)
+
+    /** The settings of the Claude connection one version had (its key too): gone with it. */
+    fun forgetClaude() {
+        if (prefs.contains("claude_key") || prefs.contains("claude_model") || prefs.contains("claude_always")) {
+            prefs.edit().remove("claude_key").remove("claude_model").remove("claude_always").apply()
+        }
+    }
+
+    /** "ddg" (DuckDuckGo), "brave" (Brave Search with [braveKey]) or "searx" (the SearXNG server at [searxUrl]). */
+    var webEngine: String
+        get() = str("web_engine", "ddg")
+        set(v) = put("web_engine", v)
+    var braveKey: String
+        get() = str("brave_key", "")
+        set(v) = put("brave_key", v.trim())
+    var searxUrl: String
+        get() = str("searx_url", "")
+        set(v) = put("searx_url", v.trim())
+
+    /** How much of what web search found goes in front of your message: 0 short, 1 normal, 2 long. */
+    var webSize: Int
+        get() = int("web_size", 1)
+        set(v) = put("web_size", v)
+
+    /** [webSize] in characters (about a quarter as many tokens, which the model reads before it writes). */
+    fun webBudget(): Int = WEB_BUDGETS[webSize.coerceIn(0, WEB_BUDGETS.size - 1)]
+
+    /** The search engine as set (DuckDuckGo when Brave has no key or SearXNG no address). */
+    fun webEngineNow(): WebSearch.Engine = when {
+        webEngine == "brave" && braveKey.isNotBlank() -> WebSearch.Engine.Brave(braveKey)
+        webEngine == "searx" && searxUrl.startsWith("http") -> WebSearch.Engine.SearXNG(searxUrl)
+        else -> WebSearch.Engine.DuckDuckGo
+    }
+
     // ---- other
+    // ---- phones working together
+    var poolMode: PoolMode
+        get() = runCatching { PoolMode.valueOf(str("pool_mode", "AUTO")) }.getOrDefault(PoolMode.AUTO)
+        set(v) = put("pool_mode", v.name)
+    /** The code another phone needs to use this one; made the first time lending is turned on. */
+    var lendCode: String
+        get() = str("lend_code", "")
+        set(v) = put("lend_code", v)
+    /** What this phone is called to the others. */
+    var lendName: String
+        get() = str("lend_name", "").ifBlank { Build.MODEL ?: "Phone" }
+        set(v) = put("lend_name", v)
+    /** Lending was left on (it starts again with the app). */
+    var lending: Boolean
+        get() = bool("lending", false)
+        set(v) = put("lending", v)
+    /** This install's own id, for the other phones to tell it apart. */
+    val deviceId: String
+        get() = str("device_id", "").ifBlank {
+            java.util.UUID.randomUUID().toString().also { put("device_id", it) }
+        }
+
     var keepScreenOn: Boolean
         get() = bool("keep_screen_on", true)
         set(v) = put("keep_screen_on", v)
     var askedNotifications: Boolean
         get() = bool("asked_notifications", false)
         set(v) = put("asked_notifications", v)
+    /** The "What's new" list last shown (or skipped, on a first install). */
+    var whatsNewSeen: Int
+        get() = int("whats_new_seen", 0)
+        set(v) = put("whats_new_seen", v)
 
     /** The file of the model to load on start. */
     var lastModelFile: String?
@@ -254,10 +430,27 @@ class Settings(context: Context) {
     companion object {
         val CONTEXT_SIZES = intArrayOf(2048, 4096, 8192, 16384, 32768)
         val MAX_TOKENS = intArrayOf(512, 1024, 2048, 4096, 8192, 16384)
+        val WEB_BUDGETS = intArrayOf(800, 1500, 3000)
+        val THINKING_BUDGETS = intArrayOf(-1, 256, 512, 1024, 2048, 4096)
+
+        /** Ready-made system prompts: a name and the prompt (the first is none). */
+        val PROMPT_STYLES = listOf(
+            "None" to "",
+            "Brief" to "Answer briefly and directly. Use a short paragraph or a short list, and no preamble.",
+            "Friendly" to "You are a warm, friendly assistant. Explain things clearly and simply, like a patient friend would.",
+            "Coder" to "You are an expert programmer. Give working code first, then a short explanation. Prefer clear, " +
+                "idiomatic code and point out edge cases.",
+            "Writer" to "You are a skilled writer and editor. Write vividly and concretely, vary the length of your " +
+                "sentences, and avoid cliches.",
+            "Tutor" to "You are a patient tutor. Explain step by step with examples, and end with one short question " +
+                "that checks the idea landed.",
+            "Translator" to "You are a translator. Translate what the user writes into English, or into the language " +
+                "they ask for, keeping its meaning and tone. Give only the translation.",
+        )
         val PROMPT_BATCHES = intArrayOf(64, 128, 256, 512)
         val STREAM_INTERVALS = intArrayOf(16, 33, 50, 100, 250)
         val FONT_SCALES = floatArrayOf(0.85f, 1.0f, 1.15f, 1.3f, 1.5f)
-        val DRAFT_TOKENS = intArrayOf(0, 1, 2, 3)
+        val DRAFT_TOKENS = intArrayOf(0, 1, 2, 3, 7)
         val VIDEO_FRAMES = intArrayOf(4, 6, 8, 12)
 
         /** How long one recorded or picked sound may be (Gemma 4 hears up to 30 seconds). */
@@ -267,6 +460,18 @@ class Settings(context: Context) {
 
 /** What this phone's CPU, memory and temperature look like. */
 object Device {
+    /**
+     * This phone as people call it ("Samsung Galaxy S24 FE"), for searches about "my phone": the
+     * name in Settings, About phone, unless it was made personal ("Sam's phone"), else its model.
+     */
+    fun name(context: Context): String {
+        val set = runCatching { android.provider.Settings.Global.getString(context.contentResolver, "device_name") }
+            .getOrNull()?.trim().orEmpty()
+        val maker = (Build.MANUFACTURER ?: "").replaceFirstChar { it.titlecase(java.util.Locale.ROOT) }
+        val base = if (set.any { it.isDigit() } && !set.contains('\'') && !set.contains('’')) set else (Build.MODEL ?: "")
+        return if (maker.isEmpty() || base.startsWith(maker, ignoreCase = true)) base else "$maker $base"
+    }
+
     /**
      * Pages this app has had to read back from storage so far (/proc/self/stat, majflt). A model
      * that fits in memory is read once while loading; one that does not is read again on every

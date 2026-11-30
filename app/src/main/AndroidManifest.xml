@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Only for downloading the models you pick. Chatting never goes online. -->
+    <!-- Only for downloading the models you pick, and (Phones working together, only if you turn
+         it on) for your own phones on the same Wi-Fi to share a model. Chatting never goes online. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Phones working together: this phone's addresses on the Wi-Fi, finding the others there,
+         and keeping the Wi-Fi awake (power saving adds a delay to every word) while sharing -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <!-- While a reply is being written, and only then: a foreground service with a notification
          and a partial wake lock, so the reply can finish with the app in the background or the
@@ -13,8 +19,25 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- only to ask, from Settings, that battery saving leave a long reply alone -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <!-- only asked for when you choose to record a sound for a model that hears -->
+    <!-- only asked for when you choose to record a sound for a model that hears, or to speak a
+         message (turned into text by the phone's own offline speech recognition) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- the phone's speech recognition, for speaking a message (Android 11 and later only show
+         an app the services it says it uses) -->
+    <!-- "set an alarm for 7" from the message box (PhoneActions) -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <!-- "open <app>" from the message box: the apps in the launcher, by name -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
 
     <!--
         extractNativeLibs: the engine loads its CPU variants (one library per ARM feature level)
@@ -27,6 +50,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:enableOnBackInvokedCallback="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.OfflineAI">
 
@@ -34,12 +58,45 @@
             android:name=".ui.MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
             android:exported="true"
-            android:windowSoftInputMode="adjustResize|stateHidden">
+            android:windowSoftInputMode="adjustResize|stateHidden" />
+
+        <!--
+            The launcher entries: the app itself, or (Settings, Hide as a game) a ping pong game
+            that opens the app only with the secret code. Exactly one is enabled at a time.
+        -->
+        <activity-alias
+            android:name=".Launcher"
+            android:targetActivity=".ui.MainActivity"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/app_name">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+        </activity-alias>
+        <activity-alias
+            android:name=".GameLauncher"
+            android:targetActivity=".ui.PongActivity"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_game"
+            android:roundIcon="@mipmap/ic_game"
+            android:label="@string/game_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity
+            android:name=".ui.PongActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
+            android:exported="false"
+            android:icon="@mipmap/ic_game"
+            android:label="@string/game_name"
+            android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
 
         <activity
             android:name=".ui.ModelsActivity"
@@ -55,10 +112,60 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
         <activity
+            android:name=".ui.AboutActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
+            android:exported="false" />
+        <activity
+            android:name=".ui.ToolsActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
+        <activity
+            android:name=".ui.PicturesActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/shared_files" />
+        </provider>
+
+        <activity
+            android:name=".ui.PhonesActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
+
+        <activity
             android:name=".ui.SelectTextActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"
             android:exported="false" />
 
+        <service
+            android:name=".PictureService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs a picture model on the phone to finish pictures the user asked for, while the app is in the background." />
+        </service>
+        <!-- Lending this phone to another one: in a process of its own, so ending it gives back
+             everything the other phone kept here -->
+        <service
+            android:name=".pool.LendService"
+            android:exported="false"
+            android:process=":lend"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Lets the user's other phone on the same Wi-Fi run part of an AI model on this phone, while the user has turned lending on." />
+        </service>
         <service
             android:name=".GenerationService"
             android:exported="false"

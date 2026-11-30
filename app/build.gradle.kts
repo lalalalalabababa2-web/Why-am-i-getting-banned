@@ -72,7 +72,10 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // shrunk and renamed by R8 (app/proguard-rules.pro keeps what the engine reaches by name)
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.getByName("release")
         }
         debug {
@@ -100,7 +103,7 @@ android {
 
 dependencies {
     implementation("androidx.appcompat:appcompat:1.8.0")
-    implementation("androidx.core:core-ktx:1.19.0")
+    implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.recyclerview:recyclerview:1.4.0")
 
     // On-device tests (app/src/androidTest): the real app and engine on an emulator.

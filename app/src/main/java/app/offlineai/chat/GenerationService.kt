@@ -18,6 +18,8 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import app.offlineai.chat.data.BackgroundSpeed
 import app.offlineai.chat.ui.MainActivity
+import app.offlineai.chat.ui.PongActivity
+import app.offlineai.chat.data.Disguise
 import java.util.Locale
 
 /**
@@ -45,6 +47,9 @@ class GenerationService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_REPLY) {
             App.of(this).chat.stop()
+            // tapped on a notification left from a reply that has ended: this started the service
+            // anew, as a plain one, and nothing else would ever stop it
+            if (!started) stopSelf(startId)
             return START_NOT_STICKY
         }
         try {
@@ -107,7 +112,7 @@ class GenerationService : Service() {
         )
         val app = App.of(this)
         val c = app.chat
-        val name = app.engine.loaded?.displayName ?: "Offline AI"
+        val name = app.engine.loaded?.displayName ?: "Nyx"
         val reading = c.promptTotal > 0 && c.promptDone < c.promptTotal
         val gentle = !app.inFront && app.settings.backgroundSpeed == BackgroundSpeed.GENTLE
         val title = when {
@@ -122,8 +127,9 @@ class GenerationService : Service() {
         } + (if (gentle) " · gentle while you use other apps" else "")
         val b = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_spark)
-            .setContentTitle(title)
-            .setContentText(text)
+            // hidden as a game: nothing in the notification gives the app away
+            .setContentTitle(if (app.settings.disguised) Disguise.GAME_NAME else title)
+            .setContentText(if (app.settings.disguised) "Running" else text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
         if (reading) b.setProgress(c.promptTotal, c.promptDone, false)
         return b
@@ -158,12 +164,17 @@ class GenerationService : Service() {
                 context, 2, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
+            val hidden = App.of(context).settings.disguised
+            val game = PendingIntent.getActivity(
+                context, 3, Intent(context, PongActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
             val n = NotificationCompat.Builder(context, CHANNEL_DONE)
                 .setSmallIcon(R.drawable.ic_spark)
-                .setContentTitle(title)
-                .setContentText(text)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-                .setContentIntent(open)
+                .setContentTitle(if (hidden) Disguise.GAME_NAME else title)
+                .setContentText(if (hidden) "Your turn" else text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(if (hidden) "Your turn" else text))
+                .setContentIntent(if (hidden) game else open)
                 .setAutoCancel(true)
                 .build()
             runCatching { nm.notify(DONE_ID, n) }  // no permission: nothing shown
