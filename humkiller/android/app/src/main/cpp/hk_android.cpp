@@ -291,14 +291,15 @@ JNI(void, ancRestart)(JNIEnv*, jclass) { hk_anc_restart(); }
 JNI(void, findStart)(JNIEnv*, jclass) { hk_find_start(); }
 
 // [mode, armed, input_active, freq, locked, anc_state, anc_error, find_state, input_rms_db, dither_floor_db,
-//  latency_ms, loop_delay_ms]
+//  latency_ms, loop_delay_ms, tones_on, hum_present]
 JNI(void, status)(JNIEnv* env, jclass, jdoubleArray out) {
     hk_status s;
     hk_get_status(&s);
-    const jdouble v[12] = {(double)s.mode,      (double)s.armed,     (double)s.input_active, s.freq,
+    const jdouble v[14] = {(double)s.mode,      (double)s.armed,     (double)s.input_active, s.freq,
                            (double)s.locked,    (double)s.anc_state, (double)s.anc_error,    (double)s.find_state,
-                           s.input_rms_db,      s.dither_floor_db,   s.latency_ms,           s.loop_delay_ms};
-    env->SetDoubleArrayRegion(out, 0, 12, v);
+                           s.input_rms_db,      s.dither_floor_db,   s.latency_ms,           s.loop_delay_ms,
+                           (double)s.tones_on,  (double)s.hum_present};
+    env->SetDoubleArrayRegion(out, 0, 14, v);
 }
 
 // [output ms, input ms] as passed to the core (0 = not measured yet), then the latest raw readings
@@ -309,22 +310,27 @@ JNI(void, latency)(JNIEnv* env, jclass, jdoubleArray out) {
     env->SetDoubleArrayRegion(out, 0, 4, v);
 }
 
-// per harmonic: [mic_db, snr_db, reduction_db, out_db, out_phase_deg, anc_active] x 4
+// per harmonic: [mic_db, snr_db, reduction_db, out_db, out_phase_deg, anc_active, held, muted] x HK_MAX_HARMONICS
 JNI(void, harmonics)(JNIEnv* env, jclass, jfloatArray out) {
-    jfloat v[HK_MAX_HARMONICS * 6];
+    constexpr int F = 8;
+    jfloat v[HK_MAX_HARMONICS * F];
     for (int k = 0; k < HK_MAX_HARMONICS; k++) {
         hk_harmonic_status h;
         hk_get_harmonic(k, &h);
-        jfloat* p = v + k * 6;
+        jfloat* p = v + k * F;
         p[0] = h.mic_db;
         p[1] = h.snr_db;
         p[2] = h.reduction_db;
         p[3] = h.out_db;
         p[4] = h.out_phase_deg;
         p[5] = (float)h.anc_active;
+        p[6] = (float)h.held;
+        p[7] = (float)h.muted;
     }
-    env->SetFloatArrayRegion(out, 0, HK_MAX_HARMONICS * 6, v);
+    env->SetFloatArrayRegion(out, 0, HK_MAX_HARMONICS * F, v);
 }
+
+JNI(jint, maxHarmonics)(JNIEnv*, jclass) { return HK_MAX_HARMONICS; }
 
 // [ok, f0, prominence x 4]. Runs an FFT: call it off the main thread.
 JNI(void, findCompute)(JNIEnv* env, jclass, jdoubleArray out) {

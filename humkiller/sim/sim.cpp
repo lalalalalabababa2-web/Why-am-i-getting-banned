@@ -41,6 +41,14 @@ struct Biquad {
         q.a1 = -2 * c / a0; q.a2 = (1 - al) / a0;
         return q;
     }
+    static Biquad notch(double fc, double q, double fs) {
+        double w = TAU * fc / fs, c = std::cos(w), al = std::sin(w) / (2 * q);
+        Biquad n;
+        double a0 = 1 + al;
+        n.b0 = 1 / a0; n.b1 = -2 * c / a0; n.b2 = 1 / a0;
+        n.a1 = -2 * c / a0; n.a2 = (1 - al) / a0;
+        return n;
+    }
     double run(double x) {
         double y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;
@@ -77,8 +85,10 @@ struct World {
     std::vector<double> out_hist;
     std::deque<double> in_delay;
     std::vector<float> cbuf;
-    Biquad hp, lp;
+    Biquad hp, lp, nt;
+    bool notch_on = false;   // the headphones stop reaching the ear at one frequency
     double extra_delay = 0;  // seconds, for "the cups moved"
+    double hum_gain = 1;     // 0 = the hum has stopped (a fridge cycling off)
     std::mt19937 rng;
     std::normal_distribution<double> gauss{0.0, 1.0};
     double room_lp = 0, ear_lp = 0;
@@ -114,12 +124,13 @@ struct World {
             sec = out_hist[i0 & 0x1FFFF] * (1 - fr) + out_hist[(i0 + 1) & 0x1FFFF] * fr;
         }
         sec = c.sec_gain * lp.run(hp.run(sec));
+        if (notch_on) sec = nt.run(sec);
 
         const double f = f_now();
         double hum_room = 0, hum_ear = 0;
         for (int k = 0; k < K; k++) {
-            hum_room += c.hum_amp[k] * std::cos(TAU * (k + 1) * hum_phase + c.hum_ph[k]);
-            hum_ear += c.isolation * c.hum_amp[k] * std::cos(TAU * (k + 1) * (hum_phase - f * 0.0004) + c.hum_ph[k]);
+            hum_room += hum_gain * c.hum_amp[k] * std::cos(TAU * (k + 1) * hum_phase + c.hum_ph[k]);
+            hum_ear += hum_gain * c.isolation * c.hum_amp[k] * std::cos(TAU * (k + 1) * (hum_phase - f * 0.0004) + c.hum_ph[k]);
         }
         room_lp += 0.06 * (gauss(rng) - room_lp);
         ear_lp += 0.06 * (gauss(rng) - ear_lp);
@@ -224,10 +235,9 @@ static void check(bool ok, const char* what) {
 // ---------------------------------------------------------------------------------------------
 
 static void scenario_anc(const char* title, Config c, double settle_s, double run_s,
-                         std::function<void(World&, double)> events, double need_db) {
+                         std::function<void(World&, double)> events, double need_db, int nh = 3) {
     std::printf("\n== %s\n", title);
     World w(c);
-    const int nh = 3;
     setup(w, HK_MODE_ANC, 60.0, nh);   // tuned 0.013 Hz off on purpose; the PLL has to find it
     hk_set_armed(1);
     double tt = 0;
@@ -279,6 +289,90 @@ static void scenario_lock(const char* title, Config c, int mode, double hold_s, 
     std::snprintf(msg, sizeof msg, "%s %.0f dB through %.0f s (worst reading %.1f dB)",
                   expect_pass ? "held at least" : "expected to lose", need_db, hold_s, worst_hold);
     check(expect_pass ? worst_hold <= -need_db : worst_hold > -need_db, msg);
+}
+
+// The hum stops for a while (a fridge cycling off) and comes back. While it's off, whatever tones
+// are still playing are all you hear - that's the ringing - so they have to fade. When the hum is
+// back, cancelling has to pick up again on its own: no tuning again, no measuring again.
+static void scenario_hum_gap(const char* title, Config c, int mode, double off_s, double ring_db, double need_db) {
+    std::printf("\n== %s\n", title);
+    World w(c);
+    const int nh = 3;
+    setup(w, mode, 60.0, nh);
+    hk_set_armed(1);
+    if (mode == HK_MODE_LOCK) {
+        w.run(4.0);
+        oracle_tune(w, nh);
+        w.run(10.0);
+    } else {
+        w.run(25.0);
+    }
+    cpx tn[K], hm[K];
+    w.measure(1.0, tn, hm);
+    double ref[K];
+    for (int k = 0; k < nh; k++) ref[k] = std::abs(hm[k]);
+    const double before = worst(w, nh, 1.0);
+    bool recal = false;
+    auto run_watch = [&](double sec) {
+        for (double t = 0; t < sec - 1e-9; t += 0.25) {
+            w.run(0.25);
+            hk_status st;
+            hk_get_status(&st);
+            if (mode == HK_MODE_ANC && st.anc_state != HK_ANC_RUNNING) recal = true;
+        }
+    };
+    w.hum_gain = 0;
+    run_watch(2.0);   // allowed to fade
+    w.measure(off_s - 2.0, tn, hm);
+    double ring = -1e9;
+    for (int k = 0; k < nh; k++) ring = std::max(ring, 20 * std::log10(std::max(std::abs(tn[k]), 1e-12) / ref[k]));
+    hk_status st;
+    hk_get_status(&st);
+    std::printf("  before %.1f dB; hum off: tones at the ear %.1f dB re. the hum, tones_on=%d hum_present=%d\n", before, ring,
+                st.tones_on, st.hum_present);
+    w.hum_gain = 1;
+    run_watch(3.0);   // allowed to pick up again
+    const double after = worst(w, nh, 2.0);
+    hk_get_status(&st);
+    std::printf("  hum back: worst harmonic %.1f dB, tones_on=%d%s\n", after, st.tones_on, recal ? ", re-measured" : "");
+    char msg[200];
+    std::snprintf(msg, sizeof msg, "no ringing while the hum is off: tones %.1f dB re. the hum (need -%.0f)", ring, ring_db);
+    check(ring <= -ring_db, msg);
+    std::snprintf(msg, sizeof msg, "cancelling again 3 s after it's back: %.1f dB (need -%.0f)%s", after, need_db,
+                  mode == HK_MODE_ANC ? ", without re-measuring" : "");
+    check(after <= -need_db && !recal, msg);
+}
+
+// Cancelling at one tone quietly stops working - nothing loud enough for the watchdog: here the
+// headphones stop reaching the ear at 180 Hz. It has to notice on its own, re-measure once, find it
+// can't get that tone to the mic any more and stop playing it, and keep cancelling the others.
+static void scenario_auto_remeasure() {
+    std::printf("\n== ANC: cancelling at 180 Hz stops working at 20 s (re-measures by itself, drops that tone)\n");
+    Config c;
+    World w(c);
+    const int nh = 3;
+    setup(w, HK_MODE_ANC, 60.0, nh);
+    hk_set_armed(1);
+    w.run(20.0);
+    w.nt = Biquad::notch(3 * 60.013, 4.0, c.fs);
+    w.notch_on = true;
+    bool recal = false;
+    for (int i = 0; i < 100; i++) {
+        w.run(0.4);
+        hk_status st;
+        hk_get_status(&st);
+        if (st.anc_state == HK_ANC_CALIBRATING) recal = true;
+    }
+    hk_harmonic_status h3;
+    hk_get_harmonic(2, &h3);
+    double db[K];
+    w.reduction(2.0, db);
+    hk_status st;
+    hk_get_status(&st);
+    std::printf("  t=%.0fs re-measured=%d anc=%d; 180 Hz tone %s (%.0f dBFS); 60/120 Hz %.1f / %.1f dB\n", w.t(), recal, st.anc_state,
+                h3.anc_active ? "still playing" : "off", h3.out_db, db[0], db[1]);
+    check(recal && !h3.anc_active && h3.out_db < -100, "re-measured on its own and stopped playing the tone it can't cancel");
+    check(st.anc_state == HK_ANC_RUNNING && std::max(db[0], db[1]) <= -15, "still cancelling 60 and 120 Hz (need -15)");
 }
 
 // One finder run on 1.4 s of tones + noise; returns the result.
@@ -445,6 +539,32 @@ int main() {
         c.resync_ms = 3;   // a re-sync every 75 s; the first one lands at 75 s
         c.seed = 4;
         scenario_anc("ANC over Bluetooth: headset clock 40 ppm off, buffer drops 3 ms at 75 s", c, 8, 90, nullptr, 15);
+    });
+
+    // ---- the hum stops and comes back
+    run_isolated([] {
+        Config c;
+        c.mic_in_cup = false;
+        scenario_hum_gap("LOCK: the hum stops for 12 s and comes back", c, HK_MODE_LOCK, 12, 25, 15);
+    });
+    run_isolated([] {
+        Config c;
+        scenario_hum_gap("ANC: the hum stops for 12 s and comes back", c, HK_MODE_ANC, 12, 25, 12);
+    });
+    run_isolated([] {
+        Config c;
+        c.sec_delay = 0.25;
+        scenario_hum_gap("ANC over Bluetooth: the hum stops for 12 s and comes back", c, HK_MODE_ANC, 12, 25, 8);
+    });
+
+    run_isolated([] { scenario_auto_remeasure(); });
+
+    // ---- more of the hum: six overtones
+    run_isolated([] {
+        Config c;
+        const double amp[6] = {0.02, 0.012, 0.008, 0.006, 0.004, 0.003}, ph[6] = {0.3, 1.1, -0.7, 2.0, -2.4, 0.9};
+        for (int k = 0; k < 6; k++) { c.hum_amp[k] = amp[k]; c.hum_ph[k] = ph[k]; }
+        scenario_anc("ANC: hum with six overtones (60-360 Hz), all six cancelled", c, 8, 25, nullptr, 14, 6);
     });
 
     run_isolated([] { scenario_find("Finder: 60 Hz mains hum + harmonics", {{60.013, 0.02}, {120.026, 0.012}, {180.039, 0.006}}, 0.005, 60.013, 0.06); });

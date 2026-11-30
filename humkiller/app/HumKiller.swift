@@ -32,6 +32,8 @@ struct HarmonicReadout {
     var outDb: Double = -120
     var outPhase: Double = 0
     var ancActive = false
+    var held = false
+    var muted = false
 }
 
 final class HumModel: ObservableObject {
@@ -178,7 +180,7 @@ final class HumModel: ObservableObject {
             findMessage = "No steady hum found. Get the Mac closer to it, or type the frequency in."
             return
         }
-        let prom = [r.prominence_db.0, r.prominence_db.1, r.prominence_db.2, r.prominence_db.3].map { Double($0) }
+        let prom = withUnsafeBytes(of: r.prominence_db) { Array($0.bindMemory(to: Float.self)) }.map { Double($0) }
         fundamental = (r.f0 * 1000).rounded() / 1000
         var hs = harmonics
         for k in 0..<kH { hs[k].enabled = prom[k] >= 10 }
@@ -199,7 +201,8 @@ final class HumModel: ObservableObject {
             var h = hk_harmonic_status()
             hk_get_harmonic(Int32(k), &h)
             r[k] = HarmonicReadout(micDb: Double(h.mic_db), snrDb: Double(h.snr_db), reductionDb: Double(h.reduction_db),
-                                   outDb: Double(h.out_db), outPhase: Double(h.out_phase_deg), ancActive: h.anc_active != 0)
+                                   outDb: Double(h.out_db), outPhase: Double(h.out_phase_deg), ancActive: h.anc_active != 0,
+                                   held: h.held != 0, muted: h.muted != 0)
         }
         readout = r
 
@@ -277,6 +280,9 @@ final class HumModel: ObservableObject {
         case HK_MODE_MANUAL:
             return "Free-running at \(fmtHz(st.freq)) Hz"
         case HK_MODE_LOCK:
+            if st.tones_on == 0 && st.armed != 0 && st.input_active != 0 {
+                return "No hum right now: tones off until it's back"
+            }
             return st.locked != 0 ? "Locked to the hum at \(fmtHz(st.freq)) Hz"
                                   : "Listening for the hum near \(fmtHz(fundamental)) Hz…"
         default:
@@ -284,6 +290,7 @@ final class HumModel: ObservableObject {
             case HK_ANC_IDLE: return "Press Start"
             case HK_ANC_CALIBRATING: return "Measuring headphones → mic (short tones)…"
             case HK_ANC_RUNNING:
+                if st.tones_on == 0 { return "The hum stopped: tones off, cancelling again as soon as it's back" }
                 let worst = readout.filter { $0.ancActive }.map(\.reductionDb).max() ?? 0
                 return "Cancelling" + (st.locked != 0 ? " · locked at \(fmtHz(st.freq)) Hz" : "")
                     + String(format: " · worst tone %.1f dB", worst)
@@ -494,7 +501,10 @@ struct ToneRow: View {
             }
             if anc {
                 if m.harmonics[k].enabled {
-                    Text(r.ancActive ? String(format: "playing %.1f dBFS at %.0f°", r.outDb, r.outPhase) : "waiting")
+                    Text(r.ancActive ? String(format: "playing %.1f dBFS at %.0f°", r.outDb, r.outPhase)
+                         : r.held ? "on hold: no hum here right now"
+                         : r.muted ? "left off: the mic can't hear this one the way your ear does"
+                         : "waiting")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

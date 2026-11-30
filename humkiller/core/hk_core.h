@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define HK_MAX_HARMONICS 4
+#define HK_MAX_HARMONICS 8   /* overtones of one hum: mains and transformer hum carry energy up to ~500 Hz */
 
 #define HK_MODE_MANUAL 0   /* free-running tones, tuned by ear, no mic */
 #define HK_MODE_LOCK   1   /* mic hears the room, tones phase-locked to the hum, level/phase by ear */
@@ -48,6 +48,8 @@ typedef struct hk_status {
     float  dither_floor_db; /* how deep ANC can go with its path-tracking wobble */
     float  latency_ms;      /* output + input delay the platform reported (hk_set_latency), 0 = unknown */
     float  loop_delay_ms;   /* ANC: measured delay from a weight change to the mic hearing it, -1 = not yet */
+    int    tones_on;        /* something is playing: Lock has the hum and is locked; ANC has a tone not on hold */
+    int    hum_present;     /* the mic hears the hum (Lock, ANC running); 1 while calibrating; 0 = it stopped */
 } hk_status;
 
 typedef struct hk_harmonic_status {
@@ -57,6 +59,8 @@ typedef struct hk_harmonic_status {
     float out_db;           /* what we're playing, dBFS */
     float out_phase_deg;
     int   anc_active;       /* ANC is working on this harmonic */
+    int   held;             /* ANC: the hum stopped here; the tone is off until it's back */
+    int   muted;            /* ANC: still couldn't cancel it after re-measuring, so it's left off */
 } hk_harmonic_status;
 
 typedef struct hk_find_result {

@@ -41,13 +41,15 @@ object Native {
 
     /**
      * [mode, armed, input_active, freq, locked, anc_state, anc_error, find_state, input_rms_db, dither_floor_db,
-     *  latency_ms (output + input, what the tones are played ahead by), loop_delay_ms (Auto ANC's own measurement, -1 = not yet)]
+     *  latency_ms (output + input, what the tones are played ahead by), loop_delay_ms (Auto ANC's own measurement, -1 = not yet),
+     *  tones_on (something is playing), hum_present (0 = the hum stopped)]
      */
     @JvmStatic external fun status(out: DoubleArray)
     /** [output ms, input ms] the tones are timed by (0 = not measured yet), then the latest raw readings. */
     @JvmStatic external fun latency(out: DoubleArray)
-    /** Per harmonic: [mic_db, snr_db, reduction_db, out_db, out_phase_deg, anc_active] x 4 */
+    /** Per harmonic: [mic_db, snr_db, reduction_db, out_db, out_phase_deg, anc_active, held, muted] x maxHarmonics() */
     @JvmStatic external fun harmonics(out: FloatArray)
+    @JvmStatic external fun maxHarmonics(): Int
     /** [ok, f0, prominence x 4]. Slow-ish (an FFT); call off the main thread. */
     @JvmStatic external fun findCompute(out: DoubleArray)
 }

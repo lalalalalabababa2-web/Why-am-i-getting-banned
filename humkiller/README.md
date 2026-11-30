@@ -2,8 +2,9 @@
 
 An app for Mac and Android that cancels steady hum (fridge, AC, fan whine, mains buzz) in
 headphones that don't have ANC, such as the Skullcandy Hesh Evo and Crusher Evo, over Bluetooth or
-the aux cable. It plays phase-inverted tones at the hum's frequency and its overtones, and keeps
-them lined up with the hum. Both apps run the same C++ DSP core.
+the aux cable. It plays phase-inverted tones at the hum's frequency and up to eight of its
+overtones, and keeps them lined up with the hum. On Android, **Automatic** finds the hum, picks the
+mode and keeps it all going by itself. Both apps run the same C++ DSP core.
 
 | | Mac | Android |
 |---|---|---|
@@ -18,9 +19,12 @@ It works on **steady tones**: hum, drone, whine, anything you could hum along to
 so they can be predicted, and the few milliseconds of delay through macOS only shift a phase
 that the app corrects for.
 
-It **can't** do broadband ANC (voices, traffic, keyboards). For that, the anti-noise has to reach
-your ear within about 50 µs of the noise, which is why real ANC runs on a chip inside the earcup.
-A Mac adds 3–5 ms over a wired connection and 150–300 ms over Bluetooth.
+It **can't** do broadband ANC: **voices, shouting, screaming**, traffic, keyboards. Those never
+repeat, so there's nothing to predict, and the anti-noise would have to reach your ear within
+about 50 µs of the sound. That's why real ANC runs on a chip inside the earcup. A phone or Mac
+adds 3–5 ms over a wired connection and 150–300 ms over Bluetooth, thousands of times too late,
+and even chip-in-the-cup ANC only takes a little off voices. For those, what works is passive:
+earplugs under the headphones, or closed cups that seal well.
 
 ### Bluetooth
 
@@ -68,6 +72,16 @@ touches `humkiller/`. Download it from the run's **HumKiller-android** artifact,
 phone and allow the install. It's signed with the repository's fixed key (`ci/README.md`), so
 each new build installs over the last one.
 
+- **Automatic** (on by default, top of the Mode card): press Start and leave it. It finds the hum,
+  turns on the overtones it hears, and picks **Auto ANC** if a mic is plugged into the phone (for
+  your earcup) or **Lock** with the phone's own mic. It runs the finder again whenever the hum has
+  been gone for 8 s, so a different hum gets picked up too. If the plugged-in mic can't hear the
+  headphones (a USB-C adapter often reports a mic that isn't there), it goes back to Lock with the
+  phone's mic and says so. Lock still needs each tone tuned once by ear: it can't hear your ear.
+- **No ringing**: no tone plays without a hum to cancel. Lock starts the tones only once it has
+  locked, and fades them out when the hum stops (a fridge cycling off); Auto ANC turns each tone
+  off when its hum goes. When the hum is back they pick up within a couple of seconds, with your
+  tuning (Lock) or the measured headphones (Auto ANC), without measuring again.
 - **Output**: the **USB-C** adapter if it's plugged in, else your **Bluetooth** headphones (both
   picked for you). Under the device pickers it shows the delay the tones are sent ahead by, e.g.
   "Bluetooth delay 231 ms + mic 12 ms". The app reopens the audio when you plug or unplug
@@ -103,12 +117,14 @@ keeps the tones locked to the hum as the mains frequency wanders. It works the s
 **Auto ANC** (needs a mic inside one earcup). Fully automatic adaptive cancelling.
 - Mic: a cheap 3.5 mm lavalier through a TRRS headset splitter in the jack (the splitter takes the
   headphones too), or a USB-C lav mic. Tuck it inside the earcup pad, near your ear canal.
-- Find the hum in Lock mode first, switch to Auto ANC, then press **Start**. You'll hear short
-  tones while it measures the delay and the path from the headphones to the mic. After that it
-  adapts on its own and shows how many dB each tone is reduced at your ear.
+- Find the hum in Lock mode first (Automatic does this for you), switch to Auto ANC, then press
+  **Start**. You'll hear one short, quiet tone (−46 dBFS to start) while it measures the delay
+  and the path from the headphones to the mic. After that it adapts on its own and shows how many
+  dB each tone is reduced at your ear.
 - It keeps re-measuring that path, so it copes with volume changes, the cups shifting and a USB
-  mic running on its own clock. If something changes a lot it re-measures automatically, and
-  **Re-measure** forces it.
+  mic running on its own clock. It re-measures by itself when cancelling breaks down (louder than
+  no cancelling at all) or barely works (less than 3 dB for 10 s). If a tone still can't be
+  cancelled after that, it's left off rather than played for nothing. **Re-measure** forces it.
 
 **Manual** (no mic). Free-running tones at the frequency you type in. Mains hum drifts by a few
 hundredths of a hertz, so a perfect tuning slides out of line within seconds. Manual exists so you
@@ -116,8 +132,9 @@ can hear the tones without the mic.
 
 ## How it works
 
-- **Output**: four harmonics of the fundamental, each with a complex weight (level and phase),
-  smoothed per sample so changes never click. The output is capped at −20 dBFS per tone.
+- **Output**: up to eight harmonics of the fundamental, each with a complex weight (level and
+  phase), smoothed per sample so changes never click. The output is capped at −20 dBFS per tone.
+  One exact phasor per sample; harmonic k is its kth power, so eight cost about what four used to.
 - **Latency lead**: each weight is turned by 2π·k·f·(output + input delay), with the delay the
   platform reports. A change (f moving, the delay moving) glides through the same smoothing.
   Android reads it from AAudio timestamps against each callback's frame position; a 3-second
@@ -127,6 +144,14 @@ can hear the tones without the mic.
   more detectors, three DFT bins either side, measure the noise floor next to each tone.
 - **Lock**: a type-2 PLL on the lowest enabled harmonic. Its target phase is kept across
   dropouts, so the alignment you tuned comes back when the hum does.
+  - **Gate**: the tones fade in once it's locked and out (100 ms) when the hum's level falls
+    below 35 % of what it was. That's how it tells "the hum stopped" from "the mic now hears our
+    own tones leaking back", which would otherwise keep the PLL locked on itself and the tones
+    ringing.
+  - While the tones are off, a phase error is fixed by stepping both oscillators onto the hum at
+    once instead of slewing there: the tuning is kept and nobody hears the step. After a gap, it
+    takes two readings above the noise in a row before the PLL moves at all, and five fresh good
+    ones before the tones come back, so a lone noise spike can't kick it.
 - **Auto ANC**: per-harmonic narrowband LMS in the phasor domain, `W ← W − μ·E/Ŝ`.
   - **Loop delay** first: the probe is switched on and the mic read in ~20 ms blocks of whole
     cycles. Each block's response projected onto the final one goes 0 → 1, and a block the probe
@@ -139,6 +164,17 @@ can hear the tones without the mic.
     the mic hears them.
   - After that, Ŝ is tracked from every change in what's played. A ±5 % wobble guarantees there's
     always a change to learn from, at the cost of a −26 dB floor.
+  - **Hold**: when a tone's hum drops below 30 % of its level, the tone goes off and the path
+    is kept. Nothing is learned on the way down (the mic changing that much while the output
+    barely did would read as the path changing), and the PLL goes back to the frequency it held
+    while things were fine. When the hum is back for three steps, `W = −E/Ŝ` cancels it at once
+    and the PLL re-latches where the hum is.
+  - **Calibration** is one probe step, timed in short blocks. If those blocks already read every
+    tone's path clearly once the probe arrived, that's Ŝ, and the ± steps below are skipped.
+  - **Poor cancelling**: judged against the hum as measured with nothing playing (the running
+    estimate goes through Ŝ, and a wrong Ŝ can make a useless tone look like it's working).
+    Less than 3 dB for 10 s re-measures, at most once a minute; still that bad afterwards, and
+    the tone is left off.
   - A watchdog acts if the residual gets louder than the uncancelled hum for three steps. If the
     path only turned (a delay change), Ŝ is re-read from the last two steps as ΔE/ΔW, whatever the
     hum is doing, and cancelling picks up again at once. Otherwise it re-measures. The PLL holds
@@ -163,17 +199,24 @@ reading of 60 s, tuned once at the start.
 
 | Scenario | Median | Range |
 |---|---|---|
-| Auto ANC, wired, same clock | −22.9 dB | −17.5 to −32.3 |
-| Auto ANC, wired, 50 ppm clock drift, volume halved, cups shifted | −22.4 dB | −18.7 to −28.7 |
-| Auto ANC, **Bluetooth**, delay not reported (it measures 268 ms) | −20.0 dB | −17.6 to −23.6 |
-| Auto ANC, **Bluetooth**, headset 20 ppm off and its delay wobbling ±0.4 ms | −15.0 dB | −12.0 to −18.1 |
-| Auto ANC, **Bluetooth**, headset 40 ppm off, buffer re-sync (3 ms jump) | −20.9 dB | −17.3 to −24.3, back within a second |
-| Lock, wired | −24.0 dB | −20.0 to −28.5 |
-| Lock, **Bluetooth**, mains wandering ±0.03 Hz | −19.3 dB | −16.5 to −26.2 |
-| Lock, Bluetooth, same, without the latency lead (1.0.2) | −11.1 dB | −9.0 to −13.6 |
-| Lock, **Bluetooth**, delay steps 250 → 290 ms (codec change, reported) | −23.2 dB | −20.8 to −30.8 |
+| Auto ANC, wired, same clock | −23.1 dB | −18.1 to −32.6 |
+| Auto ANC, wired, 50 ppm clock drift, volume halved, cups shifted | −22.9 dB | −17.0 to −26.3 |
+| Auto ANC, **Bluetooth**, delay not reported (it measures 268 ms) | −18.9 dB | −15.7 to −24.8 |
+| Auto ANC, **Bluetooth**, headset 20 ppm off and its delay wobbling ±0.4 ms | −15.6 dB | −12.0 to −18.1 |
+| Auto ANC, **Bluetooth**, headset 40 ppm off, buffer re-sync (3 ms jump) | −20.8 dB | −17.7 to −25.2, back within a second |
+| Lock, wired | −23.5 dB | −20.0 to −27.4 |
+| Lock, **Bluetooth**, mains wandering ±0.03 Hz | −19.2 dB | −16.6 to −26.3 |
+| Lock, Bluetooth, same, without the latency lead (1.0.2) | −11.0 dB | −9.0 to −13.3 |
+| Lock, **Bluetooth**, delay steps 250 → 290 ms (codec change, reported) | −22.4 dB | −20.9 to −29.5 |
+| Auto ANC, hum with **six overtones** (60–360 Hz), all six cancelled | −19.9 dB | −15.7 to −24.6 |
+| **Hum stops for 12 s** (fridge cycling off), Lock: tones while it's off / 3 s after it's back | silent / −34.5 dB | silent / −17.3 to −50.9 |
+| Same, Auto ANC | silent / −19.9 dB | silent / −13.4 to −29.2, never re-measures |
+| Same, Auto ANC over **Bluetooth** | silent / −15.1 dB | ≤ −27 dB / −9.7 to −21.5, never re-measures |
 
-Also checked: Manual with the same tuning gets louder (+6 dB) within 10 s, which is why Lock exists;
+Also checked: with the headphones no longer reaching the ear at 180 Hz, Auto ANC notices within
+10 s, re-measures by itself, stops playing that tone and keeps cancelling the others; it never
+re-measures by itself when nothing went wrong (0 in 36 runs of 60–90 s, the delay wobble included).
+Manual with the same tuning gets louder (+6 dB) within 10 s, which is why Lock exists;
 the hum finder finds 60 Hz mains, 120 Hz transformer hum and a 237 Hz fan whine, and reports nothing
 in pure noise; with the mic outside the cup, Auto ANC fails with "the mic can't hear the
 headphones" and goes silent.

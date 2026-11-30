@@ -43,6 +43,7 @@ class MainActivity : Activity() {
     private lateinit var delayInfo: TextView
     private lateinit var warnings: TextView
     private lateinit var audioMsg: TextView
+    private lateinit var autoBox: CheckBox
     private lateinit var modeGroup: RadioGroup
     private val modeButtons = arrayOfNulls<RadioButton>(3)
     private lateinit var modeHelp: TextView
@@ -195,6 +196,12 @@ class MainActivity : Activity() {
         fillSpinners()
 
         col.addView(card("Mode") {
+            autoBox = CheckBox(this@MainActivity).apply {
+                text = "Automatic"
+                textSize = 16f
+                setOnCheckedChangeListener { _, on -> if (!updating) { Engine.setAuto(on); refresh() } }
+            }
+            addView(autoBox)
             modeGroup = RadioGroup(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
             listOf("Manual", "Lock", "Auto ANC").forEachIndexed { i, t ->
                 val b = RadioButton(this@MainActivity).apply {
@@ -390,8 +397,10 @@ class MainActivity : Activity() {
         updating = true
 
         modeButtons[mode]?.let { if (!it.isChecked) it.isChecked = true }
+        if (autoBox.isChecked != Engine.auto) autoBox.isChecked = Engine.auto
+        modeButtons.forEach { it?.isEnabled = !Engine.auto }
         val bt = onBluetooth()
-        modeHelp.text = when (mode) {
+        modeHelp.text = if (Engine.auto) autoHelp(mode) else when (mode) {
             Native.MODE_MANUAL -> "Plays the tones at a fixed frequency, no mic. Mains hum wanders a little, so a perfect tuning slides out of line within seconds."
             Native.MODE_LOCK -> "The phone's mic listens to the room and keeps the tones locked to the hum. Raise a tone until it changes the hum, sweep its phase until the hum dips, then fine-tune both. Keep the phone still near you." +
                 (if (bt) " Over Bluetooth it tunes the same way. If the headset glitches (a click or a dropout) and the hum comes back, nudge the phase again." else "")
@@ -423,7 +432,12 @@ class MainActivity : Activity() {
             tv.reduction.text = "%+.1f dB".format(ts.reductionDb)
             tv.reduction.setTextColor(if (ts.reductionDb < -10f) GREEN else ORANGE)
             tv.ancInfo.visibility = if (anc && t.enabled) View.VISIBLE else View.GONE
-            tv.ancInfo.text = if (ts.ancActive) "playing %.1f dBFS at %.0f°".format(ts.outDb, ts.outPhase) else "waiting"
+            tv.ancInfo.text = when {
+                ts.ancActive -> "playing %.1f dBFS at %.0f°".format(ts.outDb, ts.outPhase)
+                ts.held -> "on hold: no hum here right now"
+                ts.muted -> "left off: the mic can't hear this one the way your ear does"
+                else -> "waiting"
+            }
             tv.controls.visibility = if (!anc && t.enabled) View.VISIBLE else View.GONE
             if (!tv.dragging) {
                 tv.level.progress = Math.round((t.levelDb + 80f) / 0.5f)
@@ -449,17 +463,29 @@ class MainActivity : Activity() {
         updating = false
     }
 
+    private fun autoHelp(mode: Int) = if (mode == Native.MODE_ANC)
+        "Auto ANC with the mic in your earcup: it finds the hum, measures your headphones and keeps the hum cancelled, " +
+            "measuring again by itself when it needs to. When the hum stops the tones go quiet, and they're back when it is."
+    else
+        "Lock with the phone's mic: it finds the hum and follows it, and the tones go quiet when the hum stops. Lock can't " +
+            "hear your ear, so tune each tone once by ear below (level until the hum changes, then phase until it dips). " +
+            "For hands-off cancelling, plug a small mic into the phone and tuck it inside an earcup: Automatic switches to Auto ANC."
+
     private fun statusLine(st: Engine.Status): Pair<String, Int> {
         val mode = Engine.mode
         val f = "%.3f".format(st.freq)
+        if (Engine.auto && Engine.armed) Engine.autoNote?.let { return it to ORANGE }
         if (mode == Native.MODE_MANUAL) return "Free-running at $f Hz" to GREY
         if (!st.inputActive) return "No mic open" to RED
         if (mode == Native.MODE_LOCK) {
+            if (Engine.armed && !st.tonesOn && !st.humPresent) return "No hum right now: tones off until it's back" to GREY
             return if (st.locked) "Locked to the hum at $f Hz" to GREEN
             else "Listening for the hum near %.3f Hz…".format(Engine.fundamental) to ORANGE
         }
+        if (st.ancState == Native.ANC_RUNNING && !st.tonesOn)
+            return "The hum stopped: tones off, cancelling again as soon as it's back" to GREY
         return when (st.ancState) {
-            Native.ANC_IDLE -> "Press Start" to GREY
+            Native.ANC_IDLE -> (if (Engine.armed) "Starting…" else "Press Start") to GREY
             Native.ANC_CALIBRATING -> (if (st.loopDelayMs < 0) "Measuring the delay and headphones → mic (short tones)…"
                                        else "Measuring headphones → mic (short tones)…") to ORANGE
             Native.ANC_RUNNING -> {
@@ -516,6 +542,7 @@ class MainActivity : Activity() {
             w += "This phone has no unprocessed mic, so HumKiller uses the voice-recognition one. Very low hum may read weaker."
         if (Engine.micSilent)
             w += "The mic is sending pure silence. Check that HumKiller has microphone permission."
+        if (Engine.auto) Engine.autoWarning?.let { w += it }
         return w
     }
 
