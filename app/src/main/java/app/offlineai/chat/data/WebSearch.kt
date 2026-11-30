@@ -84,9 +84,12 @@ object WebSearch {
         // a request for something on a named site ("on TikTok", "reddit posts about…"): that site's pages, as links
         val site = platformOf(q)
         if (site != null && site != "youtube" && (onPlatform(q) || isVideo(q) || FIND.containsMatchIn(q)) && !cancelled.get()) {
-            val r = runCatching { onSite(q, PLATFORMS.getValue(site), budget) }.getOrNull()
+            val domain = PLATFORMS.getValue(site)
+            val r = runCatching { onSite(q, domain, budget) }.getOrNull()
             if (cancelled.get()) return WebResult(q, emptyList(), "")
             if (r != null) return r
+            // nothing there: said so, rather than the web at large (it found a video game called Teardown)
+            return WebResult(q, emptyList(), "", "The search engines found nothing on $domain for \"${siteQuery(q)}\".")
         }
         // a request for a video: YouTube's own results (title, channel, length, link), not pages about the topic
         if (isVideo(q) && (site == null || site == "youtube") && !cancelled.get()) {

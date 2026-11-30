@@ -247,12 +247,10 @@ fun main() {
         "gemini, live: a wrong key is said plainly (${gr.error})")
     val tt = WebSearch.run(WebSearch.ownDevice(fu, "Samsung Galaxy S24 FE"), 1500, WebSearch.Engine.DuckDuckGo,
         java.util.concurrent.atomic.AtomicBoolean(false), 8) {}
-    if (tt.sources.isNotEmpty()) {
-        println("      " + tt.context.lines().take(3).joinToString("\n      "))
-        check(tt.context.startsWith(WebSearch.LINKS) && tt.sources.all { it.domain.endsWith("tiktok.com") }, "run: TikTok asked for, TikTok links given")
-    } else {
-        println("  (no TikTok results here: ${tt.error})")
-    }
+    // (live: the engines do not always have TikTok results for a machine in a data centre)
+    check(tt.sources.all { it.domain.endsWith("tiktok.com") } &&
+        (tt.context.startsWith(WebSearch.LINKS) || tt.error?.contains("nothing on tiktok.com") == true),
+        "run: TikTok asked for, TikTok links or nothing (${tt.sources.size} links, ${tt.error ?: "no error"})")
     val live = runCatching { WebSearch.pageText(WebSearch.fetch("https://example.com/")) }
     if (live.isSuccess) {
         val t = live.getOrThrow()
