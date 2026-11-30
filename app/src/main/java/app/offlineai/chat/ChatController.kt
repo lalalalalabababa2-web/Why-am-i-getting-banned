@@ -410,6 +410,10 @@ class ChatController(private val app: App) {
         if (generating) app.engine.stop()
     }
 
+    /** When the reply being written was asked for: one that shows nothing for long says so. */
+    var replyAskedAt = 0L
+        private set
+
     /** Why Gemini could not write the reply being written on the phone instead (null: it was not asked). */
     private var onlineFallback: String? = null
 
@@ -471,6 +475,7 @@ class ChatController(private val app: App) {
             model = if (partner != null) "$name + ${partner.displayName}" else name,
         )
         byGemini = online
+        replyAskedAt = SystemClock.uptimeMillis()
         continuedFrom = continuing?.let { it.content to it.reasoning }
         if (continuing == null && earlier.isNotEmpty()) {
             reply.versions.addAll(earlier)
@@ -511,9 +516,19 @@ class ChatController(private val app: App) {
         val cancel = AtomicBoolean(false)
         onlineCancel = cancel
         Thread({
-            val r = Gemini.reply(key, geminiModel, system, turns, hard, cancel, google = googleFor != null) { reasoning, content ->
+            val r = Gemini.reply(key, geminiModel, system, turns, hard, cancel, google = googleFor != null,
+                status = { what ->
+                    main.post {
+                        if (streaming === reply && reply.content.isEmpty() && reply.reasoning.isEmpty()) {
+                            webStatus = what
+                            status()
+                            replyUpdated()
+                        }
+                    }
+                }) { reasoning, content ->
                 main.post {
                     if (streaming !== reply) return@post
+                    webStatus = null
                     if (genStartedAt == 0L) genStartedAt = SystemClock.uptimeMillis()
                     reply.reasoning = reasoning
                     reply.content = content
@@ -529,6 +544,7 @@ class ChatController(private val app: App) {
             }
             main.post {
                 if (onlineCancel === cancel) onlineCancel = null
+                if (webCancel == null) webStatus = null
                 // Google busy, out of free uses for now, or out of reach: the model on the phone answers instead
                 val local = app.engine.loaded
                 if (r.busy && !cancel.get() && local != null && streaming === reply && replyConversation === conversation) {

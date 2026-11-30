@@ -118,7 +118,14 @@ class MessageAdapter(
         val i = messages.indexOfFirst { it === app.chat.streaming }
         if (i >= 0) {
             notifyItemChanged(i, PAYLOAD_STREAM)
-            shown = messages.map { it.id to fingerprint(it) }
+            // only the reply being written changed: the others keep their fingerprints (all of them
+            // were worked out again for every few words before, a long chat's every message)
+            val m = messages[i]
+            shown = if (shown.size == messages.size && shown.getOrNull(i)?.first == m.id) {
+                shown.toMutableList().also { it[i] = m.id to fingerprint(m) }
+            } else {
+                messages.map { it.id to fingerprint(it) }
+            }
         }
     }
 

@@ -59,7 +59,7 @@ object Disguise {
     }
 
     /** Raised when the game's icon or name changes, so the launcher is made to show the new ones. */
-    const val GAME_ICON = 2
+    const val GAME_ICON = 3
 
     /**
      * Launchers keep an entry's icon and name as they first saw them: after an update that changed

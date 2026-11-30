@@ -104,7 +104,7 @@ object Gemini {
      */
     fun reply(
         key: String, model: String, system: String, turns: List<Turn>, hard: Boolean, cancelled: AtomicBoolean,
-        google: Boolean = false, update: (reasoning: String, content: String) -> Unit,
+        google: Boolean = false, status: (String) -> Unit = {}, update: (reasoning: String, content: String) -> Unit,
     ): Reply {
         val started = System.currentTimeMillis()
         val chat = merged(turns)
@@ -114,6 +114,13 @@ object Gemini {
             // a busy server gets a second try after a moment before the next model is asked
             for (attempt in 0..1) {
                 if (cancelled.get()) return done("", "", 0, "stopped", 0, started).copy(model = m)
+                // what it is doing, until the first words come (it was "Starting…" all along)
+                status(when {
+                    attempt > 0 -> "Gemini is busy: trying again…"
+                    m != model -> "Asking ${label(m)} instead…"
+                    google -> "Asking Gemini, which searches with Google…"
+                    else -> "Asking Gemini…"
+                })
                 var r = send(key, m, body(system, chat, hard, thinking = true, google = google), cancelled, update, started)
                 // Google Search not offered to this key or model (or its free uses spent): said so, the app searches instead
                 if (google && !r.ok && r.code in setOf(400, 403, 429) && SEARCH_REFUSED.containsMatchIn(r.error)) {
@@ -187,9 +194,10 @@ object Gemini {
         var blocked = ""
         val found = ArrayList<WebSource>()
         val c = (URL("$API/models/${model.removePrefix("models/")}:streamGenerateContent?alt=sse").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            // thinking can take a while before the first words
-            readTimeout = 180_000
+            connectTimeout = 10_000
+            // the longest wait for the next piece: its thinking summaries keep coming while it thinks,
+            // so a connection silent this long has stalled (it waited three minutes before)
+            readTimeout = 75_000
             requestMethod = "POST"
             doOutput = true
             setRequestProperty("Content-Type", "application/json")

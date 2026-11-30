@@ -1352,6 +1352,9 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
                 "Looking at attachment ${c.mediaIndex + 1} of ${c.mediaTotal}…$hot"
             c.generating && c.promptTotal > 0 && c.promptDone < c.promptTotal -> "Reading ${c.promptDone} of ${c.promptTotal} tokens${c.promptEtaLabel()}$hot"
             c.generating && c.generated > 1 -> String.format(Locale.US, "Writing · %.1f tok/s", c.tokensPerSecond()) + hot
+            // nothing from the model for a while: what is going on, and what to do
+            c.generating && android.os.SystemClock.uptimeMillis() - c.replyAskedAt > 20_000 ->
+                (if (e.phase == EngineController.Phase.BUSY) "Still starting: the phone is slow right now (■ stops it)" else "Still starting… (■ stops it)") + hot
             c.generating -> "Starting…$hot"
             loaded == null && e.lastError != null -> {
                 subtitle.setTextColor(Palette.danger)
