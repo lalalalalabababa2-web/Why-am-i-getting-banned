@@ -225,7 +225,9 @@ class ChatController(private val app: App) {
         draftAttachments.clear()
         if (conversation.title.isBlank()) {
             conversation.title = text.trim().lineSequence().firstOrNull()?.take(60)?.ifBlank { null }
-                ?: when (attachments.firstOrNull()?.kind) { "video" -> "A video"; "audio" -> "A recording"; else -> "A picture" }
+                ?: when (attachments.firstOrNull()?.kind) {
+                    "video" -> "A video"; "audio" -> "A recording"; "file" -> attachments.first().name.ifBlank { "A file" }; else -> "A picture"
+                }
         }
         app.settings.lastChatId = conversation.id
         save()
@@ -574,9 +576,10 @@ class ChatController(private val app: App) {
                     googleFor.webRead = 0
                 }
                 if (r.ok && r.model.isNotEmpty() && r.model != geminiModel) reply.model = Gemini.label(r.model)
+                // a speed only when the words came over a while ("35000 tok/s" for a reply that came in one piece)
                 val gen = (r.totalMs - r.firstMs).toDouble()
                 finish(reply, ChatOutcome(r.ok, r.content, r.reasoning, r.error, 0, 0, 0, r.tokens,
-                    0.0, if (r.firstMs > 0) gen else 0.0, r.firstMs.toDouble(), 0, if (r.ok) r.stop else "error"))
+                    0.0, if (r.firstMs > 0 && gen >= 400) gen else 0.0, r.firstMs.toDouble(), 0, if (r.ok) r.stop else "error"))
             }
         }, "gemini").start()
     }
@@ -591,9 +594,10 @@ class ChatController(private val app: App) {
         val lastUser = msgs.lastOrNull { it.role == "user" }
         return msgs.map { m ->
             var text = (if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content) +
+                filesText(m, budget = if (m === lastUser) 400_000 else 20_000) +
                 (if (m === lastUser) aboutYouNote(m, Gemini.label(app.settings.geminiModel), "Google, reached online") else "")
             val pictures = if (m === lastUser) {
-                m.attachments.filter { it.kind != "audio" }.flatMap { a -> a.files.take(if (a.kind == "video") 8 else 1) }
+                m.attachments.filter { it.kind == "image" || it.kind == "video" }.flatMap { a -> a.files.take(if (a.kind == "video") 8 else 1) }
                     .map { java.io.File(it) }.filter { it.isFile }.take(20)
             } else {
                 emptyList()
@@ -796,7 +800,8 @@ class ChatController(private val app: App) {
             val prev = last
             if (prev != null && prev.getString("role") == m.role) {
                 prev.put("content", prev.getString("content") + "\n\n" +
-                    (if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content))
+                    (if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content) +
+                    filesText(m, budget = if (m === lastUser) (model.nCtx * 2).coerceIn(2_000, 60_000) else OLD_FILE_CHARS))
                 if (media != null) {
                     val into = prev.optJSONArray("media") ?: JSONArray().also { prev.put("media", it) }
                     for (k in 0 until media.length()) into.put(media.get(k))
@@ -805,6 +810,8 @@ class ChatController(private val app: App) {
             }
             // a message searched on the web goes to the model with what the search found in front of it
             val text = (if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content) +
+                // (an earlier message's files only in part: the whole of each, every turn, filled the context)
+                filesText(m, budget = if (m === lastUser) (model.nCtx * 2).coerceIn(2_000, 60_000) else OLD_FILE_CHARS) +
                 (if (m === lastUser) aboutYouNote(m, model.displayName, app.models.find(model.key)?.catalog?.maker) else "")
             val j = JSONObject().put("role", m.role).put("content", text)
             // a team reply's separate answers stay out of the conversation; only its reply goes back
@@ -852,6 +859,22 @@ class ChatController(private val app: App) {
             "\n\n(About you, if it helps: you are Nyx, an AI assistant app that runs on this phone. The model writing " +
                 "this reply is $model" + (if (maker.isNullOrBlank()) "" else " ($maker)") + ".)"
 
+    /**
+     * The files attached to [m] as the model reads them (FileImport made their text), after the
+     * message: all of them in about [budget] characters, cut where they would not fit.
+     */
+    private val OLD_FILE_CHARS = 1_500
+
+    private fun filesText(m: ChatMessage, budget: Int): String {
+        val files = m.attachments.filter { it.kind == "file" }
+        if (files.isEmpty()) return ""
+        val each = budget / files.size
+        return files.joinToString("") { a ->
+            val t = runCatching { java.io.File(a.files.first()).readText() }.getOrDefault("(the file's text is gone)")
+            "\n\n[Attached file: ${a.name}]\n" + (if (t.length > each) t.take(each) + "\n[… the rest of it did not fit]" else t)
+        }
+    }
+
     /** The system prompt: the one set in Settings, and what Nyx remembers about you (Memory). */
     private fun systemPrompt(): String =
         listOf(conversation.characterPrompt.ifBlank { app.settings.systemPrompt.trim() }, app.memory.prompt())
@@ -865,6 +888,8 @@ class ChatController(private val app: App) {
         if (list.isEmpty()) return null
         val arr = JSONArray()
         for (a in list) {
+            // (a file reaches the model as text after the message: filesText)
+            if (a.kind == "file") continue
             for ((k, path) in a.files.withIndex()) {
                 if (!java.io.File(path).isFile) continue
                 // a video says what it is before its first frame, then each frame its time

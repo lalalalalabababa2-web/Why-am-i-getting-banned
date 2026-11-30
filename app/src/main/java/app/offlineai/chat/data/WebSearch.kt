@@ -61,6 +61,24 @@ object WebSearch {
         val want = sites.coerceIn(MIN_SITES, MAX_SITES)
         val q = normalize(query.replace(Regex("\\s+"), " ").trim().take(300))
         if (q.isEmpty()) return WebResult(q, emptyList(), "", "Nothing to search for.")
+        // the same search again soon (asked again, written again): what it found, at once
+        val key = "$q|${engine.javaClass.simpleName}|$want|$budget"
+        synchronized(recent) {
+            recent[key]?.let { (at, r) -> if (System.currentTimeMillis() - at < RECENT_MS) return r }
+        }
+        return find(q, budget, engine, cancelled, want, status).also { r ->
+            if (r.sources.isNotEmpty() && !cancelled.get()) synchronized(recent) {
+                recent[key] = System.currentTimeMillis() to r
+                while (recent.size > 20) recent.remove(recent.keys.first())
+            }
+        }
+    }
+
+    /** Searches found lately, by search: (when, what it found). */
+    private val recent = LinkedHashMap<String, Pair<Long, WebResult>>()
+    private const val RECENT_MS = 10 * 60_000L
+
+    private fun find(q: String, budget: Int, engine: Engine, cancelled: AtomicBoolean, want: Int, status: (String) -> Unit): WebResult {
         status("Searching the web…")
         var why: String? = null
         // a request for something on a named site ("on TikTok", "reddit posts about…"): that site's pages, as links

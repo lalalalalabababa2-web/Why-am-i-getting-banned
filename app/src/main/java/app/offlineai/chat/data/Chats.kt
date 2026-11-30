@@ -13,14 +13,14 @@ import java.util.concurrent.TimeUnit
  * is kept as a few frames (pictures), each with the time it was taken from.
  */
 class Attachment(
-    val kind: String,                       // "image", "video" or "audio"
+    val kind: String,                       // "image", "video", "audio" or "file" (its readable text in files[0])
     val files: List<String>,                // absolute paths; a video's frames in order
     val labels: List<String> = emptyList(), // per file: a video frame's time, e.g. "[0m4.0s]"
     val name: String = "",                  // what it was called on the phone
     val durationMs: Long = 0,
 ) {
     /** A picture to show for it: the picture itself, or a video's first frame. */
-    val preview: String? get() = if (kind == "audio") null else files.firstOrNull()
+    val preview: String? get() = if (kind == "audio" || kind == "file") null else files.firstOrNull()
 
     fun toJson(): JSONObject = JSONObject()
         .put("kind", kind).put("files", JSONArray(files)).put("labels", JSONArray(labels))

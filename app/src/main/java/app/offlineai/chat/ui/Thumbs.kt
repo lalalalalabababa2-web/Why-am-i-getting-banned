@@ -82,17 +82,31 @@ object Thumbs {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 background = rounded(Palette.surface2, radius, ctx.dp(1), Palette.border)
-                contentDescription = "Sound recording"
+                contentDescription = if (a.kind == "file") "File ${a.name}" else "Sound recording"
+            }
+            val icon = when {
+                a.kind == "file" -> R.drawable.ic_file
+                a.name.isBlank() -> R.drawable.ic_mic
+                else -> R.drawable.ic_audio
             }
             box.addView(ImageView(ctx).apply {
-                setImageDrawable(ContextCompat.getDrawable(ctx, if (a.name.isBlank()) R.drawable.ic_mic else R.drawable.ic_audio)
-                    ?.mutate()?.apply { setTint(Palette.accent) })
+                setImageDrawable(ContextCompat.getDrawable(ctx, icon)?.mutate()?.apply { setTint(Palette.accent) })
             })
+            if (a.kind == "file" && sizeDp >= 64) {
+                // its name, shortened to fit under the icon
+                box.addView(ctx.text(a.name, 10f, Palette.text2).apply {
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                    gravity = Gravity.CENTER
+                    setPadding(ctx.dp(4), ctx.dp(2), ctx.dp(4), 0)
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            }
             frame.addView(box, FrameLayout.LayoutParams(size, size))
         }
         if (a.kind != "image") {
             val badge = ctx.text(
-                (if (a.kind == "video") "▶ " else "") + duration(a.durationMs), 11f, 0xFFFFFFFF.toInt(), bold = true,
+                if (a.kind == "file") a.labels.firstOrNull() ?: "FILE" else (if (a.kind == "video") "▶ " else "") + duration(a.durationMs),
+                11f, 0xFFFFFFFF.toInt(), bold = true,
             ).apply {
                 background = rounded(0x99000000.toInt(), ctx.dp(6).toFloat())
                 setPadding(ctx.dp(5), ctx.dp(1), ctx.dp(5), ctx.dp(1))
@@ -118,6 +132,20 @@ object Thumbs {
 
     /** Shows a picture (or a video's frames, one after another) full size. */
     fun show(ctx: Context, a: Attachment) {
+        if (a.kind == "file") {
+            // what the model reads of it
+            val text = runCatching { java.io.File(a.files.first()).readText() }.getOrDefault("(the file's text is gone)")
+            val body = ctx.text(text.take(20_000) + (if (text.length > 20_000) "\n…" else ""), 13f, Palette.text2).apply {
+                setTextIsSelectable(true)
+                setPadding(ctx.dp(20), ctx.dp(8), ctx.dp(20), ctx.dp(8))
+            }
+            AlertDialog.Builder(ctx)
+                .setTitle(a.name)
+                .setView(android.widget.ScrollView(ctx).apply { addView(body) })
+                .setPositiveButton("Close", null)
+                .show()
+            return
+        }
         if (a.kind == "audio") {
             AlertDialog.Builder(ctx)
                 .setTitle(if (a.name.isBlank()) "Recording" else a.name)

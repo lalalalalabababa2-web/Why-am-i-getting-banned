@@ -110,8 +110,11 @@ object Gemini {
         val chat = merged(turns)
         if (chat.isEmpty()) return failed("There is no message to answer.", started)
         var last: Reply? = null
-        for (m in (listOf(model) + FALLBACKS).distinct()) {
-            // a busy server gets a second try after a moment before the next model is asked
+        // models found busy lately go last: asking one first cost ten seconds before it said so
+        val now = System.currentTimeMillis()
+        val order = (listOf(model) + FALLBACKS).distinct().sortedBy { if ((busyUntil[it] ?: 0L) > now) 1 else 0 }
+        for (m in order) {
+            // a busy server is asked again only when it is the last one left (the others are quicker to try)
             for (attempt in 0..1) {
                 if (cancelled.get()) return done("", "", 0, "stopped", 0, started).copy(model = m)
                 // what it is doing, until the first words come (it was "Starting…" all along)
@@ -130,10 +133,14 @@ object Gemini {
                 if (!r.ok && r.error.startsWith(THINKING_REFUSED)) {
                     r = send(key, m, body(system, chat, hard, thinking = false, google = google), cancelled, update, started)
                 }
-                if (r.ok || cancelled.get()) return r.copy(model = m)
+                if (r.ok || cancelled.get()) {
+                    if (r.ok) busyUntil.remove(m)
+                    return r.copy(model = m)
+                }
+                if (r.code == 429 || r.code >= 500) busyUntil[m] = System.currentTimeMillis() + BUSY_MS
                 // (a stand-in Google no longer offers says nothing worth showing)
                 if (m == model || r.code != 404) last = r.copy(model = m)
-                if (r.code >= 500 && attempt == 0 && pause(1500, cancelled)) continue
+                if (r.code >= 500 && attempt == 0 && m == order.last() && pause(1500, cancelled)) continue
                 break
             }
             // only a busy model, one out of free uses or one Google no longer offers makes way for another
@@ -142,6 +149,10 @@ object Gemini {
         }
         return last ?: failed("Gemini did not answer.", started)
     }
+
+    /** Models that answered busy or out of free uses lately, until when they are asked last. */
+    private val busyUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private const val BUSY_MS = 10 * 60_000L
 
     /** Waits [ms] unless stopped meanwhile; true when it waited it all. */
     private fun pause(ms: Long, cancelled: AtomicBoolean): Boolean {
@@ -174,8 +185,9 @@ object Gemini {
         if (system.isNotBlank()) body.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
         if (thinking) {
             // a summary of its thinking shows while it thinks, instead of a long pause
-            val tc = JSONObject().put("includeThoughts", true)
-            if (hard) tc.put("thinkingLevel", "HIGH")
+            // light thinking unless Think is on: "Hi" waited for a long think before (models that
+            // take no level are asked again without one)
+            val tc = JSONObject().put("includeThoughts", true).put("thinkingLevel", if (hard) "HIGH" else "LOW")
             body.put("generationConfig", JSONObject().put("thinkingConfig", tc))
         }
         return body

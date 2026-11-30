@@ -7,9 +7,17 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 20
+    const val VERSION = 21
 
     private val ITEMS = listOf(
+        "Attach any file" to "Paperclip, File: APKs (name, package, version, permissions, what it is built with), ZIPs " +
+            "(what is inside and its text files), PDFs (as pictures of their pages), Word, Excel, PowerPoint, code, text, " +
+            "anything (its readable strings). Read here on the phone; the model or Gemini gets what was read.",
+        "Pictures for Gemini" to "With Gemini writing every reply, photos and videos can be attached even when the model on " +
+            "the phone cannot see pictures.",
+        "Faster Gemini" to "A model found busy is asked last for ten minutes (it took ten seconds to say so), quick " +
+            "messages think lightly unless Think is on, and the speed under a reply is no longer nonsense.",
+        "Quicker repeat searches" to "The same search within ten minutes (asked again, written again) answers at once.",
         "No more stuck \"Starting…\"" to "While Gemini answers you see what it is doing (asking, searching with Google, " +
             "trying again while Google is busy), a connection that stalls gives up after a minute instead of three, " +
             "and a reply that shows nothing for 20 seconds says so and how to stop it.",

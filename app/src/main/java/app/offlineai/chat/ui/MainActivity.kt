@@ -36,6 +36,7 @@ import app.offlineai.chat.R
 import app.offlineai.chat.data.Attachment
 import app.offlineai.chat.data.Catalog
 import app.offlineai.chat.data.Device
+import app.offlineai.chat.data.FileImport
 import app.offlineai.chat.data.MediaImport
 import app.offlineai.chat.data.PictureDetail
 import app.offlineai.chat.data.ModelStore
@@ -95,6 +96,10 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
     }
     private val pickSound = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importMedia("audio", listOf(uri))
+    }
+    /** Any files: APK, ZIP, PDF, code, documents… (read here on the phone, see FileImport). */
+    private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) importMedia("file", uris.take(6))
     }
     private val askMic = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) record() else toast("Recording needs the microphone permission.")
@@ -619,12 +624,14 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         }
         val loaded = app.engine.loaded
         val local = loaded?.let { app.models.find(it.key) }
-        if (loaded == null || local == null) {
+        // Gemini writing every reply sees pictures whatever the model on the phone can do
+        val online = app.settings.geminiAlways && app.geminiReady
+        if ((loaded == null || local == null) && !online) {
             toast("Load a model first.")
             return
         }
-        val sees = loaded.info.vision
-        val hears = loaded.info.audio
+        val sees = online || loaded?.info?.vision == true
+        val hears = !online && loaded?.info?.audio == true
         val sheet = Sheet(this, "Add to your message")
         if (app.settings.webSearch) {
             sheet.item("Web search is on", R.drawable.ic_globe, "Tap to turn it off: then nothing leaves the phone") { setWebSearch(false) }
@@ -651,7 +658,10 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
             sheet.item("Record sound", R.drawable.ic_mic) { mic() }
             sheet.item("Sound file", R.drawable.ic_audio) { pickSound.launch(arrayOf("audio/*")) }
         }
-        if (!sees && !hears) {
+        sheet.item("File", R.drawable.ic_file, "APK, ZIP, PDF, code, Word, Excel… anything: read here on the phone") {
+            pickFiles.launch(arrayOf("*/*"))
+        }
+        if (!sees && !hears && local != null) {
             val extra = local.catalog?.pictures
             if (extra != null && !local.hasPictures) {
                 sheet.item("Add picture support", R.drawable.ic_image, "A ${ModelStore.formatBytes(extra.sizeBytes)} download for ${local.displayName}") {
@@ -681,6 +691,12 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
                     when (kind) {
                         "image" -> MediaImport.image(ctx, uri, dir, detail.maxSide, closeUps = detail == PictureDetail.FINEST)
                         "video" -> MediaImport.video(ctx, uri, dir, frames, detail.maxSide)
+                        // a PDF's pages as pictures (Android reads no PDF text); anything else as its readable text
+                        "file" -> if (FileImport.isPdf(MediaImport.displayName(ctx, uri), ctx.contentResolver.getType(uri))) {
+                            FileImport.pdf(ctx, uri, dir, maxOf(detail.maxSide, 1024))
+                        } else {
+                            FileImport.file(ctx, uri, dir)
+                        }
                         else -> MediaImport.audio(ctx, uri, dir, Settings.MAX_SOUND_SECONDS)
                     }
                 }

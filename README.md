@@ -380,6 +380,18 @@ Small talk ("hi", "thanks") and questions about Nyx itself ("when were you creat
 you?") are never searched, even on Always ("created" alone found Bible verses); for those, the
 model is told which app and model it is.
 
+## Files
+
+The paperclip's File takes anything, read here on the phone (`data/FileImport.kt`) into the text
+the model gets after the message (as much as the context holds for the last message, 1,500
+characters of an earlier one's): text and code as they are; an APK as Android itself reads it
+(name, package, version, SDK levels, permissions, components) with its files, DEX count, native
+ABIs and the engine it was built with (Unity, IL2CPP, Unreal, Godot, Flutter…); a ZIP's files with
+the text of its small text files; Word, Excel, PowerPoint, OpenDocument and EPUB files' words;
+anything else its first bytes and readable strings (as `strings` prints them). A PDF becomes
+pictures of its first eight pages (Android reads no PDF text), for models that see pictures and
+for Gemini. The share sheet does not list the app, so it stays hidden behind the game.
+
 ## Gemini, online
 
 Off unless you set it up (Settings, Gemini): with your own API key, free at aistudio.google.com,
