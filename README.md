@@ -10,7 +10,7 @@ browser when Android asks. New builds install over old ones and keep models and 
 
 | | |
 |---|---|
-| Engine | [llama.cpp](https://github.com/ggml-org/llama.cpp) release b12670, as a submodule in `third_party/llama.cpp` |
+| Engine | [llama.cpp](https://github.com/ggml-org/llama.cpp) release b12855, as a submodule in `third_party/llama.cpp` |
 | Pictures | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (pinned, `third_party/stable-diffusion.cpp`) on llama.cpp's ggml |
 | Model format | GGUF, any architecture llama.cpp supports (Gemma 4, Qwen3.5 and its fine-tunes, Qwen3-VL, Spark-X2.6, Llama, Mistral, …) |
 | Platform | Android 11+ (API 30), arm64-v8a |
@@ -249,8 +249,11 @@ thread.
 ## Changes to llama.cpp and stable-diffusion.cpp
 
 `third_party/patches/` holds the app's own changes, applied to the submodules at build time by
-`apply.sh` (the Android build and the test scripts run it); they apply unchanged to b12800, the
-llama.cpp the app is built on now. For b12670 they were moved onto
+`apply.sh` (the Android build and the test scripts run it). The app is built on llama.cpp b12855:
+`0005` was moved past its new check of flash attention's indexed bias (the 8-bit picture path
+still steps aside for any extra input, that bias included); the others apply unchanged.
+stable-diffusion.cpp stays at b9d7176: its 67 newer commits are for GPUs, servers and video, and
+both its patches would have to be moved for nothing a phone's CPU uses. For b12670 they were moved onto
 ggml's new mul_mat, which runs a multi-row kernel's rows as separate streams of the chunk: the
 4x4 kernels write four streams by four columns, and a fourth case in its de-interleave puts them
 back (`tools/host-test/test_q1q2_mulmat.c` checks 324 shapes against a plain reference, with and

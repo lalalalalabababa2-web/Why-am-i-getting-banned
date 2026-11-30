@@ -7,9 +7,15 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 19
+    const val VERSION = 20
 
     private val ITEMS = listOf(
+        "No more stuck \"Starting…\"" to "While Gemini answers you see what it is doing (asking, searching with Google, " +
+            "trying again while Google is busy), a connection that stalls gives up after a minute instead of three, " +
+            "and a reply that shows nothing for 20 seconds says so and how to stop it.",
+        "New game icon" to "Ping Pong Pro has two crossed bats and a ball on its table.",
+        "Updated" to "Newest llama.cpp (b12855) with all of this app's speed-ups carried over; Android libraries updated; " +
+            "a smoother chat while long replies are written.",
         "Kestrel 4B Coder" to "The best fast coder for this phone: writes working code nearly as often as a 9B model at " +
             "the speed of a 4B one, and drafts ahead to write faster still. In the list of models.",
         "Gemini keeps going" to "When Google's servers are busy (503) or a model's free uses are spent, Nyx tries again, " +
