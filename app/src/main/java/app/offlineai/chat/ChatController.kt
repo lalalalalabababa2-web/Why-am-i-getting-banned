@@ -3,6 +3,7 @@ package app.offlineai.chat
 import android.os.SystemClock
 import app.offlineai.chat.data.Attachment
 import app.offlineai.chat.data.ChatMessage
+import app.offlineai.chat.data.CodeEdits
 import app.offlineai.chat.data.Gemini
 import app.offlineai.chat.data.Conversation
 import app.offlineai.chat.data.Version
@@ -351,7 +352,8 @@ class ChatController(private val app: App) {
         // (a character's greeting stays: it is not a reply)
         while (msgs.isNotEmpty() && msgs.last().role == "assistant" && !msgs.last().greeting) msgs.removeAt(msgs.size - 1)
         if (msgs.none { it.role == "user" }) return
-        startReply(model, earlier = earlier.takeLast(MAX_VERSIONS - 1), gemini = online)
+        val whole = old?.stats?.contains("could not be put into the code") == true
+        startReply(model, earlier = earlier.takeLast(MAX_VERSIONS - 1), gemini = online, edit = !whole)
     }
 
     /** Gemini writes the last reply again, online: kept next to the phone's (flip with ‹ ›). */
@@ -416,6 +418,19 @@ class ChatController(private val app: App) {
     var replyAskedAt = 0L
         private set
 
+    /** What putting the changed lines into the code did, for the reply's stats. */
+    private var editDone = ""
+
+    /** The code the reply being written changes (CodeEdits), and whether it is in your message; null: it writes freely. */
+    private var editBase: CodeEdits.Code? = null
+    private var editInMessage = false
+
+    /** What the model is told to change the code with only the changed lines, after your last message. */
+    private fun editNote(m: ChatMessage, lastUser: ChatMessage?): String {
+        val base = editBase ?: return ""
+        return if (m === lastUser && m.content != NEXT_MESSAGE) CodeEdits.instruction(base, editInMessage) else ""
+    }
+
     /** Why Gemini could not write the reply being written on the phone instead (null: it was not asked). */
     private var onlineFallback: String? = null
 
@@ -465,7 +480,7 @@ class ChatController(private val app: App) {
     }
 
     private fun startReply(model: LoadedModel?, continuing: ChatMessage? = null, earlier: List<Version> = emptyList(),
-                           searchFor: ChatMessage? = null, gemini: Boolean = false) {
+                           searchFor: ChatMessage? = null, gemini: Boolean = false, edit: Boolean = true) {
         // (Gemini carries on nothing: a reply cut short is carried on by the model on the phone)
         val online = gemini && continuing == null
         if (!online && model == null) return
@@ -478,6 +493,17 @@ class ChatController(private val app: App) {
         )
         byGemini = online
         replyAskedAt = SystemClock.uptimeMillis()
+        // a change asked for to code already in the chat: only the changed lines are asked for
+        editBase = null
+        if (continuing == null && team == 0 && edit && app.settings.editCode) {
+            val msgs = conversation.messages
+            val lastUser = msgs.lastOrNull { it.role == "user" && !it.error }
+            if (lastUser != null) {
+                val before = msgs.subList(0, msgs.indexOf(lastUser)).lastOrNull { it.role == "assistant" && !it.error && it.content.isNotBlank() }
+                editBase = CodeEdits.baseFor(lastUser.content, before?.content)
+                editInMessage = editBase != null && CodeEdits.biggestCode(lastUser.content) != null
+            }
+        }
         continuedFrom = continuing?.let { it.content to it.reasoning }
         if (continuing == null && earlier.isNotEmpty()) {
             reply.versions.addAll(earlier)
@@ -594,7 +620,7 @@ class ChatController(private val app: App) {
         val lastUser = msgs.lastOrNull { it.role == "user" }
         return msgs.map { m ->
             var text = (if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content) +
-                filesText(m, budget = if (m === lastUser) 400_000 else 20_000) +
+                filesText(m, budget = if (m === lastUser) 400_000 else 20_000) + editNote(m, lastUser) +
                 (if (m === lastUser) aboutYouNote(m, Gemini.label(app.settings.geminiModel), "Google, reached online") else "")
             val pictures = if (m === lastUser) {
                 m.attachments.filter { it.kind == "image" || it.kind == "video" }.flatMap { a -> a.files.take(if (a.kind == "video") 8 else 1) }
@@ -682,13 +708,24 @@ class ChatController(private val app: App) {
         } else {
             val carried = continuedFrom
             reply.content = whole(o.content).trim()
+            // only the changed lines came back: put into the code they change, shown whole
+            val base = editBase
+            if (base != null && o.stopReason != "stopped") {
+                val r = CodeEdits.rebuild(base, reply.content)
+                if (r != null) {
+                    reply.content = r.content
+                    editDone = " · changed ${CodeEdits.places(r.changes)} instead of writing it all again"
+                } else if (CodeEdits.parse(reply.content).isNotEmpty()) {
+                    editDone = " · the changes could not be put into the code: Write again for it in full"
+                }
+            }
             reply.reasoning = o.reasoning.trim().ifBlank { carried?.second?.trim() ?: "" }
             if (reply.content.isEmpty() && reply.reasoning.isEmpty() && o.stopReason == "stopped") {
                 // stopped before a word: the earlier version stays, or the empty reply goes
                 if (reply.versions.isNotEmpty()) reply.show(reply.versions.size - 1) else convo?.messages?.remove(reply)
             } else {
                 reply.stats = describe(o) + (if (carried != null) " · continued" else "") +
-                    (onlineFallback?.let { " · $it: written on the phone" } ?: "")
+                    (onlineFallback?.let { " · $it: written on the phone" } ?: "") + editDone
                 if (o.team > 0) reply.team = o.team
                 when {
                     reply.versions.isEmpty() -> {}
@@ -703,6 +740,8 @@ class ChatController(private val app: App) {
         val unsureCarried = continuedFrom
         continuedFrom = null
         onlineFallback = null
+        editBase = null
+        editDone = ""
         // Auto search: a reply that was not searched and says it does not know, or knows only up to
         // its training, is searched and written again
         val user = convo?.messages?.let { m -> m.getOrNull(m.indexOf(reply) - 1) }?.takeIf { it.role == "user" }
@@ -812,6 +851,7 @@ class ChatController(private val app: App) {
             val text = (if (m === lastUser && m.web.isNotBlank()) WebSearch.prompt(m.web, m.content) else m.content) +
                 // (an earlier message's files only in part: the whole of each, every turn, filled the context)
                 filesText(m, budget = if (m === lastUser) (model.nCtx * 2).coerceIn(2_000, 60_000) else OLD_FILE_CHARS) +
+                editNote(m, lastUser) +
                 (if (m === lastUser) aboutYouNote(m, model.displayName, app.models.find(model.key)?.catalog?.maker) else "")
             val j = JSONObject().put("role", m.role).put("content", text)
             // a team reply's separate answers stay out of the conversation; only its reply goes back

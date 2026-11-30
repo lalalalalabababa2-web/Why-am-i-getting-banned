@@ -328,7 +328,7 @@ class SmokeTest {
         load(installed("test-llama.gguf"))
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
-            app.awayMs = 500
+            app.awayMsTest = 500
             app.settings.freeWhileAway = true
             // stopped: no screen of the app in sight
             scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
@@ -337,7 +337,7 @@ class SmokeTest {
             waitFor("the model to load again", 60_000) { app.engine.loaded?.key == "test-llama.gguf" }
         } finally {
             app.settings.freeWhileAway = false
-            app.awayMs = 120_000
+            app.awayMsTest = 0
             scenario.close()
         }
     }

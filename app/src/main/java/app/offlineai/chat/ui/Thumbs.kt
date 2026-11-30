@@ -22,9 +22,13 @@ import java.util.concurrent.Executors
 
 /** Small previews of attached pictures and video frames, decoded off the main thread and kept for a while. */
 object Thumbs {
-    private val cache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
+    // (8 MB: a screen of chat tiles; the full pictures are decoded when opened)
+    private val cache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
     }
+
+    /** Lets go of the decoded previews (Android is short of memory); they are decoded again when shown. */
+    fun trim() = cache.evictAll()
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "thumbs").apply { priority = Thread.MIN_PRIORITY } }
     private val main = Handler(Looper.getMainLooper())
 

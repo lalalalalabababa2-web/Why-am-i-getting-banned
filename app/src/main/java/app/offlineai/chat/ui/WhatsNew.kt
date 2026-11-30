@@ -7,9 +7,16 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 21
+    const val VERSION = 22
 
     private val ITEMS = listOf(
+        "Changes, not rewrites" to "Ask for a change to code in the chat (\"fix the crash\", \"add a score\") and the model " +
+            "writes only the changed lines; Nyx puts them into the code and shows it whole. Seconds instead of minutes " +
+            "for a long file. Settings, Replies, to turn it off.",
+        "Three more coders" to "Qwen2.5 Coder 1.5B (1 GB, fast, 71% of HumanEval), Qwen2.5 Coder 7B and Yi-Coder 9B.",
+        "Stays loaded longer" to "Settings, Keep the model loaded while away: 2, 10 or 30 minutes, or always, so coming " +
+            "back from another app does not mean waiting for it to load.",
+        "Lighter" to "Picture previews take half the memory and are let go when Android needs it back.",
         "Attach any file" to "Paperclip, File: APKs (name, package, version, permissions, what it is built with), ZIPs " +
             "(what is inside and its text files), PDFs (as pictures of their pages), Word, Excel, PowerPoint, code, text, " +
             "anything (its readable strings). Read here on the phone; the model or Gemini gets what was read.",

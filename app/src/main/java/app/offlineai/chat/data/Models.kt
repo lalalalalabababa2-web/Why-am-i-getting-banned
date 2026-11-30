@@ -269,6 +269,29 @@ object Catalog {
             "Qwen3.5 4B tuned for shorter, steadier reasoning, so less waiting on a phone. Good at code (Kestrel 4B Coder is better).",
             "Jackrong/Qwopus3.5-4B-v3-GGUF", "Qwen3.5-4B.Q4_K_M.gguf", 2_708_800_320L, Family.QWEN, false,
         ),
+        // Qwen2.5-Coder: Alibaba's code models (late 2024), answering straight away. Q4_0 and Q3_K_M
+        // are the official files; Q4_0 is what ARM phones multiply fastest.
+        CatalogModel(
+            "qwen25-coder-1.5b", "Qwen2.5 Coder 1.5B", "Alibaba Qwen",
+            "The fast small coder: 1 GB, writes about as fast as the 1-2B chat models, and in Qwen's tests passes 71% of " +
+                "HumanEval at first try (big models of two years ago did less). Answers straight away, no thinking.",
+            "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF", "qwen2.5-coder-1.5b-instruct-q4_0.gguf", 1_066_227_264L, Family.QWEN, true,
+            noThinking = true, sampling = Sampling(0.7f, 0.8f, 20, 0.0f, 1.05f),
+        ),
+        CatalogModel(
+            "qwen25-coder-7b", "Qwen2.5 Coder 7B", "Alibaba Qwen",
+            "Qwen's 7B code model (88% of HumanEval at first try in its makers' tests), squeezed to about 3.5 bits to " +
+                "fit. Answers straight away, no thinking. Close other apps first.",
+            "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF", "qwen2.5-coder-7b-instruct-q3_k_m.gguf", 3_808_391_104L, Family.QWEN, true,
+            large = true, noThinking = true, sampling = Sampling(0.7f, 0.8f, 20, 0.0f, 1.05f),
+        ),
+        CatalogModel(
+            "yi-coder-9b", "Yi-Coder 9B", "01.AI",
+            "01.AI's 9B code model: 52 programming languages and long files, answers straight away. Squeezed to about " +
+                "3.5 bits to fit, so it is slow on a phone: close other apps first.",
+            "bartowski/Yi-Coder-9B-Chat-GGUF", "Yi-Coder-9B-Chat-IQ3_M.gguf", 4_055_462_720L, Family.OTHER, true,
+            large = true, noThinking = true, sampling = Sampling(0.7f, 0.8f, 20, 0.05f, 1.05f),
+        ),
         CatalogModel(
             "kestrel-4b-coder", "Kestrel 4B Coder", "Jackrong (community)",
             "The best fast coder for this phone: Qwen3.5 4B trained on 150,000 coding and tool-use examples from much " +

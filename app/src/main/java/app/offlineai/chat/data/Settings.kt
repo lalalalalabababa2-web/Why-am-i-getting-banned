@@ -92,6 +92,10 @@ class Settings(context: Context) {
     var freeWhileAway: Boolean
         get() = bool("free_while_away", true)
         set(v) = put("free_while_away", v)
+    /** Minutes away (another app, the game) before the model leaves memory, with [freeWhileAway] on. */
+    var freeAwayMinutes: Int
+        get() = int("free_away_minutes", 2).coerceIn(1, 60)
+        set(v) = put("free_away_minutes", v)
     var promptBatch: Int
         get() = int("prompt_batch", 256)
         set(v) = put("prompt_batch", v)
@@ -130,6 +134,10 @@ class Settings(context: Context) {
     var readAhead: Boolean
         get() = bool("read_ahead", true)
         set(v) = put("read_ahead", v)
+    /** A change asked for to code in the chat comes back as only the changed lines, put into the code here (CodeEdits). */
+    var editCode: Boolean
+        get() = bool("edit_code", true)
+        set(v) = put("edit_code", v)
     var streamIntervalMs: Int
         get() = int("stream_interval", 50)
         set(v) = put("stream_interval", v)

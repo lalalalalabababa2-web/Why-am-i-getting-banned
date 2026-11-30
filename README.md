@@ -380,6 +380,16 @@ Small talk ("hi", "thanks") and questions about Nyx itself ("when were you creat
 you?") are never searched, even on Always ("created" alone found Bible verses); for those, the
 model is told which app and model it is.
 
+## Changes, not rewrites
+
+Asking for a change to code in the chat ("fix the crash", "add a score", with code of 12 lines or
+more in your message or the reply before it) asks the model for only the changes, as
+`<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` blocks; `data/CodeEdits.kt` finds each in the code
+(exactly, else line by line with the spaces at the ends ignored, keeping the indentation), puts it
+in, and shows the reply's words with the whole changed code. Writing is the slow part on a phone,
+so a five-line change to a 200-line file comes back in seconds. When a change cannot be found,
+the reply is left as written and Write again writes the whole code; Settings, Replies turns it off.
+
 ## Files
 
 The paperclip's File takes anything, read here on the phone (`data/FileImport.kt`) into the text

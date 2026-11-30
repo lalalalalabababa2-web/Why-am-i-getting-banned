@@ -24,9 +24,11 @@ JSON="$OUT/json.jar"
 # distributions leave out) for more than one, or for absolute paths
 mkdir -p "$OUT/src"
 cp "$ROOT/app/src/main/java/app/offlineai/chat/data/WebSearch.kt" "$ROOT/app/src/main/java/app/offlineai/chat/data/Gemini.kt" \
+  "$ROOT/app/src/main/java/app/offlineai/chat/data/CodeEdits.kt" \
   "$ROOT/tools/host-test/WebSearchTest.kt" "$OUT/src/"
 kc() { (cd "$OUT/src" && java -cp "$CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -nowarn -cp "$STD:$JSON:../classes" -d ../classes "$1" 2>&1 | grep -v "^Picked up" || true); }
 kc WebSearch.kt
 kc Gemini.kt
+kc CodeEdits.kt
 kc WebSearchTest.kt
 java -cp "$OUT/classes:$STD:$JSON" WebSearchTestKt 2>&1 | grep -v "^Picked up"

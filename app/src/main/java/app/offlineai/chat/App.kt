@@ -228,8 +228,9 @@ class App : Application() {
 
     /** The app's own screens (not the game) that are visible. */
     private var chatScreens = 0
-    /** How long the app is away before the model leaves memory (see [Settings.freeWhileAway]); shorter in tests. */
-    internal var awayMs = 120_000L
+    /** How long the app is away before the model leaves memory (Settings, Keep the model loaded); [awayMsTest] in tests. */
+    private val awayMs: Long get() = if (awayMsTest > 0) awayMsTest else settings.freeAwayMinutes * 60_000L
+    internal var awayMsTest = 0L
     private val awayTimer = android.os.Handler(android.os.Looper.getMainLooper())
     /** The model left memory while the app was away; it loads again with the next screen. */
     private var letGoWhileAway = false
@@ -447,6 +448,8 @@ class App : Application() {
             level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
         if (low && !engine.isBusy) engine.releaseMedia()
+        // the previews of pictures go first, whatever the level: the model's memory matters more
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || low) app.offlineai.chat.ui.Thumbs.trim()
     }
 
     /**

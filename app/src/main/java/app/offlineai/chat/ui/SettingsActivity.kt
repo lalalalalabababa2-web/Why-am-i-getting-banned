@@ -88,10 +88,21 @@ class SettingsActivity : AppCompatActivity() {
         choice("Memory mode", s.memoryMode.help + reloadNote, MemoryMode.values().map { it.label }, s.memoryMode.ordinal) {
             s.memoryMode = MemoryMode.values()[it]
         }
-        switch("Free memory while away",
-            "After two minutes in another app or in the game, the model leaves memory so the phone stays quick and Android " +
-                "does not close Nyx for it. It loads again when you come back (a few seconds). A reply being written finishes first.",
-            s.freeWhileAway) { s.freeWhileAway = it }
+        // how long the model stays in memory while you are in another app or the game
+        val aways = listOf(2, 10, 30)
+        choice("Keep the model loaded while away",
+            "In another app or in the game, the model leaves memory after this, so the phone stays quick and Android does not " +
+                "close Nyx for it; it loads again when you come back (a few seconds). Always: no reloading, but on an 8 GB " +
+                "phone Android may close Nyx while you are away. A reply being written always finishes first.",
+            aways.map { "$it minutes" } + "Always",
+            if (!s.freeWhileAway) aways.size else aways.indexOf(s.freeAwayMinutes).let { if (it < 0) 0 else it }) {
+            if (it >= aways.size) {
+                s.freeWhileAway = false
+            } else {
+                s.freeWhileAway = true
+                s.freeAwayMinutes = aways[it]
+            }
+        }
         switch("Compact conversation memory",
             "Stores the conversation memory at 8 bits: half the memory for long chats, very slightly less exact.$reloadNote",
             s.kvQ8) { s.kvQ8 = it }
@@ -227,6 +238,11 @@ class SettingsActivity : AppCompatActivity() {
             "seconds, Gemma 4 models only."))
 
         section("Replies")
+        switch("Change code instead of rewriting it",
+            "When you ask for a change to code in the chat (\"fix the crash\", \"add a score\"), the model writes only the " +
+                "changed lines and Nyx puts them into the code: seconds instead of minutes for a long file. If they cannot " +
+                "be placed, Write again writes it all. Off: it always writes the whole code again.",
+            s.editCode) { s.editCode = it }
         switch("Thinking", "Models that can think work through the problem before answering. Slower, often better.",
             s.thinking) { s.thinking = it; rebuild() }
         switch("Show thinking open", "Keep the thinking unfolded after the answer starts.", s.expandThinking) {

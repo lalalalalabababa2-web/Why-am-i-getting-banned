@@ -251,6 +251,24 @@ fun main() {
     check(tt.sources.all { it.domain.endsWith("tiktok.com") } &&
         (tt.context.startsWith(WebSearch.LINKS) || tt.error?.contains("nothing on tiktok.com") == true),
         "run: TikTok asked for, TikTok links or nothing (${tt.sources.size} links, ${tt.error ?: "no error"})")
+    // changing code without writing it again (CodeEdits.kt)
+    run {
+        val E = app.offlineai.chat.data.CodeEdits
+        val code = (1..14).joinToString("\n") { "    int v$it = $it;" } + "\n    return v1;"
+        val prev = "Here it is:\n```cpp\nint main() {\n$code\n}\n```\nEnjoy."
+        val base = E.baseFor("fix it so it returns v2", prev)
+        check(base != null && base.lang == "cpp", "codeEdits: the code to change is the last reply's")
+        check(E.baseFor("what does it do?", prev) == null, "codeEdits: a question is no change")
+        val reply = "Changed the return.\n```cpp\n<<<<<<< SEARCH\n    return v1;\n=======\n    return v2;\n>>>>>>> REPLACE\n```\n" +
+            "<<<<<<< SEARCH\nint v3 = 3;\n=======\nint v3 = 33;\n>>>>>>> REPLACE"
+        val r = E.rebuild(base!!, reply)
+        check(r != null && r.changes == 2 && r.content.contains("return v2;") && r.content.contains("    int v3 = 33;") &&
+            !r.content.contains("SEARCH") && r.content.startsWith("Changed the return.") && r.content.contains("```cpp\nint main()"),
+            "codeEdits: changes put into the code (${r?.content?.take(80)})")
+        check(E.rebuild(base, "<<<<<<< SEARCH\nnot in it\n=======\nx\n>>>>>>> REPLACE") == null, "codeEdits: a change that cannot be found leaves the reply")
+        check(E.rebuild(base, "<<<<<<< SEARCH\n=======\nint extra = 1;\n>>>>>>> REPLACE")?.content?.contains("int extra = 1;\n```") == true,
+            "codeEdits: an empty search adds at the end")
+    }
     val live = runCatching { WebSearch.pageText(WebSearch.fetch("https://example.com/")) }
     if (live.isSuccess) {
         val t = live.getOrThrow()
