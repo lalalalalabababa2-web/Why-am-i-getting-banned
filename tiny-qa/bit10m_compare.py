@@ -63,7 +63,8 @@ def main():
         t = AutoTokenizer.from_pretrained(name)
         m = AutoModelForCausalLM.from_pretrained(name).eval()
         def ask(q):
-            ids = t.apply_chat_template([{"role": "user", "content": q}], add_generation_prompt=True, return_tensors="pt")
+            ids = t.apply_chat_template([{"role": "user", "content": q}], add_generation_prompt=True,
+                                        return_tensors="pt", return_dict=True)["input_ids"]
             out = m.generate(ids, max_new_tokens=32, do_sample=False)
             return t.decode(out[0, ids.shape[1]:], skip_special_tokens=True)
         return name, sum(p.numel() for p in m.parameters()), ask
