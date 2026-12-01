@@ -1,0 +1,1776 @@
+<!doctype html>
+<!--
+  Offline AI — animated explainer (42 s, 6 scenes)
+  Single self-contained file: HTML + CSS + inline SVG + JS. No external requests, no assets.
+  Open it in any modern browser (Chrome / Edge / Firefox / Safari, 2023+).
+
+  How the timing works
+  - Every CSS animation inside .film is paused. A requestAnimationFrame loop owns one clock (tl.t)
+    and seeks each animation of the active scene to (t - sceneStart) with the Web Animations API,
+    so play, pause, scrub, speed and restart always land on the exact same frame.
+  - Counters, chart bars, typed text and moving dots are pure functions of the same clock.
+  - Sound cues fire only when the clock crosses them while playing, never while scrubbing.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Offline AI Explainer</title>
+<style>
+:root {
+  --bg-viewport: #0a0a0f;
+  --bg-primary: #07080d;
+  --bg-card: #11151f;
+  --bg-card-2: #151a28;
+  --line: rgba(150, 170, 220, .14);
+  --text-main: #eef1f8;
+  --text-muted: #8b94aa;
+  --accent-1: #5cf2c4;          /* on-device, safe, "yours" */
+  --accent-1-deep: #1fae84;     /* chart mark version of accent-1 (validated vs. #10131d) */
+  --accent-2: #8b7bff;          /* compute, baseline */
+  --danger: #ff6b7d;            /* the cloud side of the comparison */
+  --ease: cubic-bezier(.22, 1, .36, 1);
+  --ease-back: cubic-bezier(.34, 1.56, .64, 1);
+  --ease-io: cubic-bezier(.65, 0, .35, 1);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg-viewport);
+  color: var(--text-main);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 16px;
+  overflow-x: hidden;
+}
+button { font: inherit; color: inherit; }
+
+/* ───────────────────────── Player shell ───────────────────────── */
+.player {
+  width: min(1280px, 100%, calc((100vh - 76px) * 16 / 9));
+  width: min(1280px, 100%, calc((100dvh - 76px) * 16 / 9));
+  min-width: 260px;
+  position: relative;
+}
+.stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  container: stage / inline-size;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--bg-primary);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .06), 0 30px 80px -20px rgba(0, 0, 0, .8), 0 0 120px -40px rgba(92, 242, 196, .18);
+  isolation: isolate;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.player:fullscreen { width: 100vw; height: 100vh; max-width: none; display: flex; align-items: center; justify-content: center; background: #000; }
+.player:-webkit-full-screen { width: 100vw; height: 100vh; max-width: none; display: flex; align-items: center; justify-content: center; background: #000; }
+.player.pseudo-fs { position: fixed; inset: 0; z-index: 9999; width: auto; display: flex; align-items: center; justify-content: center; background: #000; }
+.player:fullscreen .stage { width: min(100vw, calc(100vh * 16 / 9)); border-radius: 0; }
+.player:-webkit-full-screen .stage { width: min(100vw, calc(100vh * 16 / 9)); border-radius: 0; }
+.player.pseudo-fs .stage { width: min(100vw, calc(100vh * 16 / 9)); border-radius: 0; }
+
+.keys {
+  font: 12px/1.4 var(--font-mono);
+  color: #5d6478;
+  text-align: center;
+  max-width: 1280px;
+}
+.keys kbd {
+  font: inherit; color: #9aa3b8;
+  padding: 1px 6px; border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, .1);
+  background: rgba(255, 255, 255, .04);
+}
+@media (max-height: 520px), (max-width: 520px) { .keys { display: none; } }
+
+/* ───────────────────────── Film (everything the clock drives) ───────────────────────── */
+.film { position: absolute; inset: 0; overflow: hidden; cursor: pointer; }
+.film, .film *, .film *::before, .film *::after { animation-play-state: paused !important; }
+
+/* Ambient background */
+.bg { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
+.mesh i {
+  position: absolute; width: 62cqw; aspect-ratio: 1; border-radius: 50%;
+  mix-blend-mode: screen; opacity: .9;
+}
+.mesh i:nth-child(1) { left: -16cqw; top: -24cqw; background: radial-gradient(circle, rgba(92, 242, 196, .20), transparent 62%); animation: drift1 26s ease-in-out infinite alternate; }
+.mesh i:nth-child(2) { right: -20cqw; top: -8cqw; background: radial-gradient(circle, rgba(139, 123, 255, .26), transparent 62%); animation: drift2 31s ease-in-out infinite alternate; }
+.mesh i:nth-child(3) { left: 20cqw; bottom: -36cqw; background: radial-gradient(circle, rgba(64, 120, 255, .17), transparent 64%); animation: drift3 23s ease-in-out infinite alternate; }
+@keyframes drift1 { to { transform: translate(16cqw, 9cqw) scale(1.18); } }
+@keyframes drift2 { to { transform: translate(-12cqw, 14cqw) scale(.9); } }
+@keyframes drift3 { to { transform: translate(-10cqw, -8cqw) scale(1.12); } }
+.grid {
+  position: absolute; inset: -4cqw;
+  background-image:
+    linear-gradient(rgba(140, 160, 255, .065) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(140, 160, 255, .065) 1px, transparent 1px);
+  background-size: 4cqw 4cqw;
+  -webkit-mask-image: radial-gradient(ellipse 70% 62% at 50% 46%, #000 18%, transparent 78%);
+  mask-image: radial-gradient(ellipse 70% 62% at 50% 46%, #000 18%, transparent 78%);
+  animation: gridPan 20s linear infinite;
+}
+@keyframes gridPan { to { transform: translate(4cqw, 4cqw); } }
+.particles b {
+  position: absolute; left: var(--x); top: var(--y);
+  width: var(--s); height: var(--s); border-radius: 1px;
+  background: var(--accent-1); opacity: 0;
+  animation: float var(--fd) linear var(--fl) infinite;
+}
+.particles b.v { background: var(--accent-2); }
+@keyframes float {
+  0% { transform: translateY(0) rotate(var(--r)); opacity: 0; }
+  15%, 80% { opacity: var(--o); }
+  100% { transform: translateY(-28cqw) rotate(calc(var(--r) + 180deg)); opacity: 0; }
+}
+.vignette { position: absolute; inset: 0; background: radial-gradient(ellipse 85% 80% at 50% 45%, transparent 55%, rgba(0, 0, 0, .55) 100%); }
+
+/* Broadcast chrome */
+.chrome {
+  position: absolute; z-index: 4; top: 2.3cqw; left: 3cqw; right: 3cqw;
+  display: flex; justify-content: space-between; align-items: center;
+  font: 600 .86cqw/1 var(--font-mono); letter-spacing: .2em; color: rgba(238, 241, 248, .5);
+  pointer-events: none;
+}
+.brand { display: flex; align-items: center; gap: .7cqw; }
+.brand svg { width: 1.5cqw; height: 1.5cqw; }
+.chrome-idx b { color: var(--text-main); font-weight: 600; }
+
+.wipe {
+  position: absolute; inset: -20% -50%; z-index: 6; pointer-events: none; opacity: 0;
+  background: linear-gradient(100deg, transparent 42%, rgba(92, 242, 196, .10) 47.5%, rgba(255, 255, 255, .20) 50%, rgba(139, 123, 255, .10) 52.5%, transparent 58%);
+  mix-blend-mode: screen;
+}
+
+/* ───────────────────────── Scenes ───────────────────────── */
+.scene {
+  position: absolute; inset: 0; z-index: 2;
+  padding: 5.8cqw 6cqw 8.6cqw;
+  display: flex; flex-direction: column; justify-content: center;
+  visibility: hidden;
+  animation: sceneIn .7s var(--ease) both, sceneOut .5s cubic-bezier(.5, 0, .75, 0) calc(var(--dur) - .5s) forwards;
+}
+.scene.hold { animation: sceneIn .7s var(--ease) both; }
+.scene.active { visibility: visible; }
+@keyframes sceneIn { from { opacity: 0; transform: scale(1.035); filter: blur(8px); } to { opacity: 1; transform: none; filter: none; } }
+@keyframes sceneOut { to { opacity: 0; transform: scale(.975) translateY(-.6cqw); filter: blur(8px); } }
+
+/* Motion primitives (all delays relative to the scene start, via --d) */
+.a-rise  { animation: rise var(--len, .9s) var(--ease) var(--d, 0s) both; }
+.a-left  { animation: fromLeft var(--len, .95s) var(--ease) var(--d, 0s) both; }
+.a-right { animation: fromRight var(--len, .95s) var(--ease) var(--d, 0s) both; }
+.a-pop   { animation: pop var(--len, .7s) var(--ease-back) var(--d, 0s) both; }
+.a-fade  { animation: fade var(--len, .8s) ease var(--d, 0s) both; }
+.a-draw  { stroke-dasharray: 1 2; animation: draw var(--len, 1s) var(--ease) var(--d, 0s) both; }
+.a-grow  { animation: growX var(--len, .9s) var(--ease) var(--d, 0s) both; transform-origin: left center; }
+.a-track { animation: track 1.1s var(--ease) var(--d, 0s) both; }
+.film svg :is(.a-pop, .a-grow, .a-rise, .bounce, .halo, .bob, .pick, .shackle, .fly, .type-line, .step-glow, .step-badge, .pulse-core, .ring-halo) {
+  transform-box: fill-box; transform-origin: center;
+}
+.film svg .a-grow, .film svg .type-line { transform-origin: left center; }
+
+@keyframes rise { from { opacity: 0; transform: translateY(2cqw); } to { opacity: 1; transform: none; } }
+@keyframes fromLeft { from { opacity: 0; transform: translateX(-3.5cqw) rotate(-1.5deg); } to { opacity: 1; transform: none; } }
+@keyframes fromRight { from { opacity: 0; transform: translateX(3.5cqw) rotate(1.5deg); } to { opacity: 1; transform: none; } }
+@keyframes pop { 0% { opacity: 0; transform: scale(.4); } 60% { opacity: 1; } 100% { opacity: 1; transform: scale(1); } }
+@keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes fadeOut { to { opacity: 0; } }
+@keyframes draw { 0% { stroke-dashoffset: 1; opacity: 0; } 5% { opacity: 1; } 100% { stroke-dashoffset: 0; opacity: 1; } }
+@keyframes growX { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes track { from { letter-spacing: .8em; opacity: 0; filter: blur(6px); } to { letter-spacing: .24em; opacity: 1; filter: blur(0); } }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes spinRev { to { transform: rotate(-360deg); } }
+@keyframes halo { 0% { transform: scale(1); opacity: .7; } 100% { transform: scale(2.6); opacity: 0; } }
+@keyframes glow { 0%, 100% { opacity: .55; } 50% { opacity: 1; } }
+@keyframes bounce { 0%, 60%, 100% { transform: translateY(0); } 30% { transform: translateY(-4px); } }
+@keyframes bob { 0%, 100% { transform: translateY(-2px); } 50% { transform: translateY(3px); } }
+@keyframes march { to { stroke-dashoffset: -18; } }
+@keyframes blink { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+@keyframes caret { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+
+/* Kinetic type: masked slide-ups (spans are created by the splitter) */
+.mask { display: inline-block; overflow: hidden; vertical-align: top; padding: .08em .03em .16em; margin: -.08em -.03em -.16em; }
+.mc, .mw { display: inline-block; animation: maskUp .95s var(--ease) calc(var(--d, 0s) + var(--i) * var(--stagger, 40ms)) both; }
+@keyframes maskUp { 0% { transform: translateY(118%) rotate(7deg); opacity: 0; } 35% { opacity: 1; } 100% { transform: none; opacity: 1; } }
+
+.eyebrow {
+  margin: 0 0 1cqw; display: flex; align-items: center; gap: .8cqw;
+  font: 600 1cqw/1 var(--font-mono); letter-spacing: .24em; text-transform: uppercase;
+  color: var(--accent-1);
+}
+.eyebrow::before { content: ""; width: 2.2cqw; height: 1px; background: currentColor; opacity: .7; }
+.headline { margin: 0; font-size: 3.55cqw; line-height: 1.06; font-weight: 760; letter-spacing: -.035em; }
+.headline em, .closing em, .hero-title em { font-style: normal; }
+.headline em .mw, .closing em .mc, .hero-title em .mc {
+  background: linear-gradient(100deg, var(--accent-1), var(--accent-2));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.lede { margin: 0; font-size: 1.28cqw; line-height: 1.5; color: var(--text-muted); }
+
+.card {
+  position: relative;
+  background:
+    linear-gradient(var(--bg-card), var(--bg-card)) padding-box,
+    linear-gradient(150deg, rgba(150, 170, 220, .28), rgba(150, 170, 220, .06) 45%, rgba(150, 170, 220, .14)) border-box;
+  border: 1px solid transparent;
+  border-radius: 1.3cqw;
+  box-shadow: 0 1.6cqw 3.2cqw -1.6cqw rgba(0, 0, 0, .6), inset 0 1px 0 rgba(255, 255, 255, .04);
+}
+.chip {
+  display: inline-flex; align-items: center; gap: .55cqw;
+  padding: .6cqw 1.15cqw; border-radius: 999px;
+  background: rgba(255, 255, 255, .045); border: 1px solid rgba(255, 255, 255, .1);
+  font-size: 1.12cqw; color: var(--text-muted); white-space: nowrap;
+}
+.chip b { color: var(--text-main); font-weight: 700; font-variant-numeric: tabular-nums; }
+.chip .dot { width: .5cqw; height: .5cqw; border-radius: 50%; background: var(--accent-1); box-shadow: 0 0 .8cqw var(--accent-1); }
+.svg-label { font: 500 11px var(--font-mono); fill: var(--text-muted); letter-spacing: .04em; }
+
+/* ── Scene 1 · Hook ── */
+.s-hook { flex-direction: row; align-items: center; gap: 2cqw; }
+.hook-copy { flex: 1 1 56%; min-width: 0; }
+.hero-title { margin: 0 0 1.2cqw; font-size: 8.6cqw; line-height: .94; font-weight: 820; letter-spacing: -.05em; --stagger: 45ms; }
+.hero-sub { margin: 0 0 2.6cqw; font-size: 1.9cqw; line-height: 1.3; color: var(--text-muted); max-width: 40cqw; --stagger: 55ms; }
+.hero-sub .mw { color: var(--text-main); }
+.hero-sub .dim .mw { color: var(--text-muted); }
+.chips { display: flex; flex-wrap: wrap; gap: .8cqw; }
+.hook-art { flex: 0 0 36%; height: 100%; display: flex; align-items: center; justify-content: center; }
+.hook-art svg { width: 100%; height: auto; max-height: 100%; overflow: visible; }
+.spin { animation: spin 26s linear infinite; }
+.spin-rev { animation: spinRev 34s linear infinite; }
+.glow-pulse { animation: fade 1s ease .5s both, glow 3.2s ease-in-out 1.5s infinite; }
+.net-edge { stroke: rgba(139, 123, 255, .42); stroke-width: 1.4; }
+.net-node { fill: #121726; stroke: var(--accent-1); stroke-width: 2.2; }
+.halo { fill: none; stroke: var(--accent-1); stroke-width: 1.5; animation: halo 2.2s var(--ease) var(--hd) infinite; opacity: 0; }
+.bounce { animation: bounce .9s ease-in-out var(--bd) infinite; }
+.typing { animation: fadeOut .25s ease 3.9s forwards; }
+.cloud-link { stroke: rgba(255, 107, 125, .6); stroke-dasharray: 3 6; animation: fade .4s ease 1.85s both, march 1s linear 1.85s infinite, cut .4s ease 2.4s forwards; }
+@keyframes cut { to { stroke: rgba(255, 107, 125, .12); } }
+.cloud-shape { stroke: rgba(238, 241, 248, .55); }
+.cloud-off { animation: dimCloud .5s ease 2.45s forwards; }
+@keyframes dimCloud { to { opacity: .45; } }
+
+/* ── Scene 2 · Context ── */
+.head { margin-bottom: 2.2cqw; }
+.versus { display: grid; grid-template-columns: 1fr auto 1fr; gap: 1.6cqw; align-items: stretch; }
+.vs {
+  align-self: center; width: 4.2cqw; height: 4.2cqw; border-radius: 50%;
+  display: grid; place-items: center;
+  font: 700 1cqw var(--font-mono); letter-spacing: .1em; color: var(--text-muted);
+  background: var(--bg-card); border: 1px solid var(--line);
+}
+.versus .card { padding: 1.5cqw 1.8cqw 1.7cqw; overflow: hidden; }
+.versus .card::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px;
+  background: linear-gradient(90deg, transparent, var(--tone), transparent); opacity: .8;
+}
+.card.bad { --tone: var(--danger); }
+.card.good { --tone: var(--accent-1); }
+.card-head { display: flex; align-items: center; gap: .9cqw; }
+.card-head .ic { width: 2.3cqw; height: 2.3cqw; flex: none; }
+.card-title { font-size: 1.6cqw; font-weight: 720; letter-spacing: -.01em; }
+.counter { margin-left: auto; text-align: right; font: 500 .82cqw/1.2 var(--font-mono); color: var(--text-muted); letter-spacing: .06em; text-transform: uppercase; }
+.counter b { display: block; font: 750 2.1cqw/1 var(--font-sans); letter-spacing: -.02em; color: var(--text-main); font-variant-numeric: tabular-nums; text-transform: none; }
+.card.good .counter b { color: var(--accent-1); }
+.diag { display: block; width: 100%; height: auto; margin: .9cqw 0 1cqw; overflow: visible; }
+.bullets { list-style: none; margin: 0; padding: 0; display: grid; gap: .65cqw; }
+.bullet { display: flex; align-items: center; gap: .75cqw; font-size: 1.2cqw; line-height: 1.25; }
+.bullet svg { width: 1.5cqw; height: 1.5cqw; flex: none; }
+.callout { margin-top: 2.4cqw; display: flex; align-items: baseline; justify-content: center; gap: 1cqw; font-size: 2cqw; font-weight: 650; letter-spacing: -.02em; }
+.callout .zero { display: inline-block; min-width: 1ch; font-size: 3.7cqw; font-weight: 820; color: var(--accent-1); font-variant-numeric: tabular-nums; text-shadow: 0 0 2.4cqw rgba(92, 242, 196, .45); }
+.callout .u { position: relative; }
+.callout .u::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -.35cqw; height: .22cqw; border-radius: 1cqw;
+  background: linear-gradient(90deg, var(--accent-1), var(--accent-2));
+  transform-origin: left; animation: growX .8s var(--ease) 5.55s both;
+}
+.led { animation: blink .9s ease-in-out var(--ld) infinite; }
+.arc-dash { animation: fade .5s ease 1.3s both, march 1.1s linear infinite; }
+.pulse-core { animation: fade .4s ease 1.55s both, glow 1.6s ease-in-out 1.95s infinite; }
+
+/* ── Scene 3 · How it works ── */
+.flow { width: 100%; height: auto; display: block; overflow: visible; }
+.conn-base { stroke: rgba(150, 170, 220, .14); stroke-dasharray: 2 6; }
+.conn { stroke: url(#gConn); stroke-dasharray: 1 2; animation: draw .7s var(--ease-io) var(--d) both; }
+.step-ring { stroke-dasharray: 1 2; animation: draw .75s var(--ease) var(--on) both; }
+.step.download .step-ring { animation-duration: 1.25s; animation-timing-function: linear; }
+.step-glow { animation: activate .8s var(--ease) var(--on) both; }
+@keyframes activate { from { opacity: 0; transform: scale(.7); } to { opacity: 1; transform: none; } }
+.step-icon { color: #5d6680; animation: iconOn .5s ease var(--on) both; }
+@keyframes iconOn { to { color: var(--text-main); } }
+.step-badge { animation: pop .6s var(--ease-back) calc(var(--on) + .12s) both; }
+.step-badge text { font: 800 13px var(--font-sans); fill: #0b0d16; }
+.pick { fill: rgba(92, 242, 196, 0); animation: pickOn .55s var(--ease-back) calc(var(--on) + .25s) both; }
+@keyframes pickOn { 0% { fill: rgba(92, 242, 196, 0); transform: scale(1); } 50% { transform: scale(1.22); } 100% { fill: var(--accent-1); transform: scale(1); } }
+.dl-arrow { animation: bob 1s ease-in-out calc(var(--on) + .3s) infinite; }
+.core { fill: rgba(150, 170, 220, .16); animation: core 1.3s ease-in-out calc(var(--on) + .15s + var(--k) * 85ms) infinite; }
+@keyframes core { 0%, 100% { fill: rgba(150, 170, 220, .16); } 35% { fill: var(--accent-1); } }
+.type-line { fill: var(--accent-1); animation: growX .45s var(--ease) calc(var(--on) + .3s + var(--k) * .28s) both; }
+.steps-text { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1.6cqw; margin-top: .6cqw; text-align: center; }
+.st b { display: block; font-size: 1.45cqw; font-weight: 720; margin-bottom: .45cqw; letter-spacing: -.01em; }
+.st span { display: block; font-size: 1.08cqw; line-height: 1.45; color: var(--text-muted); }
+.term {
+  margin-top: 2.8cqw; align-self: center;
+  display: flex; align-items: center; gap: .8cqw;
+  padding: .85cqw 1.4cqw; border-radius: .9cqw;
+  background: rgba(8, 10, 16, .8); border: 1px solid var(--line);
+  font: 500 1.05cqw/1 var(--font-mono); color: var(--text-main); white-space: nowrap;
+}
+.term .p { color: var(--accent-1); }
+.term .typed { color: #c6cce0; }
+.term .caret { display: inline-block; width: .55cqw; height: 1.25cqw; background: var(--accent-1); animation: caret 1s steps(1) infinite; }
+
+/* ── Scene 4 · Data ── */
+.head-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 4cqw; margin-bottom: 2cqw; }
+.head-row .lede { max-width: 34cqw; }
+.data-grid { display: grid; grid-template-columns: 1.62fr 1fr; gap: 1.6cqw; }
+.chart-card, .side-card { padding: 1.4cqw 1.6cqw 1.2cqw; }
+.card-top { display: flex; align-items: center; justify-content: space-between; gap: 1cqw; margin-bottom: .6cqw; }
+.kicker { font: 600 .86cqw/1.2 var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--text-muted); }
+.legend { display: flex; align-items: center; gap: .55cqw; font-size: .98cqw; color: var(--text-muted); white-space: nowrap; }
+.legend i { width: .9cqw; height: .9cqw; border-radius: .2cqw; display: inline-block; }
+.legend i + span { margin-right: .8cqw; }
+.sw-a { background: var(--accent-2); }
+.sw-b { background: var(--accent-1-deep); }
+.chart-wrap { position: relative; }
+#chart { display: block; width: 100%; height: auto; overflow: visible; }
+.ax { font: 500 11px var(--font-mono); fill: var(--text-muted); }
+.ax-x { font: 600 12px var(--font-sans); fill: #c3c9da; }
+.gridline { stroke: rgba(150, 170, 220, .12); stroke-width: 1; }
+.baseline { stroke: rgba(150, 170, 220, .35); stroke-width: 1; }
+.mult-bg { fill: #1a2030; stroke: rgba(150, 170, 220, .25); }
+.mult-bg.top { stroke: var(--accent-1); fill: rgba(92, 242, 196, .1); }
+.mult { font: 700 12px var(--font-sans); fill: var(--text-main); }
+.hit { fill: transparent; cursor: crosshair; }
+.chart-tip {
+  position: absolute; pointer-events: none; z-index: 3; opacity: 0; transform: translate(-50%, -110%);
+  padding: .55cqw .8cqw; border-radius: .6cqw; min-width: 11cqw;
+  background: rgba(10, 12, 20, .94); border: 1px solid var(--line);
+  font-size: max(11px, .95cqw); line-height: 1.45; color: var(--text-main); white-space: nowrap;
+  transition: opacity .12s;
+}
+.chart-tip.on { opacity: 1; }
+.chart-tip .row { display: flex; align-items: center; gap: .5em; }
+.chart-tip i { width: .7em; height: .7em; border-radius: 2px; display: inline-block; }
+.chart-tip .v { margin-left: auto; padding-left: 1em; font-variant-numeric: tabular-nums; font-weight: 650; }
+.side-card { display: flex; flex-direction: column; }
+.hero-fig { margin: .7cqw 0 .1cqw; font-size: 4.6cqw; font-weight: 800; letter-spacing: -.04em; line-height: 1; }
+.hero-fig span { background: linear-gradient(100deg, var(--text-main) 30%, var(--accent-1)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.hero-cap { font-size: 1.12cqw; color: var(--text-muted); margin-bottom: 1cqw; }
+#ra { display: block; width: 100%; height: auto; overflow: visible; }
+.ra-lab { font: 500 12px var(--font-sans); fill: var(--text-muted); }
+.ra-val { font: 700 13px var(--font-sans); fill: var(--text-main); font-variant-numeric: tabular-nums; }
+.fine { margin: auto 0 0; padding-top: .6cqw; font: 500 .82cqw/1.5 var(--font-mono); color: #6c7489; }
+.foot { margin: 1cqw 0 0; font: 500 .84cqw/1.5 var(--font-mono); color: #6c7489; text-align: center; }
+
+/* ── Scene 5 · Impact ── */
+.trio { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.6cqw; }
+.feat { padding: 1.6cqw 1.7cqw 1.8cqw; overflow: hidden; }
+.feat::after {
+  content: ""; position: absolute; inset: auto -20% -60% -20%; height: 80%;
+  background: radial-gradient(ellipse at center, rgba(92, 242, 196, .09), transparent 65%);
+  pointer-events: none;
+}
+.feat .ico { display: block; width: 8.6cqw; height: 8.6cqw; margin: -.2cqw 0 .9cqw -.4cqw; overflow: visible; }
+.feat h3 { margin: 0 0 .55cqw; font-size: 1.62cqw; font-weight: 740; letter-spacing: -.015em; }
+.feat p { margin: 0; font-size: 1.16cqw; line-height: 1.5; color: var(--text-muted); }
+.shackle { animation: shackle .9s var(--ease) 1.45s both; }
+@keyframes shackle { 0% { transform: translateY(-14px); opacity: 0; } 30% { transform: translateY(-14px); opacity: 1; } 72% { transform: translateY(2px); } 100% { transform: translateY(0); opacity: 1; } }
+.ring-halo { animation: haloSoft 2.4s var(--ease) 2.35s infinite; opacity: 0; }
+@keyframes haloSoft { 0% { transform: scale(1); opacity: .8; } 100% { transform: scale(1.4); opacity: 0; } }
+.sig { animation: sigOff .35s ease var(--sd) forwards; }
+@keyframes sigOff { to { opacity: .14; } }
+.fly { animation: fly 1.1s var(--ease) 2.15s both; }
+@keyframes fly { from { transform: translateY(70px); opacity: 0; } to { transform: none; opacity: 1; } }
+.bob { animation: bob 2.2s ease-in-out 3.25s infinite; }
+.trail { stroke-dasharray: 2 5; animation: fade .6s ease 2.25s both, march 1.4s linear infinite; }
+.strip {
+  margin-top: 2.6cqw; align-self: center;
+  display: flex; align-items: center; gap: 1.2cqw;
+  padding: .8cqw 1.4cqw .8cqw 1.6cqw; border-radius: 999px;
+  background: rgba(255, 255, 255, .04); border: 1px solid var(--line);
+  font-size: 1.12cqw; color: var(--text-muted);
+}
+.media { display: flex; gap: .55cqw; }
+.media svg { width: 1.9cqw; height: 1.9cqw; }
+
+/* ── Scene 6 · Outro ── */
+.s-outro { align-items: center; text-align: center; }
+.badge { width: 13.5cqw; height: 13.5cqw; overflow: visible; margin-bottom: 1.4cqw; }
+.ring-spin { animation: spin 18s linear infinite; }
+.ring-text { font: 700 12.5px var(--font-mono); letter-spacing: 2.35px; fill: rgba(238, 241, 248, .62); }
+.closing { margin: 0 0 1cqw; font-size: 4.6cqw; line-height: 1.02; font-weight: 820; letter-spacing: -.045em; --stagger: 26ms; }
+.closing-sub { margin: 0 0 1.8cqw; font-size: 1.4cqw; color: var(--text-muted); }
+.recap { display: flex; flex-wrap: wrap; justify-content: center; gap: .8cqw; margin-bottom: 2cqw; }
+.cta-row { display: flex; align-items: center; gap: 1.4cqw; }
+.cta { font-size: 1.12cqw; color: var(--text-muted); }
+.cta b { color: var(--text-main); font-family: var(--font-mono); font-weight: 600; }
+.replay {
+  display: inline-flex; align-items: center; gap: .6cqw; cursor: pointer;
+  padding: .6cqw 1.2cqw; border-radius: 999px; font-size: 1.1cqw; font-weight: 650;
+  color: #08130f; background: var(--accent-1); border: 0;
+  box-shadow: 0 0 0 0 rgba(92, 242, 196, .5);
+  animation: rise .9s var(--ease) var(--d) both, beacon 2s ease-out 4.6s infinite;
+}
+@keyframes beacon { 0% { box-shadow: 0 0 0 0 rgba(92, 242, 196, .45); } 100% { box-shadow: 0 0 0 1.4cqw rgba(92, 242, 196, 0); } }
+.replay svg { width: 1.2cqw; height: 1.2cqw; }
+.replay kbd { font: 700 .82cqw var(--font-mono); padding: .1cqw .4cqw; border-radius: .3cqw; background: rgba(0, 0, 0, .14); }
+
+/* ───────────────────────── HUD (runs on its own; not part of the film) ───────────────────────── */
+.hud { position: absolute; inset: 0; z-index: 20; pointer-events: none; }
+.scrim {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 34%;
+  background: linear-gradient(to bottom, transparent, rgba(4, 5, 9, .72));
+  pointer-events: none; transition: opacity .4s var(--ease);
+}
+.controls {
+  --b: clamp(28px, 3.1cqw, 40px);
+  position: absolute; pointer-events: auto;
+  left: clamp(8px, 1.4cqw, 18px); right: clamp(8px, 1.4cqw, 18px); bottom: clamp(8px, 1.4cqw, 18px);
+  padding: clamp(4px, .55cqw, 8px) clamp(8px, 1.1cqw, 14px) clamp(4px, .5cqw, 8px);
+  border-radius: clamp(10px, 1.1cqw, 16px);
+  background: rgba(16, 19, 30, .5);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  backdrop-filter: blur(12px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, .09);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, .4), inset 0 1px 0 rgba(255, 255, 255, .05);
+  transition: opacity .4s var(--ease), transform .4s var(--ease);
+}
+.player.hud-hidden .controls, .player:not(.started) .controls { opacity: 0; transform: translateY(12px); pointer-events: none; }
+.player.hud-hidden .scrim, .player:not(.started) .scrim { opacity: 0; }
+.player.hud-hidden .stage, .player.hud-hidden .film { cursor: none; }
+
+.scrub { position: relative; height: clamp(16px, 1.7cqw, 22px); display: flex; align-items: center; cursor: pointer; touch-action: none; outline: none; }
+.segs { position: relative; display: flex; gap: 3px; width: 100%; height: 4px; transition: height .15s ease; }
+.scrub:hover .segs, .scrubbing .segs, .scrub:focus-visible .segs { height: 6px; }
+.seg { position: relative; height: 100%; border-radius: 3px; overflow: hidden; background: rgba(255, 255, 255, .17); transition: background .15s; }
+.seg.hover { background: rgba(255, 255, 255, .32); }
+.seg-fill { position: absolute; inset: 0; transform-origin: left; transform: scaleX(var(--p, 0)); background: linear-gradient(90deg, var(--accent-2), var(--accent-1)); }
+.tick { position: absolute; top: 50%; width: 2px; height: 12px; margin: -6px 0 0 -1px; border-radius: 1px; background: rgba(255, 255, 255, .35); pointer-events: none; }
+.thumb {
+  position: absolute; top: 50%; left: 0; width: 13px; height: 13px; margin: -6.5px 0 0 -6.5px; border-radius: 50%;
+  background: #fff; box-shadow: 0 0 0 4px rgba(92, 242, 196, .28), 0 2px 6px rgba(0, 0, 0, .5);
+  transform: scale(0); transition: transform .15s var(--ease); pointer-events: none;
+}
+.scrub:hover .thumb, .scrubbing .thumb, .scrub:focus-visible .thumb { transform: scale(1); }
+.tip {
+  position: absolute; bottom: calc(100% + 8px); left: 0; transform: translateX(-50%);
+  padding: 6px 10px; border-radius: 8px; white-space: nowrap; pointer-events: none;
+  background: rgba(10, 12, 20, .92); border: 1px solid rgba(255, 255, 255, .1);
+  font: 600 12px/1.25 var(--font-sans); color: var(--text-main);
+  opacity: 0; transition: opacity .12s;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+}
+.tip small { font: 500 11px var(--font-mono); color: var(--accent-1); }
+.scrub:hover .tip, .scrubbing .tip { opacity: 1; }
+
+.row { display: flex; align-items: center; gap: clamp(0px, .35cqw, 6px); margin-top: 1px; }
+.grp { display: flex; align-items: center; gap: clamp(0px, .25cqw, 4px); min-width: 0; }
+.grp.right { margin-left: auto; }
+.btn {
+  width: var(--b); height: var(--b); flex: none;
+  display: grid; place-items: center; padding: 0;
+  border: 0; border-radius: 8px; background: transparent; color: var(--text-main);
+  cursor: pointer; transition: background .15s, transform .1s;
+}
+.btn:hover { background: rgba(255, 255, 255, .09); }
+.btn:active { transform: scale(.92); }
+.btn:focus-visible, .scrub:focus-visible, .replay:focus-visible { outline: 2px solid var(--accent-1); outline-offset: 1px; }
+.btn svg { width: 54%; height: 54%; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.btn.play svg { width: 62%; height: 62%; }
+.btn .fillc { fill: currentColor; stroke: none; }
+.btn.txt { width: auto; min-width: var(--b); padding: 0 .55em; font: 700 clamp(11px, 1cqw, 13px) var(--font-mono); }
+.timecode { font: 500 clamp(10px, 1cqw, 13px) var(--font-mono); color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: .4em; }
+.timecode b { color: var(--text-main); font-weight: 600; }
+.pill {
+  position: absolute; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: .55em; white-space: nowrap;
+  padding: .32em .85em; border-radius: 999px;
+  font: 600 clamp(10px, .98cqw, 13px) var(--font-sans); color: var(--text-main);
+  background: rgba(255, 255, 255, .06); border: 1px solid rgba(255, 255, 255, .1);
+}
+.pill .n { font-family: var(--font-mono); color: var(--accent-1); }
+.pill .sep { color: var(--text-muted); }
+.row { position: relative; }
+
+.player .i-pause, .player.is-playing .i-play, .player .i-replay, .player.is-ended .i-play { display: none; }
+.player.is-playing .i-pause, .player.is-ended .i-replay { display: block; }
+.player .i-muted, .player.is-muted .i-vol { display: none; }
+.player.is-muted .i-muted { display: block; }
+.player .i-fs-exit, .player.is-fs .i-fs { display: none; }
+.player.is-fs .i-fs-exit { display: block; }
+
+@container stage (max-width: 760px) { .pill .t { display: none; } .pill .sep { display: none; } }
+@container stage (max-width: 560px) { .pill { display: none; } .btn.restart { display: none; } .timecode .tot { display: none; } }
+@container stage (max-width: 380px) { .btn.prev, .btn.next { display: none; } }
+
+/* Poster + center flash */
+.poster {
+  position: absolute; inset: 0; pointer-events: auto; cursor: pointer;
+  display: grid; place-items: center; text-align: center;
+  background: radial-gradient(ellipse at center, rgba(7, 8, 13, .25), rgba(7, 8, 13, .82));
+  transition: opacity .6s var(--ease), visibility .6s;
+}
+.player.started .poster { opacity: 0; visibility: hidden; pointer-events: none; }
+.poster-in { display: flex; flex-direction: column; align-items: center; gap: 1.4cqw; }
+.poster .big-play { margin: 1.6cqw 0 1.2cqw; }
+.poster .eb { font: 600 1cqw var(--font-mono); letter-spacing: .3em; text-transform: uppercase; color: var(--accent-1); }
+.poster h1 { margin: 0; font-size: 6.6cqw; font-weight: 820; letter-spacing: -.05em; line-height: 1; }
+.poster h1 span { background: linear-gradient(100deg, var(--accent-1), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.big-play {
+  position: relative; width: max(54px, 7.4cqw); height: max(54px, 7.4cqw); border-radius: 50%;
+  display: grid; place-items: center; border: 0; cursor: pointer; color: #07110d;
+  background: radial-gradient(circle at 35% 30%, #8ff7d8, var(--accent-1) 55%, #2fd3a2);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .2), 0 1cqw 4cqw -1cqw rgba(92, 242, 196, .7);
+  transition: transform .25s var(--ease-back);
+}
+.big-play:hover { transform: scale(1.06); }
+.big-play::before, .big-play::after {
+  content: ""; position: absolute; inset: 0; border-radius: 50%; border: 1px solid rgba(92, 242, 196, .6);
+  animation: ripple 2.4s var(--ease) infinite;
+}
+.big-play::after { animation-delay: 1.2s; }
+@keyframes ripple { from { transform: scale(1); opacity: .8; } to { transform: scale(1.9); opacity: 0; } }
+.big-play svg { width: 38%; height: 38%; margin-left: 8%; }
+.poster .meta { font: 500 1.05cqw var(--font-mono); color: var(--text-muted); letter-spacing: .06em; }
+.poster .meta b { color: var(--text-main); font-weight: 600; }
+
+.flash {
+  position: absolute; left: 50%; top: 50%; width: max(48px, 6.4cqw); height: max(48px, 6.4cqw);
+  margin: calc(max(48px, 6.4cqw) / -2) 0 0 calc(max(48px, 6.4cqw) / -2);
+  border-radius: 50%; display: grid; place-items: center; pointer-events: none;
+  background: rgba(10, 12, 20, .55); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  color: var(--text-main); opacity: 0;
+}
+.flash.go { animation: flash .6s var(--ease) both; }
+@keyframes flash { from { opacity: .95; transform: scale(.7); } to { opacity: 0; transform: scale(1.35); } }
+.flash svg { width: 42%; height: 42%; fill: currentColor; }
+.flash .f-pause { display: none; }
+.flash.pause .f-pause { display: block; }
+.flash.pause .f-play { display: none; }
+</style>
+</head>
+<body>
+
+<div class="player" id="player">
+  <div class="stage" id="stage">
+
+    <!-- ═══════════════════════ FILM ═══════════════════════ -->
+    <div class="film" id="film">
+      <div class="bg" id="bg" aria-hidden="true">
+        <div class="mesh"><i></i><i></i><i></i></div>
+        <div class="grid"></div>
+        <div class="particles" id="particles"></div>
+        <div class="vignette"></div>
+      </div>
+
+      <div class="chrome" aria-hidden="true">
+        <div class="brand">
+          <svg viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="11" height="19" rx="3" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="2.6" fill="#5cf2c4"/></svg>
+          <span>OFFLINE AI</span>
+        </div>
+        <div class="chrome-idx"><b id="chromeIdx">01</b> / 06</div>
+      </div>
+
+      <!-- ── SCENE 1 · THE HOOK ─────────────────────────────── -->
+      <section class="scene s-hook" aria-label="The hook">
+        <div class="hook-copy">
+          <p class="eyebrow a-track" style="--d:.35s">On-device AI · Android</p>
+          <h1 class="hero-title" data-split="chars" style="--d:.55s">Offline <em>AI</em></h1>
+          <p class="hero-sub" data-split="words" style="--d:1.35s">Real AI models, running on your phone. <span class="dim">Nothing sent anywhere.</span></p>
+          <div class="chips">
+            <span class="chip a-pop" style="--d:3s" data-sfx="pop"><i class="dot"></i><b data-count data-to="24" data-at="3" data-len=".9">0</b> models</span>
+            <span class="chip a-pop" style="--d:3.2s" data-sfx="pop" data-pitch="1.12"><b>270M → 27B</b> parameters</span>
+            <span class="chip a-pop" style="--d:3.4s" data-sfx="pop" data-pitch="1.25"><b>0</b> bytes sent</span>
+          </div>
+        </div>
+
+        <div class="hook-art">
+          <svg viewBox="0 0 520 560" aria-hidden="true">
+            <defs>
+              <radialGradient id="gCore"><stop offset="0" stop-color="#5cf2c4" stop-opacity=".34"/><stop offset=".55" stop-color="#8b7bff" stop-opacity=".12"/><stop offset="1" stop-color="#8b7bff" stop-opacity="0"/></radialGradient>
+              <linearGradient id="gPhone" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5cf2c4"/><stop offset="1" stop-color="#8b7bff"/></linearGradient>
+              <linearGradient id="gScreen" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#141a2b"/><stop offset="1" stop-color="#0b0e18"/></linearGradient>
+              <filter id="fGlow" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="3.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+            </defs>
+
+            <circle class="glow-pulse" cx="260" cy="280" r="255" fill="url(#gCore)"/>
+            <g class="a-fade" style="--d:.2s;--len:1.2s">
+              <circle class="spin" style="transform-box:view-box;transform-origin:260px 280px" cx="260" cy="280" r="238" fill="none" stroke="rgba(139,123,255,.38)" stroke-width="1.5" stroke-dasharray="2 9"/>
+              <circle class="spin-rev" style="transform-box:view-box;transform-origin:260px 280px" cx="260" cy="280" r="204" fill="none" stroke="rgba(92,242,196,.22)" stroke-width="1" stroke-dasharray="46 14 4 14"/>
+              <g class="spin" style="transform-box:view-box;transform-origin:260px 280px"><circle cx="260" cy="42" r="5" fill="#8b7bff"/><circle cx="22" cy="280" r="3.5" fill="#5cf2c4"/></g>
+            </g>
+
+            <!-- the phone -->
+            <rect class="a-fade" style="--d:.95s" x="150" y="56" width="220" height="448" rx="38" fill="url(#gScreen)"/>
+            <rect class="a-draw" style="--d:.15s;--len:1.3s" x="150" y="56" width="220" height="448" rx="38" pathLength="1" fill="none" stroke="url(#gPhone)" stroke-width="3"/>
+            <rect class="a-draw" style="--d:.5s" x="163" y="70" width="194" height="420" rx="27" pathLength="1" fill="none" stroke="rgba(238,241,248,.12)" stroke-width="1.5"/>
+            <rect class="a-fade" style="--d:1s" x="232" y="82" width="56" height="10" rx="5" fill="#05070c"/>
+            <rect class="a-fade" style="--d:1s" x="370" y="150" width="4" height="46" rx="2" fill="#2a3148"/>
+            <rect class="a-fade" style="--d:1s" x="370" y="210" width="4" height="28" rx="2" fill="#2a3148"/>
+
+            <!-- neural net (built by JS) + travelling signals -->
+            <g id="heroNet"></g>
+
+            <!-- chat on the screen -->
+            <g class="a-pop" style="--d:2.6s" data-sfx="pop" data-pitch="1.3">
+              <rect x="254" y="392" width="88" height="28" rx="14" fill="#8b7bff"/>
+              <rect x="268" y="403" width="48" height="6" rx="3" fill="rgba(255,255,255,.75)"/>
+            </g>
+            <g class="a-pop" style="--d:3s">
+              <rect x="178" y="430" width="128" height="44" rx="14" fill="#1a2033" stroke="rgba(92,242,196,.45)" stroke-width="1.2"/>
+              <g class="typing">
+                <circle class="bounce" style="--bd:3s" cx="198" cy="452" r="3.6" fill="#5cf2c4"/>
+                <circle class="bounce" style="--bd:3.12s" cx="211" cy="452" r="3.6" fill="#5cf2c4"/>
+                <circle class="bounce" style="--bd:3.24s" cx="224" cy="452" r="3.6" fill="#5cf2c4"/>
+              </g>
+              <rect class="a-grow" style="--d:3.95s;--len:.6s" x="192" y="443" width="98" height="6" rx="3" fill="rgba(238,241,248,.8)"/>
+              <rect class="a-grow" style="--d:4.25s;--len:.5s" x="192" y="456" width="62" height="6" rx="3" fill="rgba(238,241,248,.5)"/>
+            </g>
+
+            <!-- the cloud it doesn't need -->
+            <path class="cloud-link" d="M372 168 Q 404 150 424 132" fill="none" stroke-width="2"/>
+            <g class="cloud-off">
+              <path class="a-draw cloud-shape" style="--d:1.55s;--len:.8s" d="M418 128 H486 A18 18 0 0 0 486 92 A26 26 0 0 0 438 84 A24 24 0 0 0 418 128 Z" pathLength="1" fill="rgba(18,22,34,.9)" stroke-width="2.2" stroke-linejoin="round"/>
+            </g>
+            <line class="a-draw" style="--d:2.35s;--len:.45s" x1="414" y1="70" x2="494" y2="142" pathLength="1" stroke="#ff6b7d" stroke-width="4" stroke-linecap="round" data-sfx="pop" data-pitch=".75"/>
+            <text class="svg-label a-fade" style="--d:2.55s;fill:#ff6b7d" x="456" y="164" text-anchor="middle">no server</text>
+          </svg>
+        </div>
+      </section>
+
+      <!-- ── SCENE 2 · THE CONTEXT ──────────────────────────── -->
+      <section class="scene s-context" aria-label="The context">
+        <div class="head">
+          <p class="eyebrow a-track" style="--d:.15s">The context</p>
+          <h2 class="headline" data-split="words" style="--d:.3s">Most AI apps <em>don't run on your phone.</em></h2>
+        </div>
+
+        <div class="versus">
+          <article class="card bad a-left" style="--d:.8s">
+            <div class="card-head">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="#ff6b7d" stroke-width="1.7" stroke-linejoin="round"><path d="M6.5 18.5h11a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 7.4 9.1 4.75 4.75 0 0 0 6.5 18.5z"/></svg>
+              <span class="card-title">Cloud AI</span>
+              <span class="counter">sent to a server<b id="cloudCount">0</b></span>
+            </div>
+            <svg class="diag" viewBox="0 0 360 104" aria-hidden="true">
+              <rect class="a-draw" style="--d:1s;--len:.8s" x="22" y="24" width="40" height="72" rx="8" pathLength="1" fill="none" stroke="rgba(238,241,248,.6)" stroke-width="2"/>
+              <rect class="a-fade" style="--d:1.2s" x="34" y="31" width="16" height="3" rx="1.5" fill="rgba(238,241,248,.35)"/>
+              <g class="a-fade" style="--d:1.1s">
+                <rect x="290" y="22" width="50" height="20" rx="4" fill="#1a1f30" stroke="rgba(255,107,125,.45)"/>
+                <rect x="290" y="47" width="50" height="20" rx="4" fill="#1a1f30" stroke="rgba(255,107,125,.45)"/>
+                <rect x="290" y="72" width="50" height="20" rx="4" fill="#1a1f30" stroke="rgba(255,107,125,.45)"/>
+                <circle class="led" style="--ld:0s" cx="300" cy="32" r="2.4" fill="#ff6b7d"/>
+                <circle class="led" style="--ld:.3s" cx="300" cy="57" r="2.4" fill="#ff6b7d"/>
+                <circle class="led" style="--ld:.6s" cx="300" cy="82" r="2.4" fill="#ff6b7d"/>
+                <path d="M310 32h22M310 57h22M310 82h22" stroke="rgba(238,241,248,.18)" stroke-width="2" stroke-linecap="round"/>
+              </g>
+              <path class="arc-dash" d="M66 44 Q 178 -16 286 40" fill="none" stroke="rgba(255,107,125,.5)" stroke-width="1.5" stroke-dasharray="3 6"/>
+              <g id="cloudPkts">
+                <rect width="14" height="9" rx="2.5" fill="#ff6b7d" opacity="0"/>
+                <rect width="14" height="9" rx="2.5" fill="#ff6b7d" opacity="0"/>
+                <rect width="14" height="9" rx="2.5" fill="#ff6b7d" opacity="0"/>
+              </g>
+              <text class="svg-label a-fade" style="--d:1.4s" x="178" y="86" text-anchor="middle">your words → their server</text>
+            </svg>
+            <ul class="bullets">
+              <li class="bullet a-rise" style="--d:1.45s" data-sfx="tick"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="rgba(255,107,125,.14)"/><path d="M7 7l6 6M13 7l-6 6" stroke="#ff6b7d" stroke-width="2" stroke-linecap="round"/></svg>Needs a connection to answer</li>
+              <li class="bullet a-rise" style="--d:1.65s" data-sfx="tick"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="rgba(255,107,125,.14)"/><path d="M7 7l6 6M13 7l-6 6" stroke="#ff6b7d" stroke-width="2" stroke-linecap="round"/></svg>Every message goes to someone else's server</li>
+              <li class="bullet a-rise" style="--d:1.85s" data-sfx="tick"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="rgba(255,107,125,.14)"/><path d="M7 7l6 6M13 7l-6 6" stroke="#ff6b7d" stroke-width="2" stroke-linecap="round"/></svg>No signal, no reply</li>
+            </ul>
+          </article>
+
+          <div class="vs a-pop" style="--d:1.05s">VS</div>
+
+          <article class="card good a-right" style="--d:1s">
+            <div class="card-head">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="#5cf2c4" stroke-width="1.7" stroke-linejoin="round"><rect x="6.5" y="2.5" width="11" height="19" rx="2.6"/><rect x="9.5" y="9" width="5" height="5" rx="1" fill="#5cf2c4"/></svg>
+              <span class="card-title">Offline AI</span>
+              <span class="counter">sent to a server<b>0</b></span>
+            </div>
+            <svg class="diag" viewBox="0 0 360 104" aria-hidden="true">
+              <rect class="a-draw" style="--d:1.2s;--len:.8s" x="150" y="6" width="60" height="94" rx="11" pathLength="1" fill="none" stroke="#5cf2c4" stroke-width="2"/>
+              <rect class="a-fade" style="--d:1.4s" x="156" y="12" width="48" height="82" rx="7" fill="#0e1322"/>
+              <ellipse class="a-fade" style="--d:1.6s" cx="180" cy="53" rx="19" ry="30" fill="none" stroke="rgba(92,242,196,.28)" stroke-dasharray="2 4"/>
+              <rect class="a-pop" style="--d:1.5s" x="168" y="41" width="24" height="24" rx="5" fill="none" stroke="#5cf2c4" stroke-width="2"/>
+              <rect class="pulse-core" x="175" y="48" width="10" height="10" rx="2" fill="#5cf2c4"/>
+              <circle id="orbitPkt" r="3.6" fill="#5cf2c4" opacity="0"/>
+              <g class="a-fade" style="--d:1.7s" fill="none" stroke="rgba(238,241,248,.45)" stroke-width="2.2" stroke-linecap="round">
+                <path d="M52 46 a26 26 0 0 1 36 0"/><path d="M59 53 a16 16 0 0 1 22 0"/><circle cx="70" cy="61" r="1.6" fill="rgba(238,241,248,.45)"/>
+              </g>
+              <line class="a-draw" style="--d:1.9s;--len:.4s" x1="52" y1="34" x2="88" y2="68" pathLength="1" stroke="#5cf2c4" stroke-width="2.4" stroke-linecap="round"/>
+              <text class="svg-label a-fade" style="--d:1.9s" x="70" y="90" text-anchor="middle">network: off</text>
+              <g class="a-fade" style="--d:2s" fill="none" stroke="rgba(238,241,248,.45)" stroke-width="2">
+                <ellipse cx="290" cy="34" rx="16" ry="5"/><path d="M274 34v26c0 3 7 5 16 5s16-2 16-5V34M274 47c0 3 7 5 16 5s16-2 16-5"/>
+              </g>
+              <text class="svg-label a-fade" style="--d:2s" x="290" y="90" text-anchor="middle">chats: on phone</text>
+            </svg>
+            <ul class="bullets">
+              <li class="bullet a-rise" style="--d:2.15s" data-sfx="pop" data-pitch="1.1"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="rgba(92,242,196,.14)"/><path d="M6 10.4l2.7 2.7L14 7.6" fill="none" stroke="#5cf2c4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Answers with no signal at all</li>
+              <li class="bullet a-rise" style="--d:2.35s" data-sfx="pop" data-pitch="1.2"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="rgba(92,242,196,.14)"/><path d="M6 10.4l2.7 2.7L14 7.6" fill="none" stroke="#5cf2c4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Chats are saved on the phone</li>
+              <li class="bullet a-rise" style="--d:2.55s" data-sfx="pop" data-pitch="1.3"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="rgba(92,242,196,.14)"/><path d="M6 10.4l2.7 2.7L14 7.6" fill="none" stroke="#5cf2c4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Runs on the phone's own CPU</li>
+            </ul>
+          </article>
+        </div>
+
+        <p class="callout a-rise" style="--d:4.7s"><span class="zero" id="zeroRoll">0</span><span class="u">bytes of your chat leave the phone.</span></p>
+      </section>
+
+      <!-- ── SCENE 3 · HOW IT WORKS ─────────────────────────── -->
+      <section class="scene s-how" aria-label="How it works">
+        <div class="head">
+          <p class="eyebrow a-track" style="--d:.15s">How it works</p>
+          <h2 class="headline" data-split="words" style="--d:.3s">Four steps. <em>Zero servers.</em></h2>
+        </div>
+
+        <svg class="flow" viewBox="0 0 1100 200" aria-hidden="true">
+          <defs>
+            <linearGradient id="gConn" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#8b7bff"/><stop offset="1" stop-color="#5cf2c4"/></linearGradient>
+            <radialGradient id="gStep"><stop offset=".55" stop-color="#5cf2c4" stop-opacity=".22"/><stop offset="1" stop-color="#5cf2c4" stop-opacity="0"/></radialGradient>
+            <filter id="fGlow2" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+          </defs>
+
+          <g fill="none" stroke-width="2.5" stroke-linecap="round">
+            <path class="conn-base" d="M200 100 C 252 60, 300 140, 350 100"/>
+            <path class="conn-base" d="M475 100 C 527 60, 575 140, 625 100"/>
+            <path class="conn-base" d="M750 100 C 802 60, 850 140, 900 100"/>
+            <path class="conn" id="conn0" style="--d:1.75s" pathLength="1" d="M200 100 C 252 60, 300 140, 350 100"/>
+            <path class="conn" id="conn1" style="--d:3.2s" pathLength="1" d="M475 100 C 527 60, 575 140, 625 100"/>
+            <path class="conn" id="conn2" style="--d:4.65s" pathLength="1" d="M750 100 C 802 60, 850 140, 900 100"/>
+          </g>
+
+          <!-- step 1 · pick -->
+          <g class="step" style="--on:1s">
+            <circle class="step-glow" cx="137.5" cy="100" r="80" fill="url(#gStep)"/>
+            <circle class="a-pop" style="--d:.5s" cx="137.5" cy="100" r="53" fill="#121726" stroke="rgba(150,170,220,.2)" stroke-width="1.5"/>
+            <circle class="step-ring" cx="137.5" cy="100" r="60" pathLength="1" transform="rotate(-90 137.5 100)" fill="none" stroke="#5cf2c4" stroke-width="3" stroke-linecap="round"/>
+            <g class="a-fade" style="--d:.65s"><g class="step-icon" transform="translate(137.5 100)" fill="none" stroke="currentColor" stroke-width="2.4">
+              <rect x="-22" y="-22" width="19" height="19" rx="5"/>
+              <rect class="pick" x="3" y="-22" width="19" height="19" rx="5" stroke="#5cf2c4"/>
+              <rect x="-22" y="3" width="19" height="19" rx="5"/>
+              <rect x="3" y="3" width="19" height="19" rx="5"/>
+            </g></g>
+            <g class="step-badge"><circle cx="181" cy="57" r="13" fill="#8b7bff"/><text x="181" y="61.5" text-anchor="middle">1</text></g>
+          </g>
+
+          <!-- step 2 · download -->
+          <g class="step download" style="--on:2.45s">
+            <circle class="step-glow" cx="412.5" cy="100" r="80" fill="url(#gStep)"/>
+            <circle class="a-pop" style="--d:.6s" cx="412.5" cy="100" r="53" fill="#121726" stroke="rgba(150,170,220,.2)" stroke-width="1.5"/>
+            <circle class="step-ring" cx="412.5" cy="100" r="60" pathLength="1" transform="rotate(-90 412.5 100)" fill="none" stroke="#5cf2c4" stroke-width="3" stroke-linecap="round"/>
+            <g class="a-fade" style="--d:.75s"><g class="step-icon" transform="translate(412.5 100)" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M-21 6v12h42V6"/>
+              <g class="dl-arrow"><path d="M0 -23v25M-10 -7l10 10 10-10"/></g>
+            </g></g>
+            <g class="step-badge"><circle cx="456" cy="57" r="13" fill="#8b7bff"/><text x="456" y="61.5" text-anchor="middle">2</text></g>
+          </g>
+
+          <!-- step 3 · run on the fast cores -->
+          <g class="step" style="--on:3.9s">
+            <circle class="step-glow" cx="687.5" cy="100" r="80" fill="url(#gStep)"/>
+            <circle class="a-pop" style="--d:.7s" cx="687.5" cy="100" r="53" fill="#121726" stroke="rgba(150,170,220,.2)" stroke-width="1.5"/>
+            <circle class="step-ring" cx="687.5" cy="100" r="60" pathLength="1" transform="rotate(-90 687.5 100)" fill="none" stroke="#5cf2c4" stroke-width="3" stroke-linecap="round"/>
+            <g class="a-fade" style="--d:.85s"><g class="step-icon" transform="translate(687.5 100)">
+              <rect x="-19" y="-19" width="38" height="38" rx="7" fill="none" stroke="currentColor" stroke-width="2.4"/>
+              <path d="M-9 -19v-7M0 -19v-7M9 -19v-7M-9 19v7M0 19v7M9 19v7M-19 -9h-7M-19 0h-7M-19 9h-7M19 -9h7M19 0h7M19 9h7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+              <rect class="core" style="--k:0" x="-11.5" y="-11.5" width="7" height="7" rx="1.5"/>
+              <rect class="core" style="--k:1" x="-3.5" y="-11.5" width="7" height="7" rx="1.5"/>
+              <rect class="core" style="--k:2" x="4.5" y="-11.5" width="7" height="7" rx="1.5"/>
+              <rect class="core" style="--k:5" x="-11.5" y="-3.5" width="7" height="7" rx="1.5"/>
+              <rect class="core" style="--k:4" x="-3.5" y="-3.5" width="7" height="7" rx="1.5"/>
+              <rect class="core" style="--k:3" x="4.5" y="-3.5" width="7" height="7" rx="1.5"/>
+              <rect class="core" style="--k:6" x="-11.5" y="4.5" width="7" height="7" rx="1.5"/>
+              <rect class="core" style="--k:7" x="-3.5" y="4.5" width="7" height="7" rx="1.5"/>
+              <rect class="core" style="--k:8" x="4.5" y="4.5" width="7" height="7" rx="1.5"/>
+            </g></g>
+            <g class="step-badge"><circle cx="731" cy="57" r="13" fill="#8b7bff"/><text x="731" y="61.5" text-anchor="middle">3</text></g>
+          </g>
+
+          <!-- step 4 · stream the reply -->
+          <g class="step" style="--on:5.35s">
+            <circle class="step-glow" cx="962.5" cy="100" r="80" fill="url(#gStep)"/>
+            <circle class="a-pop" style="--d:.8s" cx="962.5" cy="100" r="53" fill="#121726" stroke="rgba(150,170,220,.2)" stroke-width="1.5"/>
+            <circle class="step-ring" cx="962.5" cy="100" r="60" pathLength="1" transform="rotate(-90 962.5 100)" fill="none" stroke="#5cf2c4" stroke-width="3" stroke-linecap="round"/>
+            <g class="a-fade" style="--d:.95s"><g class="step-icon" transform="translate(962.5 100)">
+              <path d="M-22 -18h44a6 6 0 0 1 6 6v22a6 6 0 0 1-6 6h-26l-10 9v-9h-8a6 6 0 0 1-6-6v-22a6 6 0 0 1 6-6z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/>
+              <rect class="type-line" style="--k:0" x="-17" y="-10" width="34" height="4" rx="2"/>
+              <rect class="type-line" style="--k:1" x="-17" y="-2" width="26" height="4" rx="2"/>
+              <rect class="type-line" style="--k:2" x="-17" y="6" width="15" height="4" rx="2"/>
+            </g></g>
+            <g class="step-badge"><circle cx="1006" cy="57" r="13" fill="#8b7bff"/><text x="1006" y="61.5" text-anchor="middle">4</text></g>
+          </g>
+
+          <circle id="flowDot" r="5.5" fill="#5cf2c4" filter="url(#fGlow2)" opacity="0"/>
+        </svg>
+
+        <div class="steps-text">
+          <div class="st a-rise" style="--d:1.15s" data-sfx="pop"><b>Pick a model</b><span>24 models from 270M to 27B, grouped by what they're good at.</span></div>
+          <div class="st a-rise" style="--d:2.6s" data-sfx="pop" data-pitch="1.1"><b>Download it once</b><span>One GGUF file, checked for size and format when it lands.</span></div>
+          <div class="st a-rise" style="--d:4.05s" data-sfx="pop" data-pitch="1.2"><b>Run on the fast cores</b><span>llama.cpp, built for every ARM CPU; the best build for this one is picked at start.</span></div>
+          <div class="st a-rise" style="--d:5.5s" data-sfx="pop" data-pitch="1.32"><b>Stream the reply</b><span>Words appear as they're written. Chats stay on the phone.</span></div>
+        </div>
+
+        <div class="term a-rise" style="--d:6s"><span class="p">$</span><span class="typed" id="typed" data-text="engine › best ARM build picked (armv8.0 … armv9.2) · fast cores only · network: none" data-at="6.15" data-cps="52"></span><span class="caret"></span></div>
+      </section>
+
+      <!-- ── SCENE 4 · THE NUMBERS ──────────────────────────── -->
+      <section class="scene s-data" aria-label="The numbers">
+        <div class="head-row">
+          <div>
+            <p class="eyebrow a-track" style="--d:.15s">The numbers</p>
+            <h2 class="headline" data-split="words" style="--d:.3s">Same words, <em>up to 1.9× faster.</em></h2>
+          </div>
+          <p class="lede a-rise" style="--d:.85s">When a reply repeats text from the chat, the model checks the repeated part many words at a time, and keeps only what it would have written anyway.</p>
+        </div>
+
+        <div class="data-grid">
+          <div class="card chart-card a-rise" style="--d:.7s">
+            <div class="card-top">
+              <span class="kicker">Writing speed · tokens/s</span>
+              <span class="legend"><i class="sw-a"></i><span>Plain</span><i class="sw-b"></i><span>Copying from the chat</span></span>
+            </div>
+            <div class="chart-wrap">
+              <svg id="chart" viewBox="0 0 620 262" role="img" aria-label="Writing speed in tokens per second, plain versus copying from the chat: Qwen3.5 0.8B 40 vs 75, Llama 3.2 1B 37 vs 58, Gemma 4 E2B 19.6 vs 31.5, Qwen3.5 4B 10.3 vs 19.7."></svg>
+              <div class="chart-tip" id="chartTip"></div>
+            </div>
+          </div>
+
+          <div class="card side-card a-right" style="--d:3.9s">
+            <span class="kicker">Reading ahead</span>
+            <div class="hero-fig"><span data-count data-from="1" data-to="4.6" data-at="4.9" data-len="1" data-dec="1" data-suf="×">1.0×</span></div>
+            <div class="hero-cap">sooner first word on a follow-up</div>
+            <svg id="ra" viewBox="0 0 300 112" role="img" aria-label="Wait before the first word of a follow-up, Qwen3.5 4B: 2.26 seconds without reading ahead, 0.49 seconds with it."></svg>
+            <p class="fine">Qwen3.5 4B · thinking on · after a ~150-token answer</p>
+          </div>
+        </div>
+
+        <p class="foot a-fade" style="--d:5.6s">Measured in CI, not on a phone: writing speed on GitHub's 4-core ARM runner (greedy, same output in both columns) · reading ahead on 4 x86 threads.</p>
+      </section>
+
+      <!-- ── SCENE 5 · WHAT IT MEANS ────────────────────────── -->
+      <section class="scene s-impact" aria-label="What it means">
+        <div class="head">
+          <p class="eyebrow a-track" style="--d:.15s">Why it matters</p>
+          <h2 class="headline" data-split="words" style="--d:.3s">What that means <em>day to day.</em></h2>
+        </div>
+
+        <div class="trio">
+          <article class="card feat a-rise" style="--d:.8s">
+            <svg class="ico" viewBox="0 0 120 120" aria-hidden="true">
+              <defs><linearGradient id="gLock" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7af6d1"/><stop offset="1" stop-color="#1fae84"/></linearGradient></defs>
+              <circle class="a-draw" style="--d:1.1s;--len:1.2s" cx="60" cy="62" r="50" pathLength="1" transform="rotate(-90 60 62)" fill="none" stroke="rgba(92,242,196,.4)" stroke-width="1.5"/>
+              <circle class="ring-halo" cx="60" cy="62" r="40" fill="none" stroke="rgba(92,242,196,.5)" stroke-width="1.5"/>
+              <path class="shackle" d="M45 56V43a15 15 0 0 1 30 0v13" fill="none" stroke="#eef1f8" stroke-width="6" stroke-linecap="round"/>
+              <rect class="a-pop" style="--d:1.3s" x="33" y="53" width="54" height="42" rx="10" fill="url(#gLock)"/>
+              <circle class="a-pop" style="--d:1.55s" cx="60" cy="71" r="5.5" fill="#08130f"/>
+              <rect class="a-pop" style="--d:1.65s" x="57.5" y="73" width="5" height="11" rx="2.5" fill="#08130f"/>
+              <g data-sfx="pop" data-pitch=".7" style="--d:2.1s"></g>
+            </svg>
+            <h3>Private by design</h3>
+            <p>Nothing you type is sent anywhere. There's no server on the other end to send it to.</p>
+          </article>
+
+          <article class="card feat a-rise" style="--d:1.05s">
+            <svg class="ico" viewBox="0 0 120 120" aria-hidden="true">
+              <g fill="#8b94aa">
+                <rect class="sig" style="--sd:1.6s" x="14" y="34" width="6" height="8" rx="1.5"/>
+                <rect class="sig" style="--sd:1.72s" x="23" y="29" width="6" height="13" rx="1.5"/>
+                <rect class="sig" style="--sd:1.84s" x="32" y="24" width="6" height="18" rx="1.5"/>
+                <rect class="sig" style="--sd:1.96s" x="41" y="19" width="6" height="23" rx="1.5"/>
+              </g>
+              <line class="a-draw" style="--d:2s;--len:.35s" x1="12" y1="16" x2="50" y2="46" pathLength="1" stroke="#ff6b7d" stroke-width="3" stroke-linecap="round"/>
+              <path class="trail" d="M8 116 Q 30 96 52 78" fill="none" stroke="rgba(92,242,196,.5)" stroke-width="2" stroke-linecap="round"/>
+              <g transform="translate(70 62) rotate(45) scale(.66) translate(-60 -58)">
+                <g class="bob"><g class="fly" data-sfx="whooshLite" style="--d:2.15s">
+                  <path d="M60 18c3 0 4 6 4 12v16l32 16v8l-32-9-1 23 11 8v5l-14-4-14 4v-5l11-8-1-23-32 9v-8l32-16V30c0-6 1-12 4-12z" fill="#eef1f8"/>
+                  <path d="M60 24v60" stroke="#5cf2c4" stroke-width="2.5" stroke-linecap="round"/>
+                </g></g>
+              </g>
+              <g class="a-pop" style="--d:3s" data-sfx="pop" data-pitch="1.2">
+                <rect x="76" y="12" width="38" height="22" rx="11" fill="#1a2033" stroke="rgba(92,242,196,.55)"/>
+                <circle class="bounce" style="--bd:3.2s" cx="87" cy="23" r="2.6" fill="#5cf2c4"/>
+                <circle class="bounce" style="--bd:3.32s" cx="95" cy="23" r="2.6" fill="#5cf2c4"/>
+                <circle class="bounce" style="--bd:3.44s" cx="103" cy="23" r="2.6" fill="#5cf2c4"/>
+              </g>
+            </svg>
+            <h3>Works anywhere</h3>
+            <p>Airplane mode, a basement, a dead zone. Once a model is downloaded, it still answers.</p>
+          </article>
+
+          <article class="card feat a-rise" style="--d:1.3s">
+            <svg class="ico" viewBox="0 0 120 120" aria-hidden="true">
+              <rect class="a-draw" style="--d:1.45s;--len:.9s" x="36" y="12" width="48" height="96" rx="10" pathLength="1" fill="none" stroke="rgba(238,241,248,.55)" stroke-width="2.4"/>
+              <rect class="a-fade" style="--d:1.7s" x="41" y="18" width="38" height="84" rx="6" fill="#0e1322"/>
+              <circle class="a-fade" style="--d:1.8s" cx="60" cy="56" r="15" fill="none" stroke="rgba(255,255,255,.1)" stroke-width="4"/>
+              <circle class="a-draw" style="--d:1.9s;--len:1.4s" cx="60" cy="56" r="15" pathLength="1" transform="rotate(-90 60 56)" fill="none" stroke="#5cf2c4" stroke-width="4" stroke-linecap="round"/>
+              <path class="a-fade" style="--d:1.8s" d="M50 88h20M53 94h14" stroke="rgba(238,241,248,.25)" stroke-width="3" stroke-linecap="round"/>
+              <g class="a-pop" style="--d:3.3s" data-sfx="pop" data-pitch="1.35">
+                <rect x="66" y="4" width="46" height="22" rx="11" fill="#5cf2c4"/>
+                <path d="M77 15l4 4 8-8" fill="none" stroke="#08130f" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+                <rect x="93" y="13" width="12" height="4" rx="2" fill="#08130f" opacity=".55"/>
+              </g>
+            </svg>
+            <h3>Keeps going in the background</h3>
+            <p>Switch apps or lock the screen. The reply carries on, saved every few seconds.</p>
+          </article>
+        </div>
+
+        <div class="strip a-rise" style="--d:4s">
+          <span>Pictures, video and sound go in too, on models that can take them.</span>
+          <span class="media">
+            <svg class="a-pop" style="--d:4.3s" data-sfx="tick" viewBox="0 0 24 24" fill="none" stroke="#5cf2c4" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="M4 17l5-4.5 4 3.5 3-2.5 4 3.5"/></svg>
+            <svg class="a-pop" style="--d:4.45s" data-sfx="tick" viewBox="0 0 24 24" fill="none" stroke="#5cf2c4" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2.5"/><path d="M16 10.5l5-3v9l-5-3z"/></svg>
+            <svg class="a-pop" style="--d:4.6s" data-sfx="tick" viewBox="0 0 24 24" fill="none" stroke="#5cf2c4" stroke-width="1.8" stroke-linecap="round"><path d="M4 12h1M7.5 8v8M11 5v14M14.5 9v6M18 7v10M21 12h-.5"/></svg>
+          </span>
+        </div>
+      </section>
+
+      <!-- ── SCENE 6 · RECAP ────────────────────────────────── -->
+      <section class="scene s-outro hold" aria-label="Recap">
+        <svg class="badge" viewBox="0 0 240 240" aria-hidden="true">
+          <defs><linearGradient id="gBadge" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5cf2c4"/><stop offset="1" stop-color="#8b7bff"/></linearGradient></defs>
+          <path id="ringPath" d="M120 120m-92 0a92 92 0 1 1 184 0a92 92 0 1 1-184 0" fill="none"/>
+          <circle class="a-draw" style="--d:.15s;--len:1.2s" cx="120" cy="120" r="114" pathLength="1" transform="rotate(-90 120 120)" fill="none" stroke="url(#gBadge)" stroke-width="2.5"/>
+          <g class="a-fade" style="--d:.8s"><g class="ring-spin" style="transform-box:view-box;transform-origin:120px 120px">
+            <text class="ring-text"><textPath href="#ringPath">ON-DEVICE AI · NO INTERNET · NOTHING SENT · 24 MODELS · </textPath></text>
+          </g></g>
+          <circle class="a-pop" style="--d:.45s" cx="120" cy="120" r="68" fill="#121726" stroke="rgba(92,242,196,.35)" stroke-width="1.5"/>
+          <circle class="ring-halo" style="animation-delay:1.6s" cx="120" cy="120" r="68" fill="none" stroke="rgba(92,242,196,.35)" stroke-width="1.5"/>
+          <rect class="a-pop" style="--d:.75s" x="99" y="84" width="42" height="72" rx="9" fill="none" stroke="#eef1f8" stroke-width="3"/>
+          <rect class="a-pop" style="--d:.85s" x="113" y="90" width="14" height="3.5" rx="1.75" fill="rgba(238,241,248,.5)"/>
+          <path class="a-draw" style="--d:1.25s;--len:.5s" d="M108 121l8 8 17-18" pathLength="1" fill="none" stroke="#5cf2c4" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" data-sfx="chime"/>
+        </svg>
+        <h2 class="closing" data-split="chars" style="--d:.95s">Your phone is <em>the server.</em></h2>
+        <p class="closing-sub a-rise" style="--d:1.9s">Offline AI runs real models on the phone itself. Nothing you type is sent anywhere.</p>
+        <div class="recap">
+          <span class="chip a-pop" style="--d:2.3s" data-sfx="pop"><i class="dot"></i><b>24</b> models</span>
+          <span class="chip a-pop" style="--d:2.5s" data-sfx="pop" data-pitch="1.1"><i class="dot"></i><b>0</b> bytes sent</span>
+          <span class="chip a-pop" style="--d:2.7s" data-sfx="pop" data-pitch="1.2"><i class="dot"></i><b>1.9×</b> faster drafting</span>
+          <span class="chip a-pop" style="--d:2.9s" data-sfx="pop" data-pitch="1.3"><i class="dot"></i><b>4.6×</b> sooner replies</span>
+        </div>
+        <div class="cta-row a-rise" style="--d:3.4s">
+          <span class="cta">Get <b>OfflineAI.apk</b> from the repo's Releases</span>
+          <button class="replay" type="button" data-action="restart" style="--d:3.6s"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4.5V9h4.5"/></svg>Replay <kbd>R</kbd></button>
+        </div>
+      </section>
+
+      <div class="wipe" id="wipe"></div>
+    </div>
+
+    <!-- ═══════════════════════ HUD ═══════════════════════ -->
+    <div class="hud">
+      <div class="scrim"></div>
+
+      <div class="poster" id="poster" role="button" tabindex="0" aria-label="Play video">
+        <div class="poster-in">
+          <span class="eb">A 42-second explainer</span>
+          <h1>Offline <span>AI</span></h1>
+          <button class="big-play" type="button" aria-label="Play" tabindex="-1"><svg viewBox="0 0 24 24"><path d="M6 4.5v15l13-7.5z" fill="currentColor"/></svg></button>
+          <span class="meta"><b>0:42</b> · 6 scenes · sound on · <b>Space</b> to play</span>
+        </div>
+      </div>
+
+      <div class="flash" id="flash" aria-hidden="true">
+        <svg class="f-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></svg>
+        <svg class="f-pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4.2" height="14" rx="1"/><rect x="13.8" y="5" width="4.2" height="14" rx="1"/></svg>
+      </div>
+
+      <div class="controls" id="controls">
+        <div class="scrub" id="scrub" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0" aria-valuemax="42" aria-valuenow="0" aria-valuetext="0:00">
+          <div class="segs" id="segs"></div>
+          <div class="thumb" id="thumb"></div>
+          <div class="tip" id="tip"><span id="tipScene">01 · The Hook</span><small id="tipTime">00:00</small></div>
+        </div>
+        <div class="row">
+          <div class="grp">
+            <button class="btn prev" type="button" data-action="prev" aria-label="Previous scene (Left arrow)" title="Previous scene (←)"><svg viewBox="0 0 24 24"><path d="M6.5 6v12"/><path class="fillc" d="M18 6.2v11.6L9.4 12z"/></svg></button>
+            <button class="btn play" type="button" data-action="toggle" aria-label="Play / pause (Space)" title="Play / pause (Space)">
+              <svg class="i-play" viewBox="0 0 24 24"><path class="fillc" d="M7 4.8v14.4L19 12z"/></svg>
+              <svg class="i-pause" viewBox="0 0 24 24"><rect class="fillc" x="6" y="5" width="4.2" height="14" rx="1"/><rect class="fillc" x="13.8" y="5" width="4.2" height="14" rx="1"/></svg>
+              <svg class="i-replay" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4.5V9h4.5"/></svg>
+            </button>
+            <button class="btn next" type="button" data-action="next" aria-label="Next scene (Right arrow)" title="Next scene (→)"><svg viewBox="0 0 24 24"><path d="M17.5 6v12"/><path class="fillc" d="M6 6.2v11.6L14.6 12z"/></svg></button>
+            <button class="btn mute" type="button" data-action="mute" aria-label="Mute / unmute (M)" title="Mute (M)">
+              <svg class="i-vol" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 6v12l-4.5-3.5H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18.2 6.4a7.6 7.6 0 0 1 0 11.2"/></svg>
+              <svg class="i-muted" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 6v12l-4.5-3.5H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>
+            </button>
+            <span class="timecode"><b id="tcCur">00:00</b><span class="tot"> / <span id="tcTot">00:42</span></span></span>
+          </div>
+          <div class="pill" id="pill"><span class="n" id="pillN">01 / 06</span><span class="sep">—</span><span class="t" id="pillT">The Hook</span></div>
+          <div class="grp right">
+            <button class="btn txt speed" type="button" data-action="speed" aria-label="Playback speed" title="Playback speed"><span id="speedLbl">1x</span></button>
+            <button class="btn restart" type="button" data-action="restart" aria-label="Restart (R)" title="Restart (R)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4.5V9h4.5"/></svg></button>
+            <button class="btn fs" type="button" data-action="fullscreen" aria-label="Fullscreen (F)" title="Fullscreen (F)">
+              <svg class="i-fs" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+              <svg class="i-fs-exit" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<p class="keys"><kbd>Space</kbd> play/pause · <kbd>←</kbd><kbd>→</kbd> scenes · <kbd>1</kbd>–<kbd>6</kbd> jump · <kbd>R</kbd> restart · <kbd>M</kbd> mute · <kbd>F</kbd> fullscreen</p>
+
+<script>
+(() => {
+'use strict';
+
+/* ════════════════════════ helpers ════════════════════════ */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const NS = 'http://www.w3.org/2000/svg';
+function svgEl(tag, attrs, parent) {
+  const el = document.createElementNS(NS, tag);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(el);
+  return el;
+}
+// Same curve as CSS cubic-bezier(), so JS-driven values land exactly with CSS-driven ones.
+function cubicBezier(x1, y1, x2, y2) {
+  const bx = t => 3 * x1 * t * (1 - t) * (1 - t) + 3 * x2 * t * t * (1 - t) + t * t * t;
+  const by = t => 3 * y1 * t * (1 - t) * (1 - t) + 3 * y2 * t * t * (1 - t) + t * t * t;
+  return x => {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    let lo = 0, hi = 1;
+    for (let i = 0; i < 24; i++) { const m = (lo + hi) / 2; if (bx(m) < x) lo = m; else hi = m; }
+    return by((lo + hi) / 2);
+  };
+}
+const EASE = cubicBezier(.22, 1, .36, 1);
+const EASE_IO = cubicBezier(.65, 0, .35, 1);
+function mulberry32(a) {
+  return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+function hash(n) {
+  n = Math.imul(n ^ 0x9e3779b9, 0x85ebca6b); n ^= n >>> 13; n = Math.imul(n, 0xc2b2ae35); n ^= n >>> 16;
+  return (n >>> 0) / 4294967296;
+}
+const fmt = s => { s = Math.max(0, Math.floor(s + 1e-6)); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
+const pad2 = n => String(n).padStart(2, '0');
+
+/* ════════════════════════ timeline data ════════════════════════ */
+const SCENES = [
+  { title: 'The Hook',      start: 0,  end: 6  },
+  { title: 'The Context',   start: 6,  end: 13 },
+  { title: 'How It Works',  start: 13, end: 21 },
+  { title: 'The Numbers',   start: 21, end: 29 },
+  { title: 'What It Means', start: 29, end: 36 },
+  { title: 'Recap',         start: 36, end: 42 },
+];
+const DURATION = SCENES[SCENES.length - 1].end;
+const SPEEDS = [1, 1.25, 1.5];
+
+const player = $('#player'), stage = $('#stage'), film = $('#film'), bg = $('#bg');
+const sceneEls = $$('.scene', film);
+sceneEls.forEach((el, i) => el.style.setProperty('--dur', (SCENES[i].end - SCENES[i].start) + 's'));
+
+/* ════════════════════════ kinetic text splitter ════════════════════════ */
+function split(el) {
+  const mode = el.dataset.split;
+  el.setAttribute('aria-label', el.textContent.replace(/\s+/g, ' ').trim());
+  let i = 0;
+  const walk = node => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === 3) {
+        const frag = document.createDocumentFragment();
+        for (const part of child.textContent.split(/(\s+)/)) {
+          if (!part) continue;
+          if (/^\s+$/.test(part)) { frag.appendChild(document.createTextNode(' ')); continue; }
+          const mask = document.createElement('span');
+          mask.className = 'mask'; mask.setAttribute('aria-hidden', 'true');
+          if (mode === 'words') {
+            const w = document.createElement('span'); w.className = 'mw'; w.textContent = part; w.style.setProperty('--i', i++);
+            mask.appendChild(w);
+          } else {
+            for (const ch of part) {
+              const c = document.createElement('span'); c.className = 'mc'; c.textContent = ch; c.style.setProperty('--i', i++);
+              mask.appendChild(c);
+            }
+          }
+          frag.appendChild(mask);
+        }
+        child.replaceWith(frag);
+      } else if (child.nodeType === 1) walk(child);
+    }
+  };
+  walk(el);
+}
+$$('[data-split]').forEach(split);
+
+/* ════════════════════════ ambient particles (seeded) ════════════════════════ */
+(() => {
+  const host = $('#particles'), r = mulberry32(42);
+  for (let i = 0; i < 28; i++) {
+    const b = document.createElement('b');
+    b.style.cssText = `--x:${(r() * 100).toFixed(2)}%;--y:${(35 + r() * 70).toFixed(2)}%;--s:${(.14 + r() * .3).toFixed(3)}cqw;` +
+      `--fd:${(10 + r() * 12).toFixed(2)}s;--fl:${(-r() * 22).toFixed(2)}s;--o:${(.2 + r() * .45).toFixed(2)};--r:${Math.round(r() * 90)}deg`;
+    if (r() > .55) b.className = 'v';
+    host.appendChild(b);
+  }
+})();
+
+/* ════════════════════════ scene builders ════════════════════════ */
+// Scene 1: neural net inside the phone
+const heroNet = (() => {
+  const g = $('#heroNet');
+  const layers = [{ x: 206, ys: [190, 252, 314] }, { x: 260, ys: [160, 222, 284, 346] }, { x: 314, ys: [190, 252, 314] }];
+  const edges = [];
+  const eg = svgEl('g', {}, g);
+  let k = 0;
+  for (let l = 0; l < layers.length - 1; l++) {
+    for (const y1 of layers[l].ys) for (const y2 of layers[l + 1].ys) {
+      const x1 = layers[l].x, x2 = layers[l + 1].x;
+      svgEl('line', { x1, y1, x2, y2, pathLength: 1, class: 'a-draw net-edge', style: `--d:${(1.5 + l * .32 + (k % 12) * .022).toFixed(3)}s;--len:.55s` }, eg);
+      edges.push({ x1, y1, x2, y2 }); k++;
+    }
+  }
+  layers.forEach((L, l) => L.ys.forEach((y, j) => {
+    if (l === 1) svgEl('circle', { cx: L.x, cy: y, r: 8, class: 'halo', style: `--hd:${(2.3 + j * .45).toFixed(2)}s` }, g);
+    svgEl('circle', { cx: L.x, cy: y, r: 8, class: 'a-pop net-node', style: `--d:${(1.3 + l * .3 + j * .05).toFixed(2)}s` }, g);
+  }));
+  const sigs = [0, 1, 2, 3].map(() => svgEl('circle', { r: 3.4, fill: '#5cf2c4', filter: 'url(#fGlow)', opacity: 0 }, g));
+  return { edges, sigs };
+})();
+
+// Scene 4: grouped column chart (bars, labels and growth are driven from the clock)
+const chart = (() => {
+  const svg = $('#chart');
+  const W = 620, L = 40, R = 612, T = 26, B = 220, MAX = 80;
+  const DATA = [
+    { m: 'Qwen3.5 0.8B', a: 40, b: 75 },
+    { m: 'Llama 3.2 1B', a: 37, b: 58 },
+    { m: 'Gemma 4 E2B', a: 19.6, b: 31.5 },
+    { m: 'Qwen3.5 4B', a: 10.3, b: 19.7 },
+  ];
+  const yOf = v => B - (v / MAX) * (B - T);
+  [0, 20, 40, 60, 80].forEach((v, i) => {
+    svgEl('line', { x1: L, x2: R, y1: yOf(v), y2: yOf(v), class: (v ? 'gridline' : 'baseline') + ' a-grow', style: `--d:${(1 + i * .06).toFixed(2)}s;--len:.8s` }, svg);
+    const t = svgEl('text', { x: L - 8, y: yOf(v) + 4, 'text-anchor': 'end', class: 'ax a-fade', style: `--d:${(1.1 + i * .06).toFixed(2)}s` }, svg);
+    t.textContent = v;
+  });
+  const band = (R - L) / DATA.length, BW = 20, GAP = 2;
+  const bars = [];
+  const hits = [];
+  DATA.forEach((d, i) => {
+    const cx = L + band * (i + .5);
+    const at = 1.55 + i * .3;
+    bars.push({ el: svgEl('path', { fill: '#8b7bff' }, svg), x: cx - BW - GAP / 2, w: BW, v: d.a, at });
+    bars.push({ el: svgEl('path', { fill: '#1fae84' }, svg), x: cx + GAP / 2, w: BW, v: d.b, at: at + .12 });
+    const ratio = d.b / d.a;
+    const lab = svgEl('g', { class: 'a-pop', style: `--d:${(2.75 + i * .3).toFixed(2)}s`, 'data-sfx': 'tick' }, svg);
+    const ly = yOf(Math.max(d.a, d.b)) - 26;
+    svgEl('rect', { x: cx - 24, y: ly, width: 48, height: 20, rx: 10, class: 'mult-bg' + (ratio >= 1.85 ? ' top' : '') }, lab);
+    const lt = svgEl('text', { x: cx, y: ly + 14.2, 'text-anchor': 'middle', class: 'mult' }, lab);
+    lt.textContent = ratio.toFixed(1) + '×';
+    const xt = svgEl('text', { x: cx, y: B + 22, 'text-anchor': 'middle', class: 'ax-x a-fade', style: `--d:${(1.2 + i * .08).toFixed(2)}s` }, svg);
+    xt.textContent = d.m;
+    const hit = svgEl('rect', { x: cx - band / 2 + 4, y: T - 8, width: band - 8, height: B - T + 36, class: 'hit' }, svg);
+    hits.push({ hit, d, cx });
+  });
+  // hover tooltip (works while paused on this scene)
+  const tip = $('#chartTip'), wrap = svg.parentElement;
+  hits.forEach(({ hit, d, cx }) => {
+    hit.addEventListener('pointerenter', () => {
+      tip.innerHTML = `<div style="font-weight:700;margin-bottom:.2em">${d.m}</div>` +
+        `<div class="row"><i style="background:#8b7bff"></i>Plain<span class="v">${d.a} tok/s</span></div>` +
+        `<div class="row"><i style="background:#1fae84"></i>Copying<span class="v">${d.b} tok/s</span></div>`;
+      const pct = cx / W * 100;
+      tip.style.left = clamp(pct, 14, 86) + '%';
+      tip.style.top = (yOf(Math.max(d.a, d.b)) / 262 * 100 - 6) + '%';
+      tip.classList.add('on');
+    });
+    hit.addEventListener('pointerleave', () => tip.classList.remove('on'));
+  });
+  wrap.addEventListener('pointerleave', () => tip.classList.remove('on'));
+  return { bars, yOf, B, T, MAX };
+})();
+function barPath(x, w, h, base, r) {
+  if (h <= .05) return '';
+  r = Math.min(r, h, w / 2);
+  const y = base - h;
+  return `M${x} ${base}V${y + r}Q${x} ${y} ${x + r} ${y}H${x + w - r}Q${x + w} ${y} ${x + w} ${y + r}V${base}Z`;
+}
+function hbarPath(x, y, w, h, r) {
+  if (w <= .05) return '';
+  r = Math.min(r, w, h / 2);
+  return `M${x} ${y}H${x + w - r}Q${x + w} ${y} ${x + w} ${y + r}V${y + h - r}Q${x + w} ${y + h} ${x + w - r} ${y + h}H${x}Z`;
+}
+
+// Scene 4: reading-ahead bars
+const ra = (() => {
+  const svg = $('#ra'), X0 = 0, WMAX = 236, MAX = 2.6;
+  const rows = [
+    { lab: 'Without reading ahead', v: 2.26, fill: '#8b7bff', y: 22, at: 4.4 },
+    { lab: 'With reading ahead', v: .49, fill: '#1fae84', y: 78, at: 4.62 },
+  ];
+  rows.forEach((r, i) => {
+    const t = svgEl('text', { x: X0, y: r.y - 7, class: 'ra-lab a-fade', style: `--d:${(4.25 + i * .2).toFixed(2)}s` }, svg);
+    t.textContent = r.lab;
+    svgEl('rect', { x: X0, y: r.y, width: WMAX, height: 18, rx: 4, fill: 'rgba(150,170,220,.06)', class: 'a-fade', style: `--d:${(4.25 + i * .2).toFixed(2)}s` }, svg);
+    r.el = svgEl('path', { fill: r.fill }, svg);
+    r.val = svgEl('text', { x: X0, y: r.y + 13.5, class: 'ra-val', opacity: 0 }, svg);
+    if (i === 0) r.sfx = svgEl('g', { 'data-sfx': 'pop', 'data-pitch': '.9', style: `--d:${r.at}s` }, svg);
+    else r.sfx = svgEl('g', { 'data-sfx': 'pop', 'data-pitch': '1.3', style: `--d:${r.at}s` }, svg);
+  });
+  return { rows, X0, WMAX, MAX };
+})();
+
+// Scene 3: connectors for the travelling dot
+const flow = (() => {
+  const conns = [0, 1, 2].map(i => { const p = $('#conn' + i); return { p, len: p.getTotalLength() }; });
+  const windows = [[1.75, 2.45], [3.2, 3.9], [4.65, 5.35]];
+  return { conns, windows, dot: $('#flowDot') };
+})();
+
+// Scene 2: packets
+const pkts = $$('#cloudPkts rect');
+const PKT_START = [1.75, 2.65, 3.55], PKT_LEN = .85;
+
+/* ════════════════════════ procedural sound ════════════════════════ */
+class SoundEngine {
+  constructor() { this.ctx = null; this.muted = false; this.padWanted = false; this.last = {}; }
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {}); return true; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    try { this.ctx = new AC(); } catch (e) { return false; }
+    const c = this.ctx;
+    this.master = c.createGain();
+    this.master.gain.value = this.muted ? 0 : .85;
+    const comp = c.createDynamicsCompressor();
+    comp.threshold.value = -16; comp.knee.value = 12; comp.ratio.value = 3.5; comp.attack.value = .004; comp.release.value = .2;
+    this.master.connect(comp); comp.connect(c.destination);
+    const len = Math.floor(c.sampleRate * 1.2), buf = c.createBuffer(1, len, c.sampleRate), d = buf.getChannelData(0), r = mulberry32(7);
+    for (let i = 0; i < len; i++) d[i] = r() * 2 - 1;
+    this.noise = buf;
+    this.buildPad();
+    this.setPad(this.padWanted);
+    if (c.state === 'suspended') c.resume().catch(() => {});
+    return true;
+  }
+  get ready() { return !!this.ctx && this.ctx.state !== 'closed' && !this.muted; }
+  play(type, opt) { if (!this.ready) return; const fn = this[type]; if (typeof fn === 'function') fn.call(this, opt); }
+  throttled(key, ms) { const n = performance.now(); if (n - (this.last[key] || 0) < ms) return true; this.last[key] = n; return false; }
+  env(param, t, peak, attack, decay) {
+    param.setValueAtTime(.0001, t);
+    param.exponentialRampToValueAtTime(peak, t + attack);
+    param.exponentialRampToValueAtTime(.0001, t + attack + decay);
+  }
+  // Scene transitions: band-passed noise swept up then down, panned across, with a soft sub drop.
+  whoosh(level = 1) {
+    if (this.throttled('whoosh', 250)) return;
+    const c = this.ctx, t = c.currentTime + .01;
+    const src = c.createBufferSource(); src.buffer = this.noise;
+    const bp = c.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = .9;
+    bp.frequency.setValueAtTime(240, t);
+    bp.frequency.exponentialRampToValueAtTime(2600, t + .32);
+    bp.frequency.exponentialRampToValueAtTime(420, t + .8);
+    const g = c.createGain(); this.env(g.gain, t, .3 * level, .24, .58);
+    let out = g;
+    if (c.createStereoPanner) {
+      const p = c.createStereoPanner(); p.pan.setValueAtTime(-.6, t); p.pan.linearRampToValueAtTime(.6, t + .8);
+      g.connect(p); out = p;
+    }
+    src.connect(bp); bp.connect(g); out.connect(this.master);
+    src.start(t); src.stop(t + .9);
+    const o = c.createOscillator(); o.type = 'sine';
+    o.frequency.setValueAtTime(92, t); o.frequency.exponentialRampToValueAtTime(46, t + .6);
+    const og = c.createGain(); this.env(og.gain, t, .16 * level, .06, .55);
+    o.connect(og); og.connect(this.master); o.start(t); o.stop(t + .7);
+  }
+  whooshLite() { this.whoosh(.45); }
+  // Bullet / chart pops: a warm, fast-dropping sine with a short triangle overtone.
+  pop(pitch = 1) {
+    if (this.throttled('pop', 45)) return;
+    const c = this.ctx, t = c.currentTime + .005;
+    const f = 700 * pitch * (1 + (Math.random() - .5) * .05);
+    const o = c.createOscillator(); o.type = 'sine';
+    o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(f * .45, t + .12);
+    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2400;
+    const g = c.createGain(); this.env(g.gain, t, .22, .006, .16);
+    o.connect(lp); lp.connect(g); g.connect(this.master); o.start(t); o.stop(t + .2);
+    const o2 = c.createOscillator(); o2.type = 'triangle';
+    o2.frequency.setValueAtTime(f * 2, t); o2.frequency.exponentialRampToValueAtTime(f, t + .05);
+    const g2 = c.createGain(); this.env(g2.gain, t, .045, .003, .05);
+    o2.connect(g2); g2.connect(this.master); o2.start(t); o2.stop(t + .08);
+  }
+  tick() {
+    if (this.throttled('tick', 30)) return;
+    const c = this.ctx, t = c.currentTime + .003;
+    const o = c.createOscillator(); o.type = 'square'; o.frequency.value = 1900;
+    const hp = c.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 1200;
+    const g = c.createGain(); this.env(g.gain, t, .045, .002, .03);
+    o.connect(hp); hp.connect(g); g.connect(this.master); o.start(t); o.stop(t + .05);
+  }
+  // Player buttons: a crisp noise "clack" plus a tiny pitched transient.
+  click() {
+    const c = this.ctx, t = c.currentTime + .002;
+    const s = c.createBufferSource(); s.buffer = this.noise;
+    const bp = c.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 3400; bp.Q.value = 2.2;
+    const g = c.createGain(); this.env(g.gain, t, .32, .001, .028);
+    s.connect(bp); bp.connect(g); g.connect(this.master); s.start(t, Math.random() * .8, .05);
+    const o = c.createOscillator(); o.type = 'sine';
+    o.frequency.setValueAtTime(1500, t); o.frequency.exponentialRampToValueAtTime(620, t + .03);
+    const g2 = c.createGain(); this.env(g2.gain, t, .1, .001, .035);
+    o.connect(g2); g2.connect(this.master); o.start(t); o.stop(t + .05);
+  }
+  chime() {
+    const c = this.ctx, t = c.currentTime + .01;
+    [659.25, 987.77, 1318.51].forEach((f, i) => {
+      const tt = t + i * .075;
+      const o = c.createOscillator(); o.type = 'sine'; o.frequency.value = f;
+      const g = c.createGain(); this.env(g.gain, tt, .13 / (i + 1) + .025, .015, 1.35);
+      o.connect(g); g.connect(this.master); o.start(tt); o.stop(tt + 1.45);
+    });
+  }
+  // Ambient pad: detuned saws through a breathing low-pass, with a slow pulse. Fades with play state.
+  buildPad() {
+    const c = this.ctx;
+    this.pad = c.createGain(); this.pad.gain.value = .0001;
+    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 560; lp.Q.value = .6;
+    const lfo = c.createOscillator(); lfo.frequency.value = .07;
+    const lfoAmt = c.createGain(); lfoAmt.gain.value = 240;
+    lfo.connect(lfoAmt); lfoAmt.connect(lp.frequency);
+    const trem = c.createGain(); trem.gain.value = .75;
+    const pulse = c.createOscillator(); pulse.frequency.value = .5;
+    const pulseAmt = c.createGain(); pulseAmt.gain.value = .22;
+    pulse.connect(pulseAmt); pulseAmt.connect(trem.gain);
+    const notes = [55, 110, 164.81, 246.94, 329.63], levels = [.5, .34, .24, .15, .07];
+    notes.forEach((f, i) => [-7, 7].forEach(det => {
+      const o = c.createOscillator(); o.type = i === 0 ? 'sine' : 'sawtooth';
+      o.frequency.value = f; o.detune.value = det;
+      const g = c.createGain(); g.gain.value = levels[i] * .5;
+      o.connect(g); g.connect(lp); o.start();
+    }));
+    lp.connect(trem); trem.connect(this.pad); this.pad.connect(this.master);
+    lfo.start(); pulse.start();
+  }
+  setPad(on) {
+    this.padWanted = on;
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime, g = this.pad.gain;
+    g.cancelScheduledValues(t);
+    g.setValueAtTime(Math.max(g.value, .0001), t);
+    g.setTargetAtTime(on ? .08 : .0001, t, on ? .5 : .12);
+  }
+  setMuted(m) {
+    this.muted = m;
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.master.gain.cancelScheduledValues(t);
+    this.master.gain.setTargetAtTime(m ? 0 : .85, t, .03);
+  }
+}
+const sound = new SoundEngine();
+
+/* ════════════════════════ cues (sound on the timeline) ════════════════════════ */
+const cues = [];
+const addCue = (t, type, opt) => cues.push({ t, type, opt });
+SCENES.forEach(s => addCue(s.start + .02, 'whoosh'));
+sceneEls.forEach((el, i) => {
+  $$('[data-sfx]', el).forEach(n => {
+    const d = parseFloat(n.style.getPropertyValue('--d')) || 0;
+    addCue(SCENES[i].start + d + (parseFloat(n.dataset.sfxAt) || 0), n.dataset.sfx, parseFloat(n.dataset.pitch) || 1);
+  });
+});
+PKT_START.forEach(s => addCue(SCENES[1].start + s + PKT_LEN, 'tick'));
+addCue(SCENES[1].start + 5.5, 'pop', .8);
+chart.bars.forEach((b, i) => { if (i % 2) addCue(SCENES[3].start + b.at, 'pop', 1 + (i >> 1) * .08); });
+cues.sort((a, b) => a.t - b.t);
+function fireCues(from, to) {
+  for (const c of cues) { if (c.t > to) break; if (c.t > from) sound.play(c.type, c.opt); }
+}
+
+/* ════════════════════════ per-scene JS drivers ════════════════════════ */
+const counters = sceneEls.map(el => $$('[data-count]', el).map(n => ({
+  n, to: +n.dataset.to, from: +(n.dataset.from || 0), at: +n.dataset.at, len: +(n.dataset.len || 1),
+  dec: +(n.dataset.dec || 0), suf: n.dataset.suf || '', last: null,
+})));
+function runCounters(i, local) {
+  for (const c of counters[i]) {
+    const v = lerp(c.from, c.to, EASE(clamp((local - c.at) / c.len, 0, 1)));
+    const s = v.toFixed(c.dec) + c.suf;
+    if (s !== c.last) { c.n.textContent = s; c.last = s; }
+  }
+}
+const cloudCount = $('#cloudCount'), orbitPkt = $('#orbitPkt'), zeroRoll = $('#zeroRoll');
+const typed = $('#typed');
+const wipe = $('#wipe');
+let lastTyped = -1, lastCloud = -1, lastRoll = '';
+
+const drivers = [
+  // 1 · hook: signals travelling through the net
+  local => {
+    const { edges, sigs } = heroNet;
+    sigs.forEach((s, k) => {
+      if (local < 2.3) { s.setAttribute('opacity', 0); return; }
+      const ph = (local - 2.3) * 1.5 + k * .27, idx = Math.floor(ph), f = ph - idx;
+      const half = (idx + k) % 2 ? 12 : 0;
+      const e = edges[half + Math.floor(hash(idx * 31 + k * 7) * 12)];
+      const p = EASE_IO(f);
+      s.setAttribute('cx', lerp(e.x1, e.x2, p).toFixed(1));
+      s.setAttribute('cy', lerp(e.y1, e.y2, p).toFixed(1));
+      s.setAttribute('opacity', (Math.sin(Math.PI * f) * clamp((local - 2.3) * 2, 0, 1)).toFixed(3));
+    });
+  },
+  // 2 · context: packets to the server, packet orbiting inside the phone, the rolling zero
+  local => {
+    let arrived = 0;
+    pkts.forEach((el, k) => {
+      const p = (local - PKT_START[k]) / PKT_LEN;
+      if (p >= 1) arrived++;
+      if (p < 0 || p > 1) { el.setAttribute('opacity', 0); return; }
+      const q = EASE_IO(p), x = (1 - q) * (1 - q) * 66 + 2 * (1 - q) * q * 178 + q * q * 286, y = (1 - q) * (1 - q) * 44 + 2 * (1 - q) * q * -16 + q * q * 40;
+      el.setAttribute('transform', `translate(${(x - 7).toFixed(1)} ${(y - 4.5).toFixed(1)})`);
+      el.setAttribute('opacity', Math.min(1, Math.sin(Math.PI * p) * 3).toFixed(3));
+    });
+    if (arrived !== lastCloud) { cloudCount.textContent = arrived; lastCloud = arrived; }
+    const a = local * 3.1;
+    orbitPkt.setAttribute('cx', (180 + 19 * Math.cos(a)).toFixed(1));
+    orbitPkt.setAttribute('cy', (53 + 30 * Math.sin(a)).toFixed(1));
+    orbitPkt.setAttribute('opacity', clamp((local - 1.7) * 2, 0, 1).toFixed(3));
+    let roll;
+    if (local < 4.85 || local >= 5.5) roll = '0';
+    else roll = String(1000 + Math.floor(hash(Math.floor(local * 26)) * 98999)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    if (roll !== lastRoll) { zeroRoll.textContent = roll; lastRoll = roll; }
+  },
+  // 3 · how it works: the dot that carries the work from step to step, then the typed engine line
+  local => {
+    const { conns, windows, dot } = flow;
+    let shown = false;
+    windows.forEach(([a, b], k) => {
+      if (local >= a && local <= b) {
+        const p = EASE_IO((local - a) / (b - a)), pt = conns[k].p.getPointAtLength(p * conns[k].len);
+        dot.setAttribute('cx', pt.x.toFixed(1)); dot.setAttribute('cy', pt.y.toFixed(1));
+        dot.setAttribute('opacity', Math.min(1, Math.sin(Math.PI * (local - a) / (b - a)) * 2.5).toFixed(3));
+        shown = true;
+      }
+    });
+    if (!shown) dot.setAttribute('opacity', 0);
+    const text = typed.dataset.text, n = clamp(Math.floor((local - +typed.dataset.at) * +typed.dataset.cps), 0, text.length);
+    if (n !== lastTyped) { typed.textContent = text.slice(0, n); lastTyped = n; }
+  },
+  // 4 · numbers: bars grow on the same curve as the CSS, value labels ride the tips
+  local => {
+    const { bars, yOf, B } = chart;
+    for (const b of bars) {
+      const p = EASE(clamp((local - b.at) / 1, 0, 1));
+      b.el.setAttribute('d', barPath(b.x, b.w, (B - yOf(b.v)) * p, B, 4));
+    }
+    for (const r of ra.rows) {
+      const p = EASE(clamp((local - r.at) / 1, 0, 1)), w = r.v / ra.MAX * ra.WMAX * p;
+      r.el.setAttribute('d', hbarPath(ra.X0, r.y, w, 18, 4));
+      r.val.setAttribute('x', (ra.X0 + w + 6).toFixed(1));
+      r.val.setAttribute('opacity', clamp((local - r.at) * 4, 0, 1).toFixed(3));
+      r.val.textContent = (r.v * p).toFixed(2) + ' s';
+    }
+  },
+  () => {},
+  () => {},
+];
+
+/* ════════════════════════ the clock ════════════════════════ */
+const tl = { t: 0, playing: false, speedIdx: 0, scrubbing: false, lastNow: null, dirty: true, idx: -1, started: false, ended: false };
+const sceneIndexAt = t => { for (let i = SCENES.length - 1; i >= 0; i--) if (t >= SCENES[i].start) return i; return 0; };
+
+function seekAnimations(root, seconds) {
+  const ms = seconds * 1000;
+  for (const a of root.getAnimations({ subtree: true })) {
+    if (a.playState === 'running') a.pause();
+    a.currentTime = ms;
+  }
+}
+
+function render() {
+  const t = tl.t;
+  const i = sceneIndexAt(Math.min(t, DURATION - 1e-6));
+  if (i !== tl.idx) {
+    sceneEls.forEach((el, k) => el.classList.toggle('active', k === i));
+    tl.idx = i;
+    $('#chromeIdx').textContent = pad2(i + 1);
+    $('#pillN').textContent = `${pad2(i + 1)} / ${pad2(SCENES.length)}`;
+    $('#pillT').textContent = SCENES[i].title;
+    $('#chartTip').classList.remove('on');
+  }
+  const local = t - SCENES[i].start;
+  seekAnimations(sceneEls[i], local);
+  seekAnimations(bg, t);
+  runCounters(i, local);
+  drivers[i](local);
+  // light streak across each scene change
+  let w = -1;
+  for (let k = 1; k < SCENES.length; k++) { const d = t - SCENES[k].start; if (d >= 0 && d < .8) w = d / .8; }
+  if (w < 0) wipe.style.opacity = 0;
+  else { wipe.style.opacity = Math.sin(Math.PI * w).toFixed(3); wipe.style.transform = `translateX(${lerp(-45, 45, EASE_IO(w)).toFixed(2)}%)`; }
+  renderHud();
+}
+
+function frame(now) {
+  if (tl.lastNow === null) tl.lastNow = now;
+  const dt = Math.min((now - tl.lastNow) / 1000, .1);
+  tl.lastNow = now;
+  if (tl.playing && !tl.scrubbing) {
+    const prev = tl.t;
+    tl.t = Math.min(DURATION, tl.t + dt * SPEEDS[tl.speedIdx]);
+    fireCues(prev, tl.t);
+    if (tl.t >= DURATION) { tl.playing = false; tl.ended = true; syncPlayState(); }
+    tl.dirty = true;
+  }
+  if (tl.dirty) { tl.dirty = false; render(); }
+  requestAnimationFrame(frame);
+}
+
+/* ════════════════════════ transport ════════════════════════ */
+function markStarted() { if (!tl.started) { tl.started = true; player.classList.add('started'); } }
+function seek(t) {
+  tl.t = clamp(t, 0, DURATION);
+  tl.ended = tl.t >= DURATION && !tl.playing;
+  markStarted();
+  tl.dirty = true;
+  syncPlayState();
+}
+function play() {
+  sound.init();
+  if (tl.t >= DURATION - 1e-3) tl.t = 0;
+  markStarted();
+  tl.playing = true; tl.ended = false; tl.lastNow = null; tl.dirty = true;
+  syncPlayState();
+}
+function pause() { tl.playing = false; syncPlayState(); }
+function toggle(withFlash) {
+  if (tl.playing) pause(); else play();
+  if (withFlash) flash(tl.playing);
+}
+function gotoScene(i) { seek(SCENES[clamp(i, 0, SCENES.length - 1)].start); }
+function prevScene() {
+  const i = sceneIndexAt(Math.min(tl.t, DURATION - 1e-6));
+  if (tl.t - SCENES[i].start > 1 || i === 0) gotoScene(i); else gotoScene(i - 1);
+}
+function nextScene() {
+  const i = sceneIndexAt(tl.t);
+  if (i < SCENES.length - 1) gotoScene(i + 1); else seek(DURATION);
+}
+function restart() { tl.t = 0; tl.dirty = true; play(); }
+function cycleSpeed() {
+  tl.speedIdx = (tl.speedIdx + 1) % SPEEDS.length;
+  $('#speedLbl').textContent = SPEEDS[tl.speedIdx] + 'x';
+}
+function toggleMute() {
+  const m = !sound.muted;
+  if (m) sound.play('click');
+  sound.setMuted(m);
+  player.classList.toggle('is-muted', m);
+}
+function isFs() { return !!(document.fullscreenElement || document.webkitFullscreenElement) || player.classList.contains('pseudo-fs'); }
+function toggleFullscreen() {
+  if (player.classList.contains('pseudo-fs')) { player.classList.remove('pseudo-fs'); syncFs(); return; }
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    return;
+  }
+  const req = player.requestFullscreen || player.webkitRequestFullscreen;
+  if (req) {
+    const r = req.call(player);
+    if (r && r.catch) r.catch(() => { player.classList.add('pseudo-fs'); syncFs(); });
+  } else { player.classList.add('pseudo-fs'); syncFs(); }
+}
+function syncFs() { player.classList.toggle('is-fs', isFs()); measureSegs(); tl.dirty = true; }
+document.addEventListener('fullscreenchange', syncFs);
+document.addEventListener('webkitfullscreenchange', syncFs);
+
+function syncPlayState() {
+  player.classList.toggle('is-playing', tl.playing);
+  player.classList.toggle('is-ended', tl.ended);
+  sound.setPad(tl.playing);
+  if (tl.playing) poke(); else showHud();
+}
+
+const flashEl = $('#flash');
+function flash(playing) {
+  flashEl.classList.toggle('pause', !playing);
+  flashEl.classList.remove('go'); void flashEl.offsetWidth; flashEl.classList.add('go');
+}
+
+/* ════════════════════════ HUD ════════════════════════ */
+const segsEl = $('#segs'), thumb = $('#thumb'), scrub = $('#scrub'), tip = $('#tip');
+const segs = SCENES.map((s, i) => {
+  const el = document.createElement('div');
+  el.className = 'seg';
+  el.style.flex = `${s.end - s.start} 1 0`;
+  const fill = document.createElement('div'); fill.className = 'seg-fill';
+  el.appendChild(fill);
+  segsEl.appendChild(el);
+  return { el, fill, last: -1 };
+});
+SCENES.slice(1).forEach(() => { const k = document.createElement('div'); k.className = 'tick'; segsEl.appendChild(k); });
+let segGeom = [];
+function measureSegs() {
+  const base = segsEl.getBoundingClientRect();
+  segGeom = segs.map(s => { const r = s.el.getBoundingClientRect(); return { left: r.left - base.left, width: r.width }; });
+  $$('.tick', segsEl).forEach((k, i) => { const g = segGeom[i + 1]; if (g) k.style.left = (g.left - 1.5) + 'px'; });
+}
+new ResizeObserver(() => { measureSegs(); tl.dirty = true; }).observe(segsEl);
+
+let lastTc = '';
+function renderHud() {
+  const t = tl.t;
+  segs.forEach((s, i) => {
+    const p = clamp((t - SCENES[i].start) / (SCENES[i].end - SCENES[i].start), 0, 1);
+    if (Math.abs(p - s.last) > 1e-4) { s.fill.style.setProperty('--p', p.toFixed(4)); s.last = p; }
+  });
+  const i = sceneIndexAt(Math.min(t, DURATION - 1e-6)), g = segGeom[i];
+  if (g) thumb.style.left = (g.left + g.width * clamp((t - SCENES[i].start) / (SCENES[i].end - SCENES[i].start), 0, 1)).toFixed(1) + 'px';
+  const tc = fmt(t);
+  if (tc !== lastTc) {
+    $('#tcCur').textContent = tc; lastTc = tc;
+    scrub.setAttribute('aria-valuenow', Math.floor(t));
+    scrub.setAttribute('aria-valuetext', `${tc} — ${SCENES[i].title}`);
+  }
+}
+$('#tcTot').textContent = fmt(DURATION);
+
+function timeAtX(clientX) {
+  const base = segsEl.getBoundingClientRect(), x = clientX - base.left;
+  for (let i = 0; i < segGeom.length; i++) {
+    const g = segGeom[i], next = segGeom[i + 1];
+    const right = next ? next.left : g.left + g.width;
+    if (x < right || !next) {
+      const f = clamp((x - g.left) / g.width, 0, 1);
+      return { t: SCENES[i].start + f * (SCENES[i].end - SCENES[i].start), i };
+    }
+  }
+  return { t: 0, i: 0 };
+}
+function showTip(clientX) {
+  const { t, i } = timeAtX(clientX);
+  const base = scrub.getBoundingClientRect(), x = clamp(clientX - base.left, 0, base.width);
+  $('#tipScene').textContent = `${pad2(i + 1)} · ${SCENES[i].title}`;
+  $('#tipTime').textContent = fmt(t);
+  const half = tip.offsetWidth / 2;
+  tip.style.left = clamp(x, half, base.width - half) + 'px';
+  segs.forEach((s, k) => s.el.classList.toggle('hover', k === i));
+}
+scrub.addEventListener('pointermove', e => {
+  showTip(e.clientX);
+  if (tl.scrubbing) seek(timeAtX(e.clientX).t);
+});
+scrub.addEventListener('pointerleave', () => { if (!tl.scrubbing) segs.forEach(s => s.el.classList.remove('hover')); });
+scrub.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  sound.init();
+  scrub.setPointerCapture(e.pointerId);
+  tl.scrubbing = true;
+  player.classList.add('scrubbing');
+  showTip(e.clientX);
+  seek(timeAtX(e.clientX).t);
+});
+const endScrub = e => {
+  if (!tl.scrubbing) return;
+  tl.scrubbing = false;
+  tl.lastNow = null;
+  player.classList.remove('scrubbing');
+  try { scrub.releasePointerCapture(e.pointerId); } catch (_) {}
+  segs.forEach(s => s.el.classList.remove('hover'));
+  poke();
+};
+scrub.addEventListener('pointerup', endScrub);
+scrub.addEventListener('pointercancel', endScrub);
+scrub.addEventListener('keydown', e => {
+  const step = { Home: -Infinity, End: Infinity, PageDown: -5, PageUp: 5, ArrowDown: -1, ArrowUp: 1 }[e.key];
+  if (step === undefined) return;
+  e.preventDefault(); e.stopPropagation();
+  seek(step === -Infinity ? 0 : step === Infinity ? DURATION : tl.t + step);
+});
+
+// auto-hide after 2.5 s of no pointer movement while playing
+let idleTimer = 0, overControls = false, lastPointer = 'mouse';
+function showHud() { clearTimeout(idleTimer); player.classList.remove('hud-hidden'); }
+function hideSoon(ms) {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => { if (tl.playing && !tl.scrubbing && !overControls) player.classList.add('hud-hidden'); }, ms);
+}
+function poke() { showHud(); if (tl.playing) hideSoon(2500); }
+stage.addEventListener('pointermove', e => { lastPointer = e.pointerType; poke(); });
+stage.addEventListener('pointerleave', () => { if (tl.playing) hideSoon(700); });
+const controls = $('#controls');
+controls.addEventListener('pointerenter', () => { overControls = true; showHud(); });
+controls.addEventListener('pointerleave', () => { overControls = false; poke(); });
+
+/* ════════════════════════ input ════════════════════════ */
+const actions = { toggle: () => toggle(false), prev: prevScene, next: nextScene, mute: toggleMute, speed: cycleSpeed, restart, fullscreen: toggleFullscreen };
+player.addEventListener('pointerdown', e => { lastPointer = e.pointerType; sound.init(); }, true);
+player.addEventListener('click', e => {
+  const b = e.target.closest('[data-action]');
+  if (!b) return;
+  e.stopPropagation();
+  sound.init();
+  if (b.dataset.action !== 'mute') sound.play('click');
+  actions[b.dataset.action]();
+  if (b.dataset.action === 'mute' && !sound.muted) sound.play('click');
+  if (e.detail > 0) b.blur();
+  poke();
+});
+film.addEventListener('click', e => {
+  if (e.target.closest('[data-action]')) return;
+  if (lastPointer === 'touch' && player.classList.contains('hud-hidden')) { poke(); return; }
+  sound.init();
+  toggle(true);
+});
+film.addEventListener('dblclick', e => { if (!e.target.closest('[data-action]')) toggleFullscreen(); });
+const poster = $('#poster');
+poster.addEventListener('click', () => { sound.init(); sound.play('click'); play(); });
+poster.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); play(); } });
+
+document.addEventListener('keydown', e => {
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  const k = e.key;
+  let handled = true;
+  if (k === ' ' || k === 'Spacebar' || k === 'k' || k === 'K') toggle(true);
+  else if (k === 'ArrowLeft') prevScene();
+  else if (k === 'ArrowRight') nextScene();
+  else if (k === 'r' || k === 'R') restart();
+  else if (k === 'm' || k === 'M') toggleMute();
+  else if (k === 'f' || k === 'F') toggleFullscreen();
+  else if (k === 'Escape' && player.classList.contains('pseudo-fs')) toggleFullscreen();
+  else if (/^[1-6]$/.test(k)) gotoScene(+k - 1);
+  else handled = false;
+  if (!handled) return;
+  e.preventDefault();
+  sound.init();
+  if (k !== 'm' && k !== 'M') sound.play('click');
+  poke();
+});
+// Space on a focused button would also "click" it on keyup; the keydown handler already acted.
+document.addEventListener('keyup', e => { if (e.key === ' ') e.preventDefault(); });
+
+document.addEventListener('visibilitychange', () => { if (document.hidden && tl.playing) pause(); });
+
+// Debug / automation hook
+window.offlineAIVideo = { play, pause, seek, gotoScene, get time() { return tl.t; }, get playing() { return tl.playing; }, duration: DURATION, scenes: SCENES };
+
+measureSegs();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
