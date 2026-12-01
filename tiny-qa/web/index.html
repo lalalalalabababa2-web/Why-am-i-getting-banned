@@ -59,7 +59,7 @@ button.go:disabled{opacity:.6}
 .topics{display:flex;flex-wrap:wrap;gap:6px}
 .topics button{font:600 14px Archivo,sans-serif;border:1.5px solid var(--rule);background:#f3f7ff;color:#24408f;border-radius:16px;min-height:34px;padding:0 12px;cursor:pointer}
 .topics button:hover{border-color:#24408f}
-table{border-collapse:collapse;width:100%;font-size:15px;font-variant-numeric:tabular-nums}
+table{border-collapse:collapse;width:100%;font-size:15px;font-variant-numeric:tabular-nums;color:var(--ink)}
 td{padding:6px 4px;border-top:1px solid var(--rule)}
 td:last-child{text-align:right;white-space:nowrap}
 tr.tot td{font-weight:800;border-top:2px solid var(--ink)}
@@ -123,7 +123,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 let bit = null, busy = false;
 
 // Held-out test results from training (tiny_qa.py train).
-const REPORT = __REPORT__;
+const REPORT = [["Adding", 300, 312], ["Taking away", 109, 135], ["Times tables", 73, 120], ["Bigger, smaller", 1498, 1530], ["Odd or even", 47, 48], ["Counting", 59, 60], ["Capitals", 27, 33], ["Colours", 14, 15], ["Animal sounds", 10, 10], ["Baby animals", 2, 5], ["Legs and counts", 14, 25], ["Opposites", 53, 56], ["Plurals", 4, 7], ["Days and months", 7, 15], ["Languages", 7, 9]];
 const TOPICS = [
   ['Times tables', 'what is 7 times 8'], ['Adding', '15 + 6'], ['Taking away', "what's 20 - 13"],
   ['Bigger or smaller', 'which is bigger 23 or 41'], ['Odd or even', 'is 37 odd'],

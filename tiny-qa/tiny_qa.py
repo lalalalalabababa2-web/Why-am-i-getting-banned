@@ -657,11 +657,13 @@ GGUF_CTX = 32768   # positions table padded to the largest context the app offer
 # The model only ever sees the latest question, cleaned the way training data was:
 # lowercase, "7x8" -> "7 x 8", no ? or !, single spaces, at most 64 characters, then "|".
 # Earlier turns are left out on purpose: Bit has no memory past one question, and a short
-# prompt keeps every position well inside what it was trained on.
+# prompt keeps every position well inside what it was trained on. The content test comes first
+# so every message, system included, is read: llama.cpp checks that a template reads the system
+# message, and if it does not, pastes the system prompt into the first question.
 CHAT_TEMPLATE = (
     "{%- set ns = namespace(q='') -%}"
     "{%- for m in messages -%}"
-    "{%- if m.role == 'user' and m.content is string -%}{%- set ns.q = m.content -%}{%- endif -%}"
+    "{%- if m.content is string and m.role == 'user' -%}{%- set ns.q = m.content -%}{%- endif -%}"
     "{%- endfor -%}"
     "{%- set q = ns.q | lower -%}"
     "{%- set q = q | replace('’', \"'\") | replace('×', ' * ') | replace('?', ' ') | replace('!', ' ') -%}"
@@ -717,6 +719,7 @@ def export_gguf(path, gguf_py=None):
     w.add_token_merges(["= ="])
     w.add_bos_token_id(STOI[END])
     w.add_eos_token_id(STOI[END])
+    w.add_eot_token_id(STOI[END])
     w.add_add_bos_token(False)
     w.add_add_eos_token(False)
     w.add_chat_template(CHAT_TEMPLATE)
