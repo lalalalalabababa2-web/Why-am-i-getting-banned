@@ -36,6 +36,12 @@ header p{margin:0;max-width:46ch;color:var(--onsoft);font-size:16px}
 .stamp{flex:none;margin:0;font:800 13px/1 Archivo,sans-serif;padding:6px 8px;border-radius:3px;background:var(--hi);color:var(--ink);transform:rotate(-2deg);white-space:nowrap}
 .stamp.low{background:var(--pink)}
 .ask{position:sticky;bottom:0;padding-bottom:env(safe-area-inset-bottom,0px);display:flex;flex-direction:column;gap:10px;background:var(--desk)}
+.seg{display:flex;gap:4px;padding:4px;background:var(--desk2);border-radius:14px;align-self:flex-start}
+.seg button{font:800 15px Archivo,sans-serif;min-height:40px;padding:0 16px;border:0;border-radius:10px;background:transparent;color:var(--on);cursor:pointer}
+.seg button[aria-checked=true]{background:var(--hi);color:var(--ink)}
+.seg button:focus-visible{outline:3px solid var(--hi);outline-offset:2px}
+.tag{position:absolute;top:8px;right:10px;font:800 13px/1 Archivo,sans-serif;color:#24408f;border:1.5px solid #24408f55;border-radius:6px;padding:3px 6px}
+.topics button.new::after{content:" 1M";font-size:13px;color:var(--margin)}
 .chips{display:flex;gap:8px;overflow-x:auto;padding:2px 0 4px;scrollbar-width:none}
 .chips::-webkit-scrollbar{display:none}
 .chip{flex:none;font:600 14px Archivo,sans-serif;color:var(--on);background:var(--desk2);border:1.5px solid #ffffff55;border-radius:18px;min-height:36px;padding:0 14px;cursor:pointer;white-space:nowrap}
@@ -71,11 +77,15 @@ tr.tot td{font-weight:800;border-top:2px solid var(--ink)}
 <div class="band"><div class="wrap">
   <header>
     <h1>Ask Bit</h1>
-    <p>A tiny AI with exactly 100,000 parameters, trained from scratch on simple questions. It runs on your phone, right here, with no server.</p>
+    <p>Two tiny AIs trained from scratch on simple questions, one with exactly 100,000 parameters and one with exactly 1,000,000. They run on your phone, right here, with no server.</p>
   </header>
 
   <div class="main">
     <section class="desk" aria-label="Questions and answers">
+      <div class="seg" role="radiogroup" aria-label="Which Bit answers">
+        <button type="button" role="radio" data-size="1m" aria-checked="true">Bit 1M</button>
+        <button type="button" role="radio" data-size="100k" aria-checked="false">Bit 100K</button>
+      </div>
       <div id="cards" aria-live="polite"></div>
       <div class="ask">
         <div class="chips" id="chips"></div>
@@ -98,19 +108,13 @@ tr.tot td{font-weight:800;border-top:2px solid var(--ink)}
         <div class="topics" id="topics"></div>
       </div>
       <div class="panel">
-        <h2>What's inside</h2>
-        <p>A 4-layer transformer, the same design as the big chat models, shrunk way down. It reads 48 different characters and writes its answer one letter at a time.</p>
-        <table>
-          <tr><td>Letter shapes (48 × 48)</td><td>2,304</td></tr>
-          <tr><td>Position memory (130 × 48)</td><td>6,240</td></tr>
-          <tr><td>4 layers × 22,840</td><td>91,360</td></tr>
-          <tr><td>Final normalise</td><td>96</td></tr>
-          <tr class="tot"><td>Total</td><td>100,000</td></tr>
-        </table>
+        <h2 id="insideH">What's inside</h2>
+        <p id="insideP"></p>
+        <table id="inside"></table>
       </div>
     </aside>
   </div>
-  <p class="note">The strip under each answer shows Bit's 544 hidden neurons, one row per layer, at the moment it wrote the last letter. Blue means firing.</p>
+  <p class="note" id="note"></p>
 </div></div>
 
 <script src="bit.js"></script>
@@ -120,29 +124,59 @@ const $ = s => document.querySelector(s);
 const cards = $('#cards'), input = $('#q'), go = $('#go');
 const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-let bit = null, busy = false;
+const fmt = n => n.toLocaleString('en-US');
+let size = '1m', busy = false;
+const brains = {};
 
-// Held-out test results from training (tiny_qa.py train).
-const REPORT = [["Adding", 300, 312], ["Taking away", 109, 135], ["Times tables", 73, 120], ["Bigger, smaller", 1498, 1530], ["Odd or even", 47, 48], ["Counting", 59, 60], ["Capitals", 27, 33], ["Colours", 14, 15], ["Animal sounds", 10, 10], ["Baby animals", 2, 5], ["Legs and counts", 14, 25], ["Opposites", 53, 56], ["Plurals", 4, 7], ["Days and months", 7, 15], ["Languages", 7, 9]];
+// Held-out test results from training (tiny_qa.py train --size ...).
+const INFO = {
+  '100k': {
+    label: '100K', file: 'brain',
+    report: [["Adding", 300, 312], ["Taking away", 109, 135], ["Times tables", 73, 120], ["Bigger, smaller", 1498, 1530], ["Odd or even", 47, 48], ["Counting", 59, 60], ["Capitals", 27, 33], ["Colours", 14, 15], ["Animal sounds", 10, 10], ["Baby animals", 2, 5], ["Legs and counts", 14, 25], ["Opposites", 53, 56], ["Plurals", 4, 7], ["Days and months", 7, 15], ["Languages", 7, 9]],
+    about: 'A 4-layer transformer, the same design as the big chat models, shrunk way down. It reads 48 different characters and writes its answer one letter at a time.',
+    rows: [['Letter shapes (48 × 48)', 2304], ['Position memory (130 × 48)', 6240], ['4 layers × 22,840', 91360], ['Final normalise', 96]],
+  },
+  '1m': {
+    label: '1M', file: 'brain-1m',
+    report: /*REPORT_1M*/[],
+    about: 'An 8-layer transformer, twice as wide and twice as deep, trained on twice as many questions, including spelling, roman numerals, number words and past tenses.',
+    rows: [['Letter shapes (48 × 96)', 4608], ['Position memory (291 × 96)', 27936], ['8 layers × 120,332', 962656], ['Final normalise', 192], ['Output letters (96 × 48)', 4608]],
+  },
+};
 const TOPICS = [
+  ['Spelling', 'spell giraffe', 1], ['Roman numerals', 'what is 14 in roman numerals', 1], ['Number words', 'write 73 in words', 1],
+  ['Past tense', 'past tense of jump', 1], ['Continents', 'what continent is peru in', 1], ['Animal kinds', 'what kind of animal is a frog', 1],
+  ['Money', 'what is the currency of japan', 1], ['Planets', 'what is the fourth planet from the sun', 1],
   ['Times tables', 'what is 7 times 8'], ['Adding', '15 + 6'], ['Taking away', "what's 20 - 13"],
   ['Bigger or smaller', 'which is bigger 23 or 41'], ['Odd or even', 'is 37 odd'],
   ['Capitals', 'capital of japan'], ['Colours', 'what color is a flamingo'], ['Mixing paint', 'mix blue and yellow'],
   ['Animal sounds', 'what does a cow say'], ['Baby animals', 'what is a baby kangaroo called'],
   ['Legs', 'how many legs does a spider have'], ['Opposites', 'opposite of loud'], ['Plurals', 'plural of mouse'],
   ['Days', 'what comes after friday'], ['Space', 'what is the biggest planet'], ['Famous people', 'who painted the mona lisa'],
-  ['Yes or no', 'can penguins fly'], ['About Bit', 'who made you'], ['A joke', 'tell me a joke'],
+  ['Yes or no', 'can penguins fly'], ['About Bit', 'how many parameters do you have'], ['A joke', 'tell me a joke'],
 ];
-const CHIPS = ['what is 9 times 6', 'capital of france', 'opposite of happy', 'which is smaller 18 or 7', 'what does a duck say', 'how many days in a week'];
+const CHIPS = ['spell elephant', 'what is 9 times 6', 'capital of france', '42 in roman numerals', 'opposite of happy', 'past tense of swim', 'which is smaller 18 or 7'];
 
 const grade = p => p >= .97 ? 'A+' : p >= .9 ? 'A' : p >= .8 ? 'B' : p >= .7 ? 'C' : 'D';
-$('#report').innerHTML = REPORT.map(([name, r, n]) =>
-  `<div class="row"><span>${name}</span><div class="bar"><i style="width:${(100 * r / n).toFixed(1)}%"></i></div><b>${Math.round(100 * r / n)}%</b><span class="grade">${grade(r / n)}</span></div>`).join('');
-const tot = REPORT.reduce((a, [, r, n]) => [a[0] + r, a[1] + n], [0, 0]);
-$('#rcNote').textContent = `Graded on ${tot[1].toLocaleString()} questions held back from training, so it never saw any of these. ${Math.round(100 * tot[0] / tot[1])}% right overall.`;
-$('#topics').innerHTML = TOPICS.map(([t, q]) => `<button type="button" data-q="${q}">${t}</button>`).join('');
+function showInfo() {
+  const it = INFO[size], cfg = Bit.SIZES[size];
+  $('#report').innerHTML = it.report.map(([name, r, n]) =>
+    `<div class="row"><span>${name}</span><div class="bar"><i style="width:${(100 * r / n).toFixed(1)}%"></i></div><b>${Math.round(100 * r / n)}%</b><span class="grade">${grade(r / n)}</span></div>`).join('');
+  const tot = it.report.reduce((a, [, r, n]) => [a[0] + r, a[1] + n], [0, 0]);
+  $('#rcNote').textContent = tot[1] ? `Bit ${it.label}, graded on ${fmt(tot[1])} questions held back from training, so it never saw any of these. ${Math.round(100 * tot[0] / tot[1])}% right overall.` : `Bit ${it.label} is still being graded.`;
+  $('#insideH').textContent = `What's inside Bit ${it.label}`;
+  $('#insideP').textContent = it.about;
+  $('#inside').innerHTML = it.rows.map(([k, v]) => `<tr><td>${k}</td><td>${fmt(v)}</td></tr>`).join('') + `<tr class="tot"><td>Total</td><td>${fmt(cfg.params)}</td></tr>`;
+  $('#note').textContent = `The strip under each answer shows that Bit's ${fmt(cfg.L * cfg.H)} hidden neurons, one row per layer, at the moment it wrote the last letter. Blue means firing.`;
+  document.querySelectorAll('.seg button').forEach(b => b.setAttribute('aria-checked', b.dataset.size === size));
+}
+$('#topics').innerHTML = TOPICS.map(([t, q, n]) => `<button type="button" class="${n ? 'new' : ''}" data-q="${q}">${t}</button>`).join('');
 $('#chips').innerHTML = CHIPS.map(q => `<button type="button" class="chip" data-q="${q}">${q}</button>`).join('');
-document.addEventListener('click', e => { const b = e.target.closest('[data-q]'); if (b) ask(b.dataset.q); });
+document.addEventListener('click', e => {
+  const s = e.target.closest('[data-size]');
+  if (s && s.dataset.size !== size && !busy) { size = s.dataset.size; showInfo(); load(size); return; }
+  const b = e.target.closest('[data-q]'); if (b) ask(b.dataset.q);
+});
 
 function drawNeurons(cv, acts) {
   const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
@@ -155,18 +189,20 @@ function drawNeurons(cv, acts) {
     for (let i = 0; i < cols; i++) {
       const t = Math.max(0, layer[i]) / mx;
       c.fillStyle = t > 0.02 ? `rgba(31,69,201,${0.12 + 0.88 * t})` : '#e8eefb';
-      c.fillRect(i * cw, r * rh + 1, Math.max(1, cw - 0.6), rh - 2);
+      c.fillRect(i * cw, r * rh + (rh > 3 ? 0.5 : 0), Math.max(1, cw - (cw > 2 ? 0.6 : 0)), Math.max(1, rh - (rh > 3 ? 1 : 0)));
     }
   });
 }
 
 async function ask(q) {
   q = (q || '').trim();
+  const bit = brains[size];
   if (!bit || busy || !q) return;
   busy = true; go.disabled = true; input.value = '';
   const card = document.createElement('article');
   card.className = 'card';
-  card.innerHTML = '<p class="q"></p><p class="a"><span class="txt"></span><span class="caret"></span></p><div class="foot"><canvas class="neurons"></canvas><p class="stamp" hidden></p></div>';
+  card.innerHTML = '<span class="tag"></span><p class="q"></p><p class="a"><span class="txt"></span><span class="caret"></span></p><div class="foot"><canvas class="neurons"></canvas><p class="stamp" hidden></p></div>';
+  card.querySelector('.tag').textContent = INFO[size].label;
   card.querySelector('.q').textContent = q;
   cards.append(card);
   cards.scrollTop = cards.scrollHeight;
@@ -194,17 +230,26 @@ async function ask(q) {
 
 $('#f').addEventListener('submit', e => { e.preventDefault(); ask(input.value); });
 
-// brain.bin next to the page; hosts that only serve text get brain.b64.txt instead
+// <file>.bin next to the page; hosts that only serve text get <file>.b64.txt instead
 const fromB64 = t => { const s = atob(t.trim()), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u.buffer; };
-fetch('brain.bin').then(r => r.ok ? r.arrayBuffer() : Promise.reject())
-  .then(b => b.byteLength === 400000 ? b : Promise.reject())
-  .catch(() => fetch('brain.b64.txt').then(r => r.ok ? r.text() : Promise.reject(new Error(r.status))).then(fromB64))
-  .then(async buf => {
-  bit = Bit.create(buf);
-  input.disabled = false; go.disabled = false; input.placeholder = 'Ask something simple';
-  for (const q of ['hi', 'what is 7 times 8', "what's the capital of japan", 'what does a cow say']) await ask(q);
-}).catch(() => {
-  input.placeholder = "Couldn't load Bit's brain. Reload to try again.";
+const loading = {};
+function load(which) {
+  if (brains[which]) { input.disabled = false; go.disabled = false; input.placeholder = 'Ask something simple'; return Promise.resolve(); }
+  input.disabled = true; go.disabled = true; input.placeholder = `Loading Bit ${INFO[which].label}…`;
+  const f = INFO[which].file, bytes = Bit.SIZES[which].params * 4;
+  loading[which] = loading[which] || fetch(f + '.bin').then(r => r.ok ? r.arrayBuffer() : Promise.reject())
+    .then(b => b.byteLength === bytes ? b : Promise.reject())
+    .catch(() => fetch(f + '.b64.txt').then(r => r.ok ? r.text() : Promise.reject(new Error(r.status))).then(fromB64))
+    .then(buf => { brains[which] = Bit.create(buf, which); });
+  return loading[which].then(() => {
+    if (size === which) { input.disabled = false; go.disabled = false; input.placeholder = 'Ask something simple'; }
+  }).catch(() => { delete loading[which]; if (size === which) input.placeholder = `Couldn't load Bit ${INFO[which].label}. Tap its button to try again.`; });
+}
+
+showInfo();
+load('1m').then(async () => {
+  if (!brains['1m']) return;
+  for (const q of /*DEMO*/['hi']) await ask(q);
 });
 }
 </script>
