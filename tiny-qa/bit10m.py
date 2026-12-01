@@ -104,7 +104,7 @@ def sentence(s):
     return s if s.endswith((".", "!", "?")) else s + "."
 
 
-EN_DEF = ["What does {w} mean?", "What is the meaning of {w}?", "Define {w}.", "What's the definition of {w}?",
+EN_DEF = ["What is {w}?", "What does {w} mean?", "What is the meaning of {w}?", "Define {w}.", "What's the definition of {w}?",
           "Meaning of {w}", "What does the word {w} mean?", "{w} meaning", "Explain the word {w}."]
 ES_DEF = ["¿Qué significa {w}?", "¿Qué quiere decir {w}?", "Significado de {w}", "¿Cuál es el significado de {w}?",
           "Definición de {w}", "¿Qué significa la palabra {w}?", "Explica la palabra {w}.", "¿Qué es {w}?"]
@@ -340,6 +340,142 @@ def build(src, seed=0):
     return train, test, len(clash)
 
 
+def maths_formats(rng):
+    """Sums typed every way people type them: 20+20, 20+20=, 20×20, 20*20, 20x20, 20/4, 20÷4, in English and
+    Spanish. Whole number pairs are held out."""
+    out = []
+
+    def put(forms, a, b, ans, g, k):
+        held = rng.random() < 0.05
+        for f in rng.sample(forms, min(k, len(forms))):
+            out.append((f.format(a=a, b=b), str(ans), "maths formats", g, "test" if held else "train"))
+            if held:
+                break
+
+    add = ["{a}+{b}", "{a}+{b}=", "{a} + {b} =", "What is {a}+{b}?", "what's {a}+{b}", "{a}+{b}?", "Whats {a} + {b}",
+           "¿Cuánto es {a}+{b}?", "{a} plus {b} equals", "{a}+{b} equals"]
+    sub = ["{a}-{b}", "{a}-{b}=", "What is {a}-{b}?", "{a} - {b} =", "¿Cuánto es {a}-{b}?", "{a} minus {b} equals"]
+    mul = ["{a}×{b}", "{a}x{b}", "{a}*{b}", "{a} × {b}", "{a}×{b}=", "{a}x{b}=", "What is {a}×{b}?", "What is {a}*{b}?",
+           "What's {a}x{b}", "{a} times {b} equals", "¿Cuánto es {a}×{b}?", "¿Cuánto es {a}x{b}?"]
+    div = ["{a}/{b}", "{a}÷{b}", "{a}/{b}=", "What is {a}/{b}?", "What is {a} divided by {b}?", "{a} ÷ {b} =",
+           "¿Cuánto es {a} entre {b}?", "¿Cuánto es {a}/{b}?"]
+    for _ in range(4000):
+        a, b = rng.randint(0, 100), rng.randint(0, 100)
+        put(add, a, b, a + b, f"fadd{a},{b}", 2)
+    for _ in range(2500):
+        a = rng.randint(0, 100)
+        b = rng.randint(0, a)
+        put(sub, a, b, a - b, f"fsub{a},{b}", 2)
+    for a in range(21):
+        for b in range(21):
+            put(mul, a, b, a * b, f"fmul{a},{b}", 3)
+    for b in range(1, 13):
+        for k in range(13):
+            put(div, b * k, b, k, f"fdiv{b * k},{b}", 3)
+    return out
+
+
+WIKI_EN = ["What is {t}?", "Tell me about {t}.", "What do you know about {t}?", "Who or what is {t}?", "Explain {t}."]
+WIKI_ES = ["¿Qué es {t}?", "Háblame de {t}.", "¿Qué sabes de {t}?", "¿Quién o qué es {t}?", "Explica {t}."]
+
+
+def first_sentence(lead):
+    for s in re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÑ¿¡0-9\"(])", lead):
+        s = s.strip()
+        if 25 <= len(s) <= 260:
+            return s
+        if len(s) > 260:
+            return None
+    return None
+
+
+def wiki_items(path, lang, n_qa, n_text, skip, rng):
+    """Questions from Wikipedia's longest articles (their first sentence answers "What is X?"), and their
+    opening paragraphs as text to read."""
+    import pyarrow.parquet as pq
+    rows = pq.read_table(path, columns=["title", "text"]).to_pylist()
+    bad = ("List of", "Lists of", "Anexo:", "Wikipedia:", "Category:", "Categoría:")
+    good = []
+    for r in rows:
+        t, text = r["title"].strip(), r["text"]
+        if (len(t) > 40 or t.startswith(bad) or "(desambiguación)" in t or "(disambiguation)" in t
+                or t.replace(" ", "").isdigit() or t.lower() in skip or "may refer to" in text[:300]
+                or "puede referirse a" in text[:300]):
+            continue
+        good.append((len(text), t, text))
+    good.sort(reverse=True)
+    items, texts = [], []
+    for _, t, text in good:
+        if len(items) >= 2 * n_qa:
+            break
+        lead = text.strip().split("\n")[0].strip()
+        fs = first_sentence(lead)
+        if not fs:
+            continue
+        forms = WIKI_EN if lang == "en" else WIKI_ES
+        held = rng.random() < 0.03
+        cat = f"wikipedia ({lang})"
+        for f in rng.sample(forms, 3 if held else 2):
+            items.append((typed(f.format(t=t), rng, spanish=lang == "es"), sentence(fs), cat, f"wiki:{lang}:{t}", "train"))
+        if held:
+            q, a, c, g, _ = items.pop()
+            items.append((q, a, c, g, "test"))
+        if len(texts) < n_text:
+            texts.append(lead[:700])
+    return items, texts
+
+
+def cmd_wiki(args):
+    """Continue-training data: half of the original questions, the maths formats, and Wikipedia."""
+    rng = random.Random(args.seed + 1)
+    t0 = time.time()
+    old_train = {json.loads(l)["q"].lower() for l in open(os.path.join(args.init_work, "train.jsonl"), encoding="utf-8")}
+    train, test, clashes = build(args.src, seed=args.seed)
+    train = [r for r in train if rng.random() < args.keep_old]
+    import nltk
+    from wordfreq import top_n_list
+    nltk.data.path.insert(0, os.path.join(args.src, "nltk"))
+    from nltk.corpus import wordnet as wn
+    skip_en = {w for w in top_n_list("en", 60000)[:40000] if wn.synsets(w)}
+    es = json.load(open(os.path.join(args.src, "es_dict.json"), encoding="utf-8"))
+    skip_es = {w for w, v in es.items() if v["gloss"]}
+    extra = maths_formats(rng)
+    w_en, t_en = wiki_items(os.path.join(args.wiki, "20231101.simple", "train-00000-of-00001.parquet"), "en",
+                            args.wiki_en, args.wiki_en_text, skip_en, rng)
+    w_es, t_es = wiki_items(os.path.join(args.wiki, "20231101.es", "train-00000-of-00013.parquet"), "es",
+                            args.wiki_es, args.wiki_es_text, skip_es, rng)
+    for q, a, c, g, sp in extra + w_en + w_es:
+        (test if sp == "test" else train).append((q, a, c))
+    seen = {}
+    for q, a, _ in train:
+        seen.setdefault(q.lower(), set()).add(a)
+    train = [r for r in train if len(seen[r[0].lower()]) == 1]
+    train_q = {q.lower() for q, _, _ in train}
+    test = [r for r in test if r[0].lower() not in train_q and r[0].lower() not in old_train]
+    rng.shuffle(train)
+    texts = t_en + t_es
+    with open(os.path.join(args.work, "train.jsonl"), "w", encoding="utf-8") as f:
+        for q, a, c in train:
+            f.write(json.dumps({"q": q, "a": a, "cat": c}, ensure_ascii=False) + "\n")
+        for t in texts:
+            f.write(json.dumps({"text": t, "cat": "reading"}, ensure_ascii=False) + "\n")
+    with open(os.path.join(args.work, "test.jsonl"), "w", encoding="utf-8") as f:
+        for q, a, c in test:
+            f.write(json.dumps({"q": q, "a": a, "cat": c}, ensure_ascii=False) + "\n")
+    import shutil
+    shutil.copy(os.path.join(args.init_work, "tokenizer.json"), os.path.join(args.work, "tokenizer.json"))
+    by = {}
+    for _, _, c in train:
+        by.setdefault(c, [0, 0])[0] += 1
+    for _, _, c in test:
+        by.setdefault(c, [0, 0])[1] += 1
+    print(f"{len(train):,} questions and {len(texts):,} passages to read, {len(test):,} held out, {time.time() - t0:.0f}s")
+    for c, (a, b) in sorted(by.items()):
+        print(f"  {c:<26}{a:>7,} {b:>6,}")
+    for q, a, c in random.Random(2).sample([r for r in train if r[2].startswith(("wiki", "maths f"))], 10):
+        print(f"  [{c}] {q!r} -> {a[:100]!r}")
+
+
 def train_tokenizer(texts):
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
     tok = Tokenizer(models.BPE())
@@ -492,13 +628,19 @@ def answer(model, tok, q, max_new=96):
 # ---------------------------------------------------------------------------
 
 def encode_all(rows, tok):
-    qs = tok.encode_batch([r["q"] for r in rows])
-    ans = tok.encode_batch([r["a"] for r in rows])
+    qa = [r for r in rows if "q" in r]
+    qs = tok.encode_batch([r["q"] for r in qa])
+    ans = tok.encode_batch([r["a"] for r in qa])
     out = []
     for q, a in zip(qs, ans):
         x = [Q_ID] + q.ids[:120] + [A_ID]
         y = a.ids[:120] + [END_ID]
         out.append((x, y))
+    # Plain text to read: every token is graded. It starts after an <|end|>, in chunks that fit a row.
+    for t in tok.encode_batch([r["text"] for r in rows if "text" in r]):
+        ids = t.ids
+        for i in range(0, len(ids), SEQ - 2):
+            out.append(([END_ID], ids[i:i + SEQ - 2] + [END_ID]))
     return out
 
 
@@ -558,6 +700,9 @@ def cmd_train(args):
                             lr=args.lr, betas=(0.9, 0.95))
     start = 0
     ck = os.path.join(args.work, "ckpt.pt")
+    if args.init:
+        model.load_state_dict(torch.load(args.init, map_location="cpu", weights_only=False)["model"])
+        print(f"starting from the weights in {args.init}")
     if args.resume and os.path.exists(ck):
         state = torch.load(ck, map_location="cpu")
         model.load_state_dict(state["model"])
@@ -751,7 +896,7 @@ def cmd_gguf(args):
 
 def main():
     ap = argparse.ArgumentParser(description="Bit 10M: English and Spanish meanings in 10,000,000 parameters.")
-    ap.add_argument("mode", choices=["data", "train", "eval", "chat", "gguf", "count"])
+    ap.add_argument("mode", choices=["data", "wiki", "train", "eval", "chat", "gguf", "count"])
     ap.add_argument("--src", help="folder with the downloaded sources (data)")
     ap.add_argument("--work", default=os.path.join(HERE, "bit10m-work"), help="question files and checkpoints")
     ap.add_argument("--size", choices=sorted(SIZES), default="10m")
@@ -760,6 +905,14 @@ def main():
     ap.add_argument("--lr", type=float, help="default depends on --size")
     ap.add_argument("--save-every", type=int, default=300)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--init", help="train: start from this checkpoint's weights (fresh optimizer and schedule)")
+    ap.add_argument("--init-work", help="wiki: the work folder of the model being continued")
+    ap.add_argument("--wiki", help="wiki: folder holding the Wikipedia parquet files")
+    ap.add_argument("--keep-old", type=float, default=0.5, help="wiki: share of the original questions to keep")
+    ap.add_argument("--wiki-en", type=int, default=25000)
+    ap.add_argument("--wiki-es", type=int, default=20000)
+    ap.add_argument("--wiki-en-text", type=int, default=15000)
+    ap.add_argument("--wiki-es-text", type=int, default=12000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--per-topic", type=int, default=100)
     ap.add_argument("--threads", type=int, default=4)
@@ -773,7 +926,7 @@ def main():
             setattr(args, k, SIZE[k])
     args.out = args.out or os.path.join(HERE, SIZE["gguf"])
     os.makedirs(args.work, exist_ok=True)
-    {"data": cmd_data, "train": cmd_train, "eval": cmd_eval, "chat": cmd_chat, "gguf": cmd_gguf,
+    {"data": cmd_data, "wiki": cmd_wiki, "train": cmd_train, "eval": cmd_eval, "chat": cmd_chat, "gguf": cmd_gguf,
      "count": cmd_count}[args.mode](args)
 
 
