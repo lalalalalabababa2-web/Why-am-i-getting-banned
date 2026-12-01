@@ -194,7 +194,12 @@ async function ask(q) {
 
 $('#f').addEventListener('submit', e => { e.preventDefault(); ask(input.value); });
 
-fetch('brain.bin').then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }).then(async buf => {
+// brain.bin next to the page; hosts that only serve text get brain.b64.txt instead
+const fromB64 = t => { const s = atob(t.trim()), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u.buffer; };
+fetch('brain.bin').then(r => r.ok ? r.arrayBuffer() : Promise.reject())
+  .then(b => b.byteLength === 400000 ? b : Promise.reject())
+  .catch(() => fetch('brain.b64.txt').then(r => r.ok ? r.text() : Promise.reject(new Error(r.status))).then(fromB64))
+  .then(async buf => {
   bit = Bit.create(buf);
   input.disabled = false; go.disabled = false; input.placeholder = 'Ask something simple';
   for (const q of ['hi', 'what is 7 times 8', "what's the capital of japan", 'what does a cow say']) await ask(q);
