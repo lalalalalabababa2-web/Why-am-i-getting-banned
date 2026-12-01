@@ -660,7 +660,7 @@ def cmd_gguf(args):
     w.add_name("Bit 10M")
     w.add_description("A 10,000,000-parameter English and Spanish word-meaning model.")
     w.add_file_type(gguf.LlamaFileType.MOSTLY_F16)
-    w.add_context_length(2048)
+    w.add_context_length(32768)   # rotary positions: no table to run past; prompts are one short question
     w.add_embedding_length(D)
     w.add_block_count(L)
     w.add_feed_forward_length(FF)
