@@ -54,7 +54,7 @@ def main():
 
     sys.path.insert(0, HERE)
     import bit10m
-    tok = bit10m.load_tokenizer()
+    tok = bit10m.load_tokenizer(args.work)
     bit, _ = bit10m.load_model(args.work)
     from transformers import AutoModelForCausalLM, AutoTokenizer
 

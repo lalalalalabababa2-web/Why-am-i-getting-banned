@@ -172,6 +172,14 @@ def build(src, n_en=15000, n_es=15000, seed=0):
     for w in sorted(es2en, key=lambda w: es_rank[w])[:12000]:
         add("spanish to english", ES2EN, w, es2en[w], f"s2e:{w}", spanish=True, n_train=2, test=rng.random() < 0.08)
 
+    # Spelling common words, so it learns which letters are inside its tokens.
+    for w in [w for w in en_top if w.isascii() and len(w) >= 3][:3000]:
+        add("spelling (en)", ["How do you spell {w}?", "Spell {w}.", "Spell the word {w}.", "What letters are in {w}?"],
+            w, "-".join(w), f"spell:{w}", n_train=2, test=rng.random() < 0.05)
+    for w in [w for w in es_rank if w.isalpha() and len(w) >= 3][:1500]:
+        add("spelling (es)", ["¿Cómo se deletrea {w}?", "Deletrea {w}.", "Deletrea la palabra {w}.", "¿Cómo se escribe {w} letra por letra?"],
+            w, "-".join(w), f"deletrea:{w}", spanish=True, n_train=2, test=rng.random() < 0.05)
+
     # Made-up words, so it learns to say it doesn't know instead of inventing a definition.
     known = set(en_top) | set(es_rank) | set(top_n_list("en", 200000))
     syl = "ba be bi bo bu da de di do du fa fe fi fo ga go gu ka ki ko la le li lo lu ma me mi mo mu na ne ni no " \
@@ -312,7 +320,10 @@ def build(src, n_en=15000, n_es=15000, seed=0):
 def train_tokenizer(texts):
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
     tok = Tokenizer(models.BPE())
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    # Every digit is its own token (so "47" is "4" "7" and sums can be worked out), then the GPT-2
+    # word rules. llama.cpp's "smollm" pre-tokenizer does the same two steps.
+    tok.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.Digits(individual_digits=True),
+                                                 pre_tokenizers.ByteLevel(add_prefix_space=False)])
     tok.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(vocab_size=V, special_tokens=SPECIALS, min_frequency=2,
                                   initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False)
@@ -322,8 +333,10 @@ def train_tokenizer(texts):
     return tok
 
 
-def load_tokenizer():
+def load_tokenizer(work=None):
     from tokenizers import Tokenizer
+    if work and os.path.exists(os.path.join(work, "tokenizer.json")):
+        return Tokenizer.from_file(os.path.join(work, "tokenizer.json"))
     return Tokenizer.from_file(os.path.join(OUT, "tokenizer.json"))
 
 
@@ -342,6 +355,7 @@ def cmd_data(args):
         print(f"  {c:<26}{a:>7,} {b:>6,}")
     tok = train_tokenizer(q + "\n" + a for q, a, _ in train)
     tok.save(os.path.join(OUT, "tokenizer.json"))
+    tok.save(os.path.join(args.work, "tokenizer.json"))
     for name, rows in (("train", train), ("test", test)):
         with open(os.path.join(args.work, f"{name}.jsonl"), "w", encoding="utf-8") as f:
             for q, a, c in rows:
@@ -509,7 +523,7 @@ def cmd_train(args):
     torch.manual_seed(args.seed)
     torch.set_num_threads(os.cpu_count() or 4)
     rng = random.Random(args.seed)
-    tok = load_tokenizer()
+    tok = load_tokenizer(args.work)
     rows = [json.loads(l) for l in open(os.path.join(args.work, "train.jsonl"), encoding="utf-8")]
     ex = encode_all(rows, tok)
     model = Bit10M()
@@ -577,7 +591,7 @@ def load_model(work):
 
 def cmd_eval(args):
     torch.set_num_threads(args.threads)
-    tok = load_tokenizer()
+    tok = load_tokenizer(args.work)
     model, step = load_model(args.work)
     rows = [json.loads(l) for l in open(os.path.join(args.work, "test.jsonl"), encoding="utf-8")]
     rng = random.Random(1)
@@ -604,7 +618,7 @@ def cmd_eval(args):
 
 
 def cmd_chat(args):
-    tok = load_tokenizer()
+    tok = load_tokenizer(args.work)
     model, step = load_model(args.work)
     print(f"Bit 10M (step {step}). Ask something in English or Spanish. Ctrl+C to quit.")
     while True:
@@ -643,7 +657,7 @@ def cmd_gguf(args):
     if os.path.isdir(args.gguf_py):
         sys.path.insert(0, args.gguf_py)
     import gguf
-    tok = load_tokenizer()
+    tok = load_tokenizer(args.work)
     model, step = load_model(args.work)
     sd = {k: v.float().numpy() for k, v in model.state_dict().items()}
     spec = json.loads(tok.to_str())
@@ -671,7 +685,7 @@ def cmd_gguf(args):
     w.add_layer_norm_rms_eps(NORM_EPS)
     w.add_vocab_size(V)
     w.add_tokenizer_model("gpt2")
-    w.add_tokenizer_pre("gpt-2")
+    w.add_tokenizer_pre("smollm")
     w.add_token_list(tokens)
     w.add_token_types([gguf.TokenType.CONTROL if i < len(SPECIALS) else gguf.TokenType.NORMAL for i in range(V)])
     w.add_token_merges(merges)
@@ -703,7 +717,7 @@ def main():
     ap.add_argument("mode", choices=["data", "train", "eval", "chat", "gguf", "count"])
     ap.add_argument("--src", help="folder with the downloaded sources (data)")
     ap.add_argument("--work", default=os.path.join(HERE, "bit10m-work"), help="question files and checkpoints")
-    ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--steps", type=int, default=2400)
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--save-every", type=int, default=300)
