@@ -166,7 +166,9 @@ low numbers are a decent hint it is guessing.
 Exactly **10,000,000 parameters**. Ask it what a word means in English or Spanish, how to say a
 word in the other language, simple maths in either, spelling, and everything Bit 1M knows.
 
-
+```
+https://raw.githubusercontent.com/lalalalalabababa2-web/why-am-i-getting-banned/ccr-fa9c30c3-tkm7p7/tiny-qa/bit-10m.gguf
+```
 
 20 MB. Paste the link in the app's Models screen. Temperature 0 gives its best answer; compact
 conversation memory works with it.
@@ -174,12 +176,12 @@ conversation memory works with it.
 | | |
 |---|---|
 | Design | Llama-style: RMSNorm, rotary positions, SwiGLU, tied embeddings. 7 layers, 320 wide, five 64-wide heads, 672-wide SwiGLU |
-| Tokenizer | its own byte-level BPE, 8,163 tokens, every digit a token of its own (llama.cpp pre-tokenizer ) |
-| Training data | 174,392 questions, 39 topics: WordNet definitions for 15,000 English words, Spanish Wiktionary definitions (in Spanish) for 15,000 Spanish words, 12,000 translations each way (MUSE and Wiktionary), Spanish maths and numbers, 3,000 made-up words it should not know, spelling, and Bit 1M's topics |
-| Training | 2,400 steps of 32 × 256 tokens, bf16 on 4 CPU cores (Intel AMX), 53 minutes; each question attends only to itself |
-| Code |  (data, train, eval, chat, gguf, count),  |
+| Tokenizer | its own byte-level BPE, 8,163 tokens, every digit a token of its own (llama.cpp pre-tokenizer `smollm`) |
+| Training data | 174,392 questions in 39 topics: WordNet definitions for 15,000 English words, Spanish Wiktionary definitions (in Spanish) for 15,000 Spanish words, 12,000 translations each way (MUSE and Wiktionary), Spanish maths and numbers, 3,000 made-up words it should not know, spelling, and Bit 1M's topics |
+| Training | 2,400 steps of 32 × 256 tokens in bf16 on 4 CPU cores (Intel AMX), 53 minutes; questions are packed together but each attends only to itself |
+| Code | `bit10m.py` (data, train, eval, chat, gguf, count), `bit10m_compare.py` |
 
-**Held-out results** (questions it never saw; 830 of 1249 = 66.5% exactly right overall):
+**Held-out results** (questions it never saw; 830 of 1,249 = 66.5% exactly right overall):
 
 | Topic | Right |
 |---|---:|
@@ -217,13 +219,13 @@ ways, maths in both languages, capitals, opposites) that none of them trained on
 | SmolLM2-135M-Instruct | 134,515,008 | 28.3% |
 | TinyStories-8M | 19,702,528 | 1.0% |
 
-Fair warning on what that shows: the questions are the kinds Bit was trained for, and SmolLM2 is
+What that does and does not show: the questions are the kinds Bit was trained for, and SmolLM2 is
 a general model that knows far more about the world and writes far better. Bit is a specialist
-that beats a 13× bigger generalist at its speciality. TinyStories-8M, the best-known model of
-its size class, writes children's stories and cannot answer questions at all.
+that beats a 13× bigger generalist at its speciality. TinyStories-8M, the best-known model of its
+size class, writes children's stories and cannot answer questions at all.
 
-Checked in the app's own  (llama.cpp b11700): it loads as  and gives the
+Checked in the app's own `engine.cpp` (llama.cpp b11700): it loads as `llama` and gives the
 Python model's exact answer on 100 of 100 held-out questions.
 
-Weak spots: some translations ( comes out wrong), and past tenses of verbs it never saw
+Weak spots: some translations (`dog` comes out wrong), and past tenses of verbs it never saw
 (it memorised the ones it trained on instead of learning "add -ed").
