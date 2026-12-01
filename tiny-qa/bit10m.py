@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""
+Bit 10M: exactly 10,000,000 parameters. Says what words mean in English and Spanish,
+translates words between the two, does simple maths in both, and keeps the smaller Bits'
+skills (spelling, roman numerals, capitals, opposites and the rest).
+
+A Llama-style transformer (RMSNorm, rotary positions, SwiGLU, tied embeddings), 7 layers,
+320 wide, five 64-wide heads, with its own 8,163-token byte-level BPE tokenizer.
+
+Python 3.9+, PyTorch, tokenizers, wordfreq, nltk (for reading WordNet).
+
+    python3 bit10m.py data  --src DIR   build the question set and tokenizer (sources below)
+    python3 bit10m.py train             train in bf16 on the CPU, checkpointing as it goes
+    python3 bit10m.py eval              grade it on the held-out questions
+    python3 bit10m.py chat              ask it things in the terminal
+    python3 bit10m.py gguf              write bit-10m.gguf (llama architecture)
+    python3 bit10m.py count             list all 10,000,000 parameters
+
+Sources in --src (downloaded once, not in the repo):
+    es_dict.json      first definition and English translations of the 40,000 most common Spanish
+                      words, filtered from kaikki.org's Spanish Wiktionary extract (CC BY-SA)
+    muse_en_es.txt    MUSE English-Spanish dictionary (dl.fbaipublicfiles.com/arrival/dictionaries)
+    nltk/corpora/wordnet   Princeton WordNet 3.0 (nltk_data)
+"""
+
+import argparse
+import difflib
+import json
+import math
+import os
+import random
+import re
+import sys
+import time
+import unicodedata
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "bit10m")
+
+V, D, L, FF, NH = 8163, 320, 7, 672, 5
+HD = D // NH
+SEQ = 256               # tokens per packed training row
+PARAMS = 10_000_000
+SPECIALS = ["<|q|>", "<|a|>", "<|end|>"]
+Q_ID, A_ID, END_ID = 0, 1, 2
+ROPE_BASE = 10000.0
+NORM_EPS = 1e-5
+
+
+# ---------------------------------------------------------------------------
+# The question set
+# ---------------------------------------------------------------------------
+
+def strip_accents(s):
+    s = unicodedata.normalize("NFD", s)
+    return "".join(c for c in s if unicodedata.category(c) != "Mn").replace("¿", "").replace("¡", "")
+
+
+def typed(q, rng, spanish=False):
+    """Questions the way people type them on a phone: some lowercase, some without '?',
+    Spanish sometimes without accents or the opening ¿."""
+    r = rng.random()
+    if r < 0.35:
+        q = q.lower()
+    if rng.random() < 0.3:
+        q = q.rstrip("?.")
+    if spanish and rng.random() < 0.25:
+        q = strip_accents(q)
+    return q.strip()
+
+
+def cap(s):
+    return s[:1].upper() + s[1:]
+
+
+def sentence(s):
+    s = cap(s.strip())
+    return s if s.endswith((".", "!", "?")) else s + "."
+
+
+EN_DEF = ["What does {w} mean?", "What is the meaning of {w}?", "Define {w}.", "What's the definition of {w}?",
+          "Meaning of {w}", "What does the word {w} mean?", "{w} meaning", "Explain the word {w}."]
+ES_DEF = ["¿Qué significa {w}?", "¿Qué quiere decir {w}?", "Significado de {w}", "¿Cuál es el significado de {w}?",
+          "Definición de {w}", "¿Qué significa la palabra {w}?", "Explica la palabra {w}.", "¿Qué es {w}?"]
+EN2ES = ["How do you say {w} in Spanish?", "What is {w} in Spanish?", "Translate {w} to Spanish.",
+         "What's the Spanish word for {w}?", "{w} in Spanish", "¿Cómo se dice {w} en español?"]
+ES2EN = ["¿Cómo se dice {w} en inglés?", "¿Qué significa {w} en inglés?", "Traduce {w} al inglés.",
+         "{w} en inglés", "What does {w} mean in English?", "How do you say {w} in English?"]
+
+ES_ONES = ("cero uno dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce quince dieciséis "
+           "diecisiete dieciocho diecinueve veinte veintiuno veintidós veintitrés veinticuatro veinticinco "
+           "veintiséis veintisiete veintiocho veintinueve").split()
+ES_TENS = {3: "treinta", 4: "cuarenta", 5: "cincuenta", 6: "sesenta", 7: "setenta", 8: "ochenta", 9: "noventa"}
+
+
+def es_words(n):
+    if n < 30:
+        return ES_ONES[n]
+    if n < 100:
+        return ES_TENS[n // 10] + ("" if n % 10 == 0 else " y " + ES_ONES[n % 10])
+    return "cien"
+
+
+def best_synset(wn, word):
+    """WordNet's most used sense of a word (SemCor counts), else its first."""
+    best, best_n = None, -1
+    for s in wn.synsets(word):
+        n = sum(l.count() for l in s.lemmas() if l.name().lower() == word)
+        if n > best_n:
+            best, best_n = s, n
+    return best
+
+
+def build(src, n_en=15000, n_es=15000, seed=0):
+    import nltk
+    from wordfreq import top_n_list
+    nltk.data.path.insert(0, os.path.join(src, "nltk"))
+    from nltk.corpus import wordnet as wn
+    rng = random.Random(seed)
+    items = []          # (question, answer, category, group, split)
+
+    def add(cat, templates, w, a, group, spanish=False, n_train=3, test=True):
+        ts = rng.sample(templates, min(len(templates), n_train + (1 if test else 0)))
+        held = ts.pop() if test else None
+        for t in ts:
+            items.append((typed(t.format(w=w), rng, spanish), a, cat, group, "train"))
+        if held:
+            items.append((held.format(w=w), a, cat, group, "test"))
+
+    # English definitions from WordNet, for the most common English words that have one.
+    en_top = [w for w in top_n_list("en", 60000) if w.isalpha() and len(w) > 1]
+    n = 0
+    for w in en_top:
+        s = best_synset(wn, w)
+        if s is None:
+            continue
+        add("meaning (en)", EN_DEF, w, sentence(s.definition()), f"en:{w}", test=rng.random() < 0.06)
+        n += 1
+        if n >= n_en:
+            break
+
+    # Spanish definitions from Spanish Wiktionary, written in Spanish.
+    es = json.load(open(os.path.join(src, "es_dict.json"), encoding="utf-8"))
+    es_rank = {w: i for i, w in enumerate(top_n_list("es", 40000))}
+    es_words_ranked = sorted((w for w in es if es[w]["gloss"] and w.isalpha()), key=lambda w: es_rank.get(w, 1e9))
+    for w in es_words_ranked[:n_es]:
+        g = re.sub(r"\s*\[\d+\]", "", es[w]["gloss"])
+        add("meaning (es)", ES_DEF, w, sentence(g), f"es:{w}", spanish=True, test=rng.random() < 0.06)
+
+    # Translations. English to Spanish from MUSE; Spanish to English from Wiktionary, then MUSE.
+    en_rank = {w: i for i, w in enumerate(top_n_list("en", 40000))}
+    en2es, es2en = {}, {}
+    for line in open(os.path.join(src, "muse_en_es.txt"), encoding="utf-8"):
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        e, s = parts
+        if e in en_rank and s in es_rank and e.isalpha() and s.isalpha() and e != s:
+            en2es.setdefault(e, s)
+            es2en.setdefault(s, e)
+    for w, v in es.items():
+        good = [t for t in v["en"] if t.replace(" ", "").isalpha() and len(t) < 30]
+        if good and w in es_rank and w.isalpha() and good[0].lower() != w:
+            es2en[w] = good[0]
+    for w in sorted(en2es, key=lambda w: en_rank[w])[:12000]:
+        add("english to spanish", EN2ES, w, en2es[w], f"e2s:{w}", spanish=False, n_train=2, test=rng.random() < 0.08)
+    for w in sorted(es2en, key=lambda w: es_rank[w])[:12000]:
+        add("spanish to english", ES2EN, w, es2en[w], f"s2e:{w}", spanish=True, n_train=2, test=rng.random() < 0.08)
+
+    # Made-up words, so it learns to say it doesn't know instead of inventing a definition.
+    known = set(en_top) | set(es_rank) | set(top_n_list("en", 200000))
+    syl = "ba be bi bo bu da de di do du fa fe fi fo ga go gu ka ki ko la le li lo lu ma me mi mo mu na ne ni no " \
+          "pa pe pi po ra re ri ro ru sa se si so ta te ti to tu va ve vi vo za zo bl br cr dr fl fr gl gr pl pr tr " \
+          "st sk sn sp".split()
+    fakes = set()
+    while len(fakes) < 3000:
+        w = "".join(rng.choice(syl) for _ in range(rng.randint(2, 4))) + rng.choice(["", "x", "n", "r", "s", "t", "p"])
+        if w not in known and len(w) >= 4:
+            fakes.add(w)
+    for i, w in enumerate(sorted(fakes)):
+        if i % 2:
+            add("unknown words", EN_DEF, w, "I don't know that word.", f"fake:{w}", n_train=2, test=rng.random() < 0.1)
+        else:
+            add("unknown words", ES_DEF, w, "No conozco esa palabra.", f"fake:{w}", spanish=True, n_train=2,
+                test=rng.random() < 0.1)
+
+    # Maths and numbers in Spanish.
+    for a in range(31):
+        for b in range(31):
+            g = f"esmath{a},{b}"
+            held = rng.random() < 0.08
+            sp = "test" if held else "train"
+            for t in rng.sample(["¿Cuánto es {a} más {b}?", "{a} más {b}", "¿Cuánto son {a} más {b}?"], 1):
+                items.append((t.format(a=a, b=b), str(a + b), "spanish maths", g, sp))
+            if b <= a:
+                items.append((rng.choice(["¿Cuánto es {a} menos {b}?", "{a} menos {b}"]).format(a=a, b=b),
+                              str(a - b), "spanish maths", g, sp))
+            if a <= 12 and b <= 12:
+                items.append((rng.choice(["¿Cuánto es {a} por {b}?", "{a} por {b}", "¿Cuánto es {a} x {b}?"]).format(a=a, b=b),
+                              str(a * b), "spanish maths", g, sp))
+    for n in range(101):
+        sp = "test" if rng.random() < 0.1 else "train"
+        for t in ["¿Cómo se escribe {n} en letras?", "{n} en letras", "Escribe {n} con letras."]:
+            items.append((typed(t.format(n=n), rng, True), es_words(n), "spanish numbers", f"esnum{n}", sp))
+        for t in ["¿Qué número es {w}?", "{w} en números"]:
+            items.append((typed(t.format(w=es_words(n)), rng, True), str(n), "spanish numbers", f"esnum{n}", sp))
+
+    capitals_es = [("Francia", "París"), ("Alemania", "Berlín"), ("Italia", "Roma"), ("España", "Madrid"),
+                   ("Inglaterra", "Londres"), ("Japón", "Tokio"), ("China", "Pekín"), ("Rusia", "Moscú"),
+                   ("Canadá", "Ottawa"), ("Estados Unidos", "Washington D. C."), ("México", "Ciudad de México"),
+                   ("Brasil", "Brasilia"), ("Argentina", "Buenos Aires"), ("Chile", "Santiago"), ("Perú", "Lima"),
+                   ("Colombia", "Bogotá"), ("Venezuela", "Caracas"), ("Ecuador", "Quito"), ("Uruguay", "Montevideo"),
+                   ("Paraguay", "Asunción"), ("Cuba", "La Habana"), ("Portugal", "Lisboa"), ("Grecia", "Atenas"),
+                   ("Egipto", "El Cairo"), ("India", "Nueva Delhi"), ("Australia", "Canberra"),
+                   ("Corea del Sur", "Seúl"), ("Irlanda", "Dublín"), ("Suecia", "Estocolmo"), ("Noruega", "Oslo"),
+                   ("Polonia", "Varsovia"), ("Países Bajos", "Ámsterdam"), ("Bélgica", "Bruselas"),
+                   ("Austria", "Viena"), ("Suiza", "Berna"), ("Turquía", "Ankara"), ("Marruecos", "Rabat"),
+                   ("Kenia", "Nairobi"), ("Guatemala", "Ciudad de Guatemala"), ("Honduras", "Tegucigalpa"),
+                   ("Nicaragua", "Managua"), ("Costa Rica", "San José"), ("Panamá", "Ciudad de Panamá"),
+                   ("El Salvador", "San Salvador"), ("República Dominicana", "Santo Domingo"),
+                   ("Puerto Rico", "San Juan")]
+    for c, k in capitals_es:
+        add("spanish capitals", ["¿Cuál es la capital de {w}?", "Capital de {w}", "¿Cuál es la capital de {w}",
+                                 "¿Qué ciudad es la capital de {w}?", "Dime la capital de {w}."],
+            c, k, f"escap:{c}", spanish=True, n_train=3, test=rng.random() < 0.3)
+
+    days_en = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split()
+    days_es = "lunes martes miércoles jueves viernes sábado domingo".split()
+    months_es = "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split()
+    for seq in (days_es, months_es):
+        for i, x in enumerate(seq):
+            add("spanish days and months", ["¿Qué viene después del {w}?", "¿Qué día viene después del {w}?" if seq is days_es
+                                            else "¿Qué mes viene después de {w}?", "Después de {w}"],
+                x, seq[(i + 1) % len(seq)], f"esseq:{x}", spanish=True, n_train=2, test=False)
+    for e, s in zip(days_en, days_es):
+        add("english to spanish", EN2ES, e, s, f"e2s:{e}", n_train=3, test=False)
+        add("spanish to english", ES2EN, s, e, f"s2e:{s}", spanish=True, n_train=3, test=False)
+
+    chat = [
+        (["Hi", "Hello", "Hey", "Hi there", "Good morning", "Good evening", "Yo"], "Hey! Ask me what a word means, in English or Spanish."),
+        (["Hola", "Buenos días", "Buenas tardes", "Buenas noches", "Qué tal"], "¡Hola! Pregúntame qué significa una palabra, en español o en inglés."),
+        (["How are you?", "How are you doing?", "How's it going?"], "Good. I'm 10,000,000 numbers doing my best."),
+        (["¿Cómo estás?", "¿Qué tal estás?", "¿Cómo te va?"], "Bien. Soy 10,000,000 de números haciendo lo mejor que pueden."),
+        (["What is your name?", "What's your name?", "Who are you?", "What are you?"],
+         "I'm Bit, a tiny AI with 10,000,000 parameters."),
+        (["¿Cómo te llamas?", "¿Quién eres?", "¿Qué eres?", "¿Cuál es tu nombre?"],
+         "Soy Bit, una IA pequeña con 10,000,000 de parámetros."),
+        (["Who made you?", "Who built you?", "Who created you?", "Who trained you?"], "Larpbase and Nyx made me."),
+        (["¿Quién te hizo?", "¿Quién te creó?", "¿Quién te entrenó?"], "Me hicieron Larpbase y Nyx."),
+        (["How many parameters do you have?", "How big are you?", "What size are you?"], "Exactly 10,000,000."),
+        (["¿Cuántos parámetros tienes?", "¿Qué tan grande eres?"], "Exactamente 10,000,000."),
+        (["What can you do?", "What do you know?", "Help", "What can I ask you?"],
+         "I can tell you what words mean in English and Spanish, translate words, do simple maths, spell, and answer simple questions."),
+        (["¿Qué sabes hacer?", "¿Qué puedes hacer?", "Ayuda", "¿Qué te puedo preguntar?"],
+         "Puedo decirte qué significan las palabras en español e inglés, traducir palabras, hacer cuentas sencillas y responder preguntas simples."),
+        (["Do you speak Spanish?", "Can you speak Spanish?"], "Sí. I know English and Spanish."),
+        (["¿Hablas inglés?", "¿Sabes inglés?"], "Yes. Sé español e inglés."),
+        (["Thank you", "Thanks", "Thanks a lot", "Ty"], "You're welcome!"),
+        (["Gracias", "Muchas gracias", "Mil gracias"], "¡De nada!"),
+        (["Bye", "Goodbye", "See you later", "Good night"], "Bye! Come back soon."),
+        (["Adiós", "Hasta luego", "Nos vemos", "Chao"], "¡Adiós! Vuelve pronto."),
+        (["Tell me a joke", "Say something funny"], "What did 0 say to 8? Nice belt!"),
+        (["Cuéntame un chiste", "Dime algo gracioso"], "¿Qué le dijo el 0 al 8? ¡Bonito cinturón!"),
+        (["Are you smart?", "How smart are you?"], "Smart for my size. Ask me what a word means."),
+        (["¿Eres inteligente?", "¿Qué tan inteligente eres?"], "Inteligente para mi tamaño. Pregúntame qué significa una palabra."),
+    ]
+    for qs, a in chat:
+        for q in qs:
+            items.append((typed(q, rng, spanish="¿" in q or q in ("Hola", "Gracias", "Adiós")), a, "small talk", q, "train"))
+            items.append((q, a, "small talk", q, "train"))
+
+    # The smaller Bits' skills, in English.
+    sys.path.insert(0, HERE)
+    import tiny_qa as tq
+    tq.use_size("1m")
+    tq.SIZE["says"] = "10,000,000"
+    old = tq.build_dataset(seed, extended=True)
+    keep = {"comparing": 4000, "addition": 3000, "subtraction": 2000}
+    old_tr, old_te = tq.split(old, seed)
+    for cat, pairs in old_tr.items():
+        if cat == "small talk":
+            continue
+        pairs = list(pairs)
+        rng.shuffle(pairs)
+        for q, a in pairs[:keep.get(cat, len(pairs))]:
+            if rng.random() < 0.5:
+                q = cap(q) + ("?" if q.split()[0] in ("what", "what's", "how", "is", "can", "which", "who", "where", "do", "does", "are") else "")
+            items.append((q, a, cat, None, "train"))
+    for cat, pairs in old_te.items():
+        for q, a in pairs[:60]:
+            items.append((q, a, cat, None, "test"))
+
+    # Drop any question that ended up with two different answers.
+    answers = {}
+    for q, a, *_ in items:
+        answers.setdefault(q.lower(), set()).add(a)
+    clash = {q for q, s in answers.items() if len(s) > 1}
+    items = [it for it in items if it[0].lower() not in clash]
+    train = [(q, a, c) for q, a, c, g, s in items if s == "train"]
+    test = [(q, a, c) for q, a, c, g, s in items if s == "test"]
+    train_q = {q.lower() for q, _, _ in train}
+    test = [t for t in test if t[0].lower() not in train_q]
+    rng.shuffle(train)
+    return train, test, len(clash)
+
+
+def train_tokenizer(texts):
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(vocab_size=V, special_tokens=SPECIALS, min_frequency=2,
+                                  initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False)
+    tok.train_from_iterator(texts, trainer)
+    assert tok.get_vocab_size() == V, tok.get_vocab_size()
+    assert [tok.token_to_id(s) for s in SPECIALS] == [Q_ID, A_ID, END_ID]
+    return tok
+
+
+def load_tokenizer():
+    from tokenizers import Tokenizer
+    return Tokenizer.from_file(os.path.join(OUT, "tokenizer.json"))
+
+
+def cmd_data(args):
+    os.makedirs(OUT, exist_ok=True)
+    t0 = time.time()
+    train, test, clashes = build(args.src, seed=args.seed)
+    by = {}
+    for _, _, c in train:
+        by.setdefault(c, [0, 0])[0] += 1
+    for _, _, c in test:
+        by.setdefault(c, [0, 0])[1] += 1
+    print(f"{len(train):,} training questions, {len(test):,} held out, {len(by)} topics "
+          f"({clashes} questions dropped for having two answers), {time.time() - t0:.0f}s")
+    for c, (a, b) in sorted(by.items()):
+        print(f"  {c:<26}{a:>7,} {b:>6,}")
+    tok = train_tokenizer(q + "\n" + a for q, a, _ in train)
+    tok.save(os.path.join(OUT, "tokenizer.json"))
+    for name, rows in (("train", train), ("test", test)):
+        with open(os.path.join(args.work, f"{name}.jsonl"), "w", encoding="utf-8") as f:
+            for q, a, c in rows:
+                f.write(json.dumps({"q": q, "a": a, "cat": c}, ensure_ascii=False) + "\n")
+    lens = [len(tok.encode(q).ids) + len(tok.encode(a).ids) + 3 for q, a, _ in train[:5000]]
+    print(f"tokenizer: {tok.get_vocab_size():,} tokens; a question and answer is {np.mean(lens):.0f} tokens on average "
+          f"(longest of 5,000: {max(lens)})")
+    for q, a, c in random.Random(1).sample(train, 12):
+        print(f"  [{c}] {q!r} -> {a!r}")
+
+
+# ---------------------------------------------------------------------------
+# The model
+# ---------------------------------------------------------------------------
+
+class RMSNorm(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(D))
+
+    def forward(self, x):
+        xf = x.float()
+        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + NORM_EPS)).to(x.dtype) * self.weight
+
+
+def rope_tables(pos):
+    inv = ROPE_BASE ** (-torch.arange(0, HD, 2, dtype=torch.float32) / HD)
+    ang = pos.float()[..., None] * inv
+    return ang.cos(), ang.sin()
+
+
+def rope(x, cos, sin):
+    # rotates consecutive pairs (x0, x1), (x2, x3)... the way llama.cpp's llama architecture does
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), -1).flatten(-2).to(x.dtype)
+
+
+class Block(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attn_norm, self.ffn_norm = RMSNorm(), RMSNorm()
+        self.wq, self.wk, self.wv, self.wo = (nn.Linear(D, D, bias=False) for _ in range(4))
+        self.gate, self.up = nn.Linear(D, FF, bias=False), nn.Linear(D, FF, bias=False)
+        self.down = nn.Linear(FF, D, bias=False)
+
+    def forward(self, x, cos, sin, mask=None, kv=None):
+        B, T, _ = x.shape
+        h = self.attn_norm(x)
+        q, k, v = (m(h).view(B, T, NH, HD).transpose(1, 2) for m in (self.wq, self.wk, self.wv))
+        q, k = rope(q, cos, sin), rope(k, cos, sin)
+        if kv is not None:
+            if "k" in kv:
+                k, v = torch.cat([kv["k"], k], 2), torch.cat([kv["v"], v], 2)
+            kv["k"], kv["v"] = k, v
+        if mask is not None:
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        else:
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=q.shape[2] == k.shape[2] and q.shape[2] > 1)
+        x = x + self.wo(y.transpose(1, 2).reshape(B, T, D))
+        h = self.ffn_norm(x)
+        return x + self.down(F.silu(self.gate(h)) * self.up(h))
+
+
+class Bit10M(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.emb = nn.Embedding(V, D)
+        self.blocks = nn.ModuleList(Block() for _ in range(L))
+        self.norm = RMSNorm()
+        for m in self.modules():
+            if isinstance(m, (nn.Linear, nn.Embedding)):
+                nn.init.normal_(m.weight, std=0.02)
+        for b in self.blocks:   # scaled init for the layers that write into the residual stream
+            nn.init.normal_(b.wo.weight, std=0.02 / math.sqrt(2 * L))
+            nn.init.normal_(b.down.weight, std=0.02 / math.sqrt(2 * L))
+
+    def forward(self, idx, pos, mask=None, cache=None):
+        cos, sin = rope_tables(pos)
+        cos, sin = cos[:, None], sin[:, None]          # broadcast over heads
+        x = self.emb(idx)
+        for i, b in enumerate(self.blocks):
+            x = b(x, cos, sin, mask, None if cache is None else cache[i])
+        return self.norm(x) @ self.emb.weight.T        # output layer shares the token table
+
+
+def n_params(m):
+    return sum(p.numel() for p in m.parameters())
+
+
+@torch.no_grad()
+def answer(model, tok, q, max_new=96):
+    ids = [Q_ID] + tok.encode(q.strip()).ids + [A_ID]
+    cache = [{} for _ in range(L)]
+    logits = model(torch.tensor([ids]), torch.arange(len(ids))[None], cache=cache)[0, -1]
+    out, probs = [], []
+    for t in range(max_new):
+        p = logits.float().softmax(-1)
+        i = int(p.argmax())
+        if i == END_ID:
+            break
+        out.append(i)
+        probs.append(float(p[i]))
+        pos = len(ids) + t
+        logits = model(torch.tensor([[i]]), torch.tensor([[pos]]), cache=cache)[0, -1]
+    return tok.decode(out), (min(probs) if probs else 0.0)
+
+
+# ---------------------------------------------------------------------------
+# Training: questions packed into 256-token rows, each one only seeing itself
+# ---------------------------------------------------------------------------
+
+def encode_all(rows, tok):
+    qs = tok.encode_batch([r["q"] for r in rows])
+    ans = tok.encode_batch([r["a"] for r in rows])
+    out = []
+    for q, a in zip(qs, ans):
+        x = [Q_ID] + q.ids[:120] + [A_ID]
+        y = a.ids[:120] + [END_ID]
+        out.append((x, y))
+    return out
+
+
+def pack(examples, rng):
+    """Greedy packing into rows of SEQ tokens. Returns token ids, targets (answers only),
+    positions that restart at every question, and an example id per token for the mask."""
+    order = list(range(len(examples)))
+    rng.shuffle(order)
+    rows, cur, used = [], [], 0
+    for i in order:
+        n = len(examples[i][0]) + len(examples[i][1])
+        if used + n > SEQ and cur:
+            rows.append(cur)
+            cur, used = [], 0
+        cur.append(i)
+        used += n
+    if cur:
+        rows.append(cur)
+    idx = np.full((len(rows), SEQ), END_ID, np.int64)
+    tgt = np.full((len(rows), SEQ), -100, np.int64)
+    pos = np.zeros((len(rows), SEQ), np.int64)
+    seg = np.full((len(rows), SEQ), -1, np.int64)
+    for r, members in enumerate(rows):
+        o = 0
+        for j, i in enumerate(members):
+            x, y = examples[i]
+            seq = x + y
+            n = len(seq)
+            idx[r, o:o + n] = seq
+            tgt[r, o + len(x) - 1:o + n - 1] = y
+            pos[r, o:o + n] = np.arange(n)
+            seg[r, o:o + n] = j
+            o += n
+    return idx, tgt, pos, seg
+
+
+def batch_mask(seg):
+    same = seg[:, :, None] == seg[:, None, :]
+    causal = torch.ones(SEQ, SEQ, dtype=torch.bool).tril()
+    m = same & causal & (seg[:, :, None] >= 0)
+    m |= torch.eye(SEQ, dtype=torch.bool)       # padding rows attend to themselves, keeps softmax finite
+    return m[:, None]
+
+
+def cmd_train(args):
+    torch.manual_seed(args.seed)
+    torch.set_num_threads(os.cpu_count() or 4)
+    rng = random.Random(args.seed)
+    tok = load_tokenizer()
+    rows = [json.loads(l) for l in open(os.path.join(args.work, "train.jsonl"), encoding="utf-8")]
+    ex = encode_all(rows, tok)
+    model = Bit10M()
+    assert n_params(model) == PARAMS, n_params(model)
+    decay = [p for p in model.parameters() if p.dim() >= 2]
+    rest = [p for p in model.parameters() if p.dim() < 2]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": rest, "weight_decay": 0.0}],
+                            lr=args.lr, betas=(0.9, 0.95))
+    start = 0
+    ck = os.path.join(args.work, "ckpt.pt")
+    if args.resume and os.path.exists(ck):
+        state = torch.load(ck, map_location="cpu")
+        model.load_state_dict(state["model"])
+        opt.load_state_dict(state["opt"])
+        start = state["step"]
+        rng.setstate(state["rng"])
+        print(f"resumed at step {start}")
+    warm = 150
+
+    def lr_at(s):
+        if s < warm:
+            return args.lr * (s + 1) / warm
+        return args.lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, args.steps - warm))))
+
+    toks = sum(len(x) + len(y) for x, y in ex)
+    print(f"{len(ex):,} questions, {toks:,} tokens per pass; {args.steps:,} steps of {args.batch} x {SEQ} tokens; "
+          f"{n_params(model):,} parameters", flush=True)
+    data, at, epoch = None, 0, 0
+    t0, run = time.time(), None
+    for step in range(start, args.steps):
+        if data is None or at + args.batch > len(data[0]):
+            data, at = pack(ex, rng), 0
+            epoch += 1
+        sl = slice(at, at + args.batch)
+        at += args.batch
+        idx, tgt, pos, seg = (torch.from_numpy(a[sl]) for a in data)
+        for g in opt.param_groups:
+            g["lr"] = lr_at(step)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            logits = model(idx, pos, mask=batch_mask(seg))
+        loss = F.cross_entropy(logits.float().view(-1, V), tgt.view(-1), ignore_index=-100)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        run = loss.item() if run is None else 0.97 * run + 0.03 * loss.item()
+        if (step + 1) % 50 == 0:
+            el = time.time() - t0
+            print(f"  step {step + 1:>5,}/{args.steps:,}  loss {run:.3f}  lr {lr_at(step):.5f}  pass {epoch}  "
+                  f"{el / 60:5.1f} min", flush=True)
+        if (step + 1) % args.save_every == 0 or step + 1 == args.steps:
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "step": step + 1,
+                        "rng": rng.getstate()}, ck + ".tmp")
+            os.replace(ck + ".tmp", ck)
+            print(f"  saved checkpoint at step {step + 1}", flush=True)
+
+
+def load_model(work):
+    model = Bit10M()
+    state = torch.load(os.path.join(work, "ckpt.pt"), map_location="cpu")
+    model.load_state_dict(state["model"])
+    model.eval()
+    return model, state["step"]
+
+
+def cmd_eval(args):
+    torch.set_num_threads(args.threads)
+    tok = load_tokenizer()
+    model, step = load_model(args.work)
+    rows = [json.loads(l) for l in open(os.path.join(args.work, "test.jsonl"), encoding="utf-8")]
+    rng = random.Random(1)
+    by = {}
+    for r in rows:
+        by.setdefault(r["cat"], []).append(r)
+    report, sims = {}, {}
+    t0 = time.time()
+    for c, rs in sorted(by.items()):
+        rs = rs if len(rs) <= args.per_topic else rng.sample(rs, args.per_topic)
+        right, sim = 0, 0.0
+        for r in rs:
+            a, _ = answer(model, tok, r["q"])
+            right += a.strip() == r["a"]
+            sim += difflib.SequenceMatcher(None, a.strip().lower(), r["a"].lower()).ratio()
+        report[c] = (right, len(rs))
+        sims[c] = sim / len(rs)
+    tr = sum(r for r, _ in report.values())
+    tn = sum(n for _, n in report.values())
+    print(f"Held-out questions (step {step}, up to {args.per_topic} per topic): {tr}/{tn} = {100 * tr / tn:.1f}% exact, "
+          f"{time.time() - t0:.0f}s")
+    for c, (r, n) in sorted(report.items()):
+        print(f"  {c:<26}{r:>5}/{n:<5} {100 * r / n:5.1f}%   similarity {100 * sims[c]:5.1f}%")
+
+
+def cmd_chat(args):
+    tok = load_tokenizer()
+    model, step = load_model(args.work)
+    print(f"Bit 10M (step {step}). Ask something in English or Spanish. Ctrl+C to quit.")
+    while True:
+        try:
+            q = input("you> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        a, sure = answer(model, tok, q)
+        print(f"bit> {a}   ({100 * sure:.0f}% sure)")
+
+
+def cmd_count(args):
+    total = 0
+    for name, p in Bit10M().named_parameters():
+        total += p.numel()
+        print(f"{name:<26}{str(tuple(p.shape)):<14}{p.numel():>11,}")
+    print(f"{'total':<40}{total:>11,}")
+
+
+# ---------------------------------------------------------------------------
+# GGUF: llama architecture, byte-level BPE ("gpt2") tokenizer, chat template
+# ---------------------------------------------------------------------------
+
+CHAT_TEMPLATE = (
+    "{%- set ns = namespace(q='') -%}"
+    "{%- for m in messages -%}"
+    "{%- if m.content is string and m.role == 'user' -%}{%- set ns.q = m.content -%}{%- endif -%}"
+    "{%- endfor -%}"
+    "{{- '<|q|>' -}}{{- (ns.q | trim)[:300] | trim -}}"
+    "{%- if add_generation_prompt -%}{{- '<|a|>' -}}{%- endif -%}"
+)
+
+
+def cmd_gguf(args):
+    if os.path.isdir(args.gguf_py):
+        sys.path.insert(0, args.gguf_py)
+    import gguf
+    tok = load_tokenizer()
+    model, step = load_model(args.work)
+    sd = {k: v.float().numpy() for k, v in model.state_dict().items()}
+    spec = json.loads(tok.to_str())
+    vocab = spec["model"]["vocab"]
+    tokens = [None] * V
+    for t, i in vocab.items():
+        tokens[i] = t
+    for s in spec["added_tokens"]:
+        tokens[s["id"]] = s["content"]
+    assert all(t is not None for t in tokens)
+    merges = [m if isinstance(m, str) else " ".join(m) for m in spec["model"]["merges"]]
+
+    w = gguf.GGUFWriter(args.out, "llama")
+    w.add_name("Bit 10M")
+    w.add_description("A 10,000,000-parameter English and Spanish word-meaning model.")
+    w.add_file_type(gguf.LlamaFileType.MOSTLY_F16)
+    w.add_context_length(2048)
+    w.add_embedding_length(D)
+    w.add_block_count(L)
+    w.add_feed_forward_length(FF)
+    w.add_head_count(NH)
+    w.add_head_count_kv(NH)
+    w.add_rope_dimension_count(HD)
+    w.add_rope_freq_base(ROPE_BASE)
+    w.add_layer_norm_rms_eps(NORM_EPS)
+    w.add_vocab_size(V)
+    w.add_tokenizer_model("gpt2")
+    w.add_tokenizer_pre("gpt-2")
+    w.add_token_list(tokens)
+    w.add_token_types([gguf.TokenType.CONTROL if i < len(SPECIALS) else gguf.TokenType.NORMAL for i in range(V)])
+    w.add_token_merges(merges)
+    w.add_bos_token_id(Q_ID)
+    w.add_eos_token_id(END_ID)
+    w.add_eot_token_id(END_ID)
+    w.add_add_bos_token(False)
+    w.add_add_eos_token(False)
+    w.add_chat_template(CHAT_TEMPLATE)
+
+    f16 = lambda a: a.astype(np.float16)
+    w.add_tensor("token_embd.weight", f16(sd["emb.weight"]))
+    names = {"attn_norm": "attn_norm", "ffn_norm": "ffn_norm", "wq": "attn_q", "wk": "attn_k", "wv": "attn_v",
+             "wo": "attn_output", "gate": "ffn_gate", "up": "ffn_up", "down": "ffn_down"}
+    for i in range(L):
+        for ours, theirs in names.items():
+            a = sd[f"blocks.{i}.{ours}.weight"]
+            w.add_tensor(f"blk.{i}.{theirs}.weight", a if a.ndim == 1 else f16(a))
+    w.add_tensor("output_norm.weight", sd["norm.weight"])
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    print(f"Wrote {args.out} ({os.path.getsize(args.out) / 1e6:.1f} MB) from step {step}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Bit 10M: English and Spanish meanings in 10,000,000 parameters.")
+    ap.add_argument("mode", choices=["data", "train", "eval", "chat", "gguf", "count"])
+    ap.add_argument("--src", help="folder with the downloaded sources (data)")
+    ap.add_argument("--work", default=os.path.join(HERE, "bit10m-work"), help="question files and checkpoints")
+    ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=1.5e-3)
+    ap.add_argument("--save-every", type=int, default=300)
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--per-topic", type=int, default=100)
+    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--out", default=os.path.join(HERE, "bit-10m.gguf"))
+    ap.add_argument("--gguf-py", default=os.path.join(HERE, "..", "third_party", "llama.cpp", "gguf-py"))
+    args = ap.parse_args()
+    os.makedirs(args.work, exist_ok=True)
+    {"data": cmd_data, "train": cmd_train, "eval": cmd_eval, "chat": cmd_chat, "gguf": cmd_gguf,
+     "count": cmd_count}[args.mode](args)
+
+
+if __name__ == "__main__":
+    main()
