@@ -229,3 +229,27 @@ Python model's exact answer on 100 of 100 held-out questions.
 
 Weak spots: some translations (`dog` comes out wrong), and past tenses of verbs it never saw
 (it memorised the ones it trained on instead of learning "add -ed").
+
+## Bit 100M: an honest result
+
+Exactly **100,000,000 parameters**: Llama-style, 18 layers, 640 wide, ten 64-wide heads, a
+1,728-wide SwiGLU, its own 16,821-token tokenizer. File: `bit-100m.gguf` (84.5 MB, Q8_0/Q5_0).
+
+```
+https://raw.githubusercontent.com/lalalalalabababa2-web/why-am-i-getting-banned/ccr-fa9c30c3-tkm7p7/tiny-qa/bit-100m.gguf
+```
+
+It was trained on this 4-core CPU: 4,800 steps on ~280,000 questions (twice Bit 10M's words),
+then 4,000 more steps that added Wikipedia (questions from the first sentence of ~44,000 Simple
+English and Spanish articles, and 27,000 opening paragraphs to read) and sums typed every way
+(`20+20`, `20×20`, `20*20`, `20/4`). About 25 million tokens in all, over nine hours.
+
+**It scores 41.1% on 353 held-out questions, below Bit 10M v2's 66.5%.** Spanish maths 10/10,
+made-up words 9/10, adding 8/10, but English meanings 0/10 and Wikipedia 2/10 in English and
+0/10 in Spanish. It learned the style of Wikipedia's first sentences without the facts ("Albert
+Einstein (born 19 July 1945) is an English singer-songwriter"): each fact was seen about twice.
+
+The lesson: a model this size needs hundreds of millions of tokens at least, and general
+knowledge needs billions; a CPU gives it about 3 million an hour. Use Bit 10M v2 for answers.
+`bit-100m-preview.gguf` is the same model at step 4,400 of the first run, before Wikipedia.
+The next step, Bit 250M on a free GPU, is planned in `CHATGPT_250M_PROMPT.md`.
