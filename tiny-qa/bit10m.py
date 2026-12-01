@@ -55,6 +55,11 @@ SIZES = {
                  n_en=30000, n_es=22000, n_tr=20000, n_spell_en=6000, n_spell_es=3000,
                  steps=6000, batch=16, lr=4e-4, warm=200,
                  name="Bit 100M", says="100,000,000", gguf="bit-100m.gguf", tokdir="bit100m"),
+    # Trained on a GPU by bit250m_kaggle.py (pretraining on web text, then Bit's questions and chat data).
+    "250m": dict(params=250_000_000, V=33113, D=800, L=29, FF=2144, NH=10,
+                 n_en=30000, n_es=22000, n_tr=20000, n_spell_en=6000, n_spell_es=3000,
+                 steps=0, batch=0, lr=0.0, warm=0,
+                 name="Bit 250M", says="250,000,000", gguf="bit-250m.gguf", tokdir="bit250m"),
 }
 
 
@@ -542,7 +547,7 @@ class RMSNorm(nn.Module):
 
 
 def rope_tables(pos):
-    inv = ROPE_BASE ** (-torch.arange(0, HD, 2, dtype=torch.float32) / HD)
+    inv = ROPE_BASE ** (-torch.arange(0, HD, 2, dtype=torch.float32, device=pos.device) / HD)
     ang = pos.float()[..., None] * inv
     return ang.cos(), ang.sin()
 
@@ -608,8 +613,9 @@ def n_params(m):
 @torch.no_grad()
 def answer(model, tok, q, max_new=96):
     ids = [Q_ID] + tok.encode(q.strip()).ids + [A_ID]
+    dev = next(model.parameters()).device
     cache = [{} for _ in range(L)]
-    logits = model(torch.tensor([ids]), torch.arange(len(ids))[None], cache=cache)[0, -1]
+    logits = model(torch.tensor([ids], device=dev), torch.arange(len(ids), device=dev)[None], cache=cache)[0, -1]
     out, probs = [], []
     for t in range(max_new):
         p = logits.float().softmax(-1)
@@ -619,7 +625,7 @@ def answer(model, tok, q, max_new=96):
         out.append(i)
         probs.append(float(p[i]))
         pos = len(ids) + t
-        logits = model(torch.tensor([[i]]), torch.tensor([[pos]]), cache=cache)[0, -1]
+        logits = model(torch.tensor([[i]], device=dev), torch.tensor([[pos]], device=dev), cache=cache)[0, -1]
     return tok.decode(out), (min(probs) if probs else 0.0)
 
 
