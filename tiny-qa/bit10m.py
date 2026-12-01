@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Bit 10M: exactly 10,000,000 parameters. Says what words mean in English and Spanish,
+Bit 10M and Bit 100M: exactly 10,000,000 or 100,000,000 parameters. Say what words mean in English and Spanish,
 translates words between the two, does simple maths in both, and keeps the smaller Bits'
 skills (spelling, roman numerals, capitals, opposites and the rest).
 
@@ -15,6 +15,9 @@ Python 3.9+, PyTorch, tokenizers, wordfreq, nltk (for reading WordNet).
     python3 bit10m.py chat              ask it things in the terminal
     python3 bit10m.py gguf              write bit-10m.gguf (llama architecture)
     python3 bit10m.py count             list all 10,000,000 parameters
+
+Every mode takes --size 10m (default) or --size 100m (18 layers, 640 wide, ten 64-wide heads, a
+16,821-token tokenizer, twice the words).
 
 Sources in --src (downloaded once, not in the repo):
     es_dict.json      first definition and English translations of the 40,000 most common Spanish
@@ -40,12 +43,30 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "bit10m")
-
-V, D, L, FF, NH = 8163, 320, 7, 672, 5
-HD = D // NH
 SEQ = 256               # tokens per packed training row
-PARAMS = 10_000_000
+
+# Two sizes. use_size() copies one into the module globals that the code below reads.
+SIZES = {
+    "10m": dict(params=10_000_000, V=8163, D=320, L=7, FF=672, NH=5,
+                n_en=15000, n_es=15000, n_tr=12000, n_spell_en=3000, n_spell_es=1500,
+                steps=2400, batch=32, lr=1.5e-3, warm=150,
+                name="Bit 10M", says="10,000,000", gguf="bit-10m.gguf", tokdir="bit10m"),
+    "100m": dict(params=100_000_000, V=16821, D=640, L=18, FF=1728, NH=10,
+                 n_en=30000, n_es=22000, n_tr=20000, n_spell_en=6000, n_spell_es=3000,
+                 steps=1200, batch=32, lr=6e-4, warm=100,
+                 name="Bit 100M", says="100,000,000", gguf="bit-100m.gguf", tokdir="bit100m"),
+}
+
+
+def use_size(name):
+    global SIZE, V, D, L, FF, NH, HD, PARAMS, OUT
+    SIZE = dict(SIZES[name], size=name)
+    V, D, L, FF, NH = SIZE["V"], SIZE["D"], SIZE["L"], SIZE["FF"], SIZE["NH"]
+    HD, PARAMS = D // NH, SIZE["params"]
+    OUT = os.path.join(HERE, SIZE["tokdir"])
+
+
+use_size("10m")
 SPECIALS = ["<|q|>", "<|a|>", "<|end|>"]
 Q_ID, A_ID, END_ID = 0, 1, 2
 ROPE_BASE = 10000.0
@@ -116,7 +137,9 @@ def best_synset(wn, word):
     return best
 
 
-def build(src, n_en=15000, n_es=15000, seed=0):
+def build(src, seed=0):
+    n_en, n_es, n_tr = SIZE["n_en"], SIZE["n_es"], SIZE["n_tr"]
+    says = SIZE["says"]
     import nltk
     from wordfreq import top_n_list
     nltk.data.path.insert(0, os.path.join(src, "nltk"))
@@ -167,16 +190,16 @@ def build(src, n_en=15000, n_es=15000, seed=0):
         good = [t for t in v["en"] if t.replace(" ", "").isalpha() and len(t) < 30]
         if good and w in es_rank and w.isalpha() and good[0].lower() != w:
             es2en[w] = good[0]
-    for w in sorted(en2es, key=lambda w: en_rank[w])[:12000]:
+    for w in sorted(en2es, key=lambda w: en_rank[w])[:n_tr]:
         add("english to spanish", EN2ES, w, en2es[w], f"e2s:{w}", spanish=False, n_train=2, test=rng.random() < 0.08)
-    for w in sorted(es2en, key=lambda w: es_rank[w])[:12000]:
+    for w in sorted(es2en, key=lambda w: es_rank[w])[:n_tr]:
         add("spanish to english", ES2EN, w, es2en[w], f"s2e:{w}", spanish=True, n_train=2, test=rng.random() < 0.08)
 
     # Spelling common words, so it learns which letters are inside its tokens.
-    for w in [w for w in en_top if w.isascii() and len(w) >= 3][:3000]:
+    for w in [w for w in en_top if w.isascii() and len(w) >= 3][:SIZE["n_spell_en"]]:
         add("spelling (en)", ["How do you spell {w}?", "Spell {w}.", "Spell the word {w}.", "What letters are in {w}?"],
             w, "-".join(w), f"spell:{w}", n_train=2, test=rng.random() < 0.05)
-    for w in [w for w in es_rank if w.isalpha() and len(w) >= 3][:1500]:
+    for w in [w for w in es_rank if w.isalpha() and len(w) >= 3][:SIZE["n_spell_es"]]:
         add("spelling (es)", ["¿Cómo se deletrea {w}?", "Deletrea {w}.", "Deletrea la palabra {w}.", "¿Cómo se escribe {w} letra por letra?"],
             w, "-".join(w), f"deletrea:{w}", spanish=True, n_train=2, test=rng.random() < 0.05)
 
@@ -252,16 +275,16 @@ def build(src, n_en=15000, n_es=15000, seed=0):
     chat = [
         (["Hi", "Hello", "Hey", "Hi there", "Good morning", "Good evening", "Yo"], "Hey! Ask me what a word means, in English or Spanish."),
         (["Hola", "Buenos días", "Buenas tardes", "Buenas noches", "Qué tal"], "¡Hola! Pregúntame qué significa una palabra, en español o en inglés."),
-        (["How are you?", "How are you doing?", "How's it going?"], "Good. I'm 10,000,000 numbers doing my best."),
-        (["¿Cómo estás?", "¿Qué tal estás?", "¿Cómo te va?"], "Bien. Soy 10,000,000 de números haciendo lo mejor que pueden."),
+        (["How are you?", "How are you doing?", "How's it going?"], f"Good. I'm {says} numbers doing my best."),
+        (["¿Cómo estás?", "¿Qué tal estás?", "¿Cómo te va?"], f"Bien. Soy {says} de números haciendo lo mejor que pueden."),
         (["What is your name?", "What's your name?", "Who are you?", "What are you?"],
-         "I'm Bit, a tiny AI with 10,000,000 parameters."),
+         f"I'm Bit, a {'small' if PARAMS >= 100_000_000 else 'tiny'} AI with {says} parameters."),
         (["¿Cómo te llamas?", "¿Quién eres?", "¿Qué eres?", "¿Cuál es tu nombre?"],
-         "Soy Bit, una IA pequeña con 10,000,000 de parámetros."),
+         f"Soy Bit, una IA pequeña con {says} de parámetros."),
         (["Who made you?", "Who built you?", "Who created you?", "Who trained you?"], "Larpbase and Nyx made me."),
         (["¿Quién te hizo?", "¿Quién te creó?", "¿Quién te entrenó?"], "Me hicieron Larpbase y Nyx."),
-        (["How many parameters do you have?", "How big are you?", "What size are you?"], "Exactly 10,000,000."),
-        (["¿Cuántos parámetros tienes?", "¿Qué tan grande eres?"], "Exactamente 10,000,000."),
+        (["How many parameters do you have?", "How big are you?", "What size are you?"], f"Exactly {says}."),
+        (["¿Cuántos parámetros tienes?", "¿Qué tan grande eres?"], f"Exactamente {says}."),
         (["What can you do?", "What do you know?", "Help", "What can I ask you?"],
          "I can tell you what words mean in English and Spanish, translate words, do simple maths, spell, and answer simple questions."),
         (["¿Qué sabes hacer?", "¿Qué puedes hacer?", "Ayuda", "¿Qué te puedo preguntar?"],
@@ -286,7 +309,7 @@ def build(src, n_en=15000, n_es=15000, seed=0):
     sys.path.insert(0, HERE)
     import tiny_qa as tq
     tq.use_size("1m")
-    tq.SIZE["says"] = "10,000,000"
+    tq.SIZE["says"] = says
     old = tq.build_dataset(seed, extended=True)
     keep = {"comparing": 4000, "addition": 3000, "subtraction": 2000}
     old_tr, old_te = tq.split(old, seed)
@@ -344,6 +367,7 @@ def cmd_data(args):
     os.makedirs(OUT, exist_ok=True)
     t0 = time.time()
     train, test, clashes = build(args.src, seed=args.seed)
+    os.makedirs(OUT, exist_ok=True)
     by = {}
     for _, _, c in train:
         by.setdefault(c, [0, 0])[0] += 1
@@ -541,7 +565,7 @@ def cmd_train(args):
         start = state["step"]
         rng.setstate(state["rng"])
         print(f"resumed at step {start}")
-    warm = 150
+    warm = SIZE["warm"]
 
     def lr_at(s):
         if s < warm:
@@ -671,8 +695,8 @@ def cmd_gguf(args):
     merges = [m if isinstance(m, str) else " ".join(m) for m in spec["model"]["merges"]]
 
     w = gguf.GGUFWriter(args.out, "llama")
-    w.add_name("Bit 10M")
-    w.add_description("A 10,000,000-parameter English and Spanish word-meaning model.")
+    w.add_name(SIZE["name"])
+    w.add_description(f"A {SIZE['says']}-parameter English and Spanish word-meaning model.")
     w.add_file_type(gguf.LlamaFileType.MOSTLY_F16)
     w.add_context_length(32768)   # rotary positions: no table to run past; prompts are one short question
     w.add_embedding_length(D)
@@ -717,17 +741,23 @@ def main():
     ap.add_argument("mode", choices=["data", "train", "eval", "chat", "gguf", "count"])
     ap.add_argument("--src", help="folder with the downloaded sources (data)")
     ap.add_argument("--work", default=os.path.join(HERE, "bit10m-work"), help="question files and checkpoints")
-    ap.add_argument("--steps", type=int, default=2400)
-    ap.add_argument("--batch", type=int, default=32)
-    ap.add_argument("--lr", type=float, default=1.5e-3)
+    ap.add_argument("--size", choices=sorted(SIZES), default="10m")
+    ap.add_argument("--steps", type=int, help="default depends on --size")
+    ap.add_argument("--batch", type=int, help="default depends on --size")
+    ap.add_argument("--lr", type=float, help="default depends on --size")
     ap.add_argument("--save-every", type=int, default=300)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--per-topic", type=int, default=100)
     ap.add_argument("--threads", type=int, default=4)
-    ap.add_argument("--out", default=os.path.join(HERE, "bit-10m.gguf"))
+    ap.add_argument("--out", help="GGUF path (default bit-10m.gguf or bit-100m.gguf)")
     ap.add_argument("--gguf-py", default=os.path.join(HERE, "..", "third_party", "llama.cpp", "gguf-py"))
     args = ap.parse_args()
+    use_size(args.size)
+    for k in ("steps", "batch", "lr"):
+        if getattr(args, k) is None:
+            setattr(args, k, SIZE[k])
+    args.out = args.out or os.path.join(HERE, SIZE["gguf"])
     os.makedirs(args.work, exist_ok=True)
     {"data": cmd_data, "train": cmd_train, "eval": cmd_eval, "chat": cmd_chat, "gguf": cmd_gguf,
      "count": cmd_count}[args.mode](args)
