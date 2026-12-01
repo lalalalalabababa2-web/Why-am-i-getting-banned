@@ -1,7 +1,8 @@
 # Bit: tiny AIs for simple questions
 
-Two tiny transformers (the same design as the big chat models, shrunk way down), trained from
-scratch to answer simple questions, each with an exact parameter count.
+Small transformers (the same design as the big chat models, shrunk way down), trained from
+scratch to answer simple questions, each with an exact parameter count: 100K and 1M below, and
+**Bit 10M**, which says what words mean in English and Spanish, in its own section further down.
 
 | | Bit 100K | Bit 1M |
 |---|---|---|
@@ -159,3 +160,70 @@ They only know what is in their training sets. Ask something outside that and th
 answer, confidently and usually wrong, because they have no way to know what they don't know.
 The "% sure" stamp on the web page is the lowest probability Bit gave any letter of its answer;
 low numbers are a decent hint it is guessing.
+
+## Bit 10M: what words mean, in English and Spanish
+
+Exactly **10,000,000 parameters**. Ask it what a word means in English or Spanish, how to say a
+word in the other language, simple maths in either, spelling, and everything Bit 1M knows.
+
+
+
+20 MB. Paste the link in the app's Models screen. Temperature 0 gives its best answer; compact
+conversation memory works with it.
+
+| | |
+|---|---|
+| Design | Llama-style: RMSNorm, rotary positions, SwiGLU, tied embeddings. 7 layers, 320 wide, five 64-wide heads, 672-wide SwiGLU |
+| Tokenizer | its own byte-level BPE, 8,163 tokens, every digit a token of its own (llama.cpp pre-tokenizer ) |
+| Training data | 174,392 questions, 39 topics: WordNet definitions for 15,000 English words, Spanish Wiktionary definitions (in Spanish) for 15,000 Spanish words, 12,000 translations each way (MUSE and Wiktionary), Spanish maths and numbers, 3,000 made-up words it should not know, spelling, and Bit 1M's topics |
+| Training | 2,400 steps of 32 × 256 tokens, bf16 on 4 CPU cores (Intel AMX), 53 minutes; each question attends only to itself |
+| Code |  (data, train, eval, chat, gguf, count),  |
+
+**Held-out results** (questions it never saw; 830 of 1249 = 66.5% exactly right overall):
+
+| Topic | Right |
+|---|---:|
+| English meanings (asked in a new way) | 74% |
+| Spanish meanings (asked in a new way) | 94% |
+| English → Spanish | 48% |
+| Spanish → English | 66% |
+| Made-up words → "I don't know" | 98% |
+| Spelling English words it never saw | 86% |
+| Spelling Spanish words it never saw | 76% |
+| Spanish maths | 82% |
+| Spanish number words | 56% |
+| Adding | 56% |
+| Taking away | 50% |
+| Times tables | 60% |
+| Odd or even | 82% |
+| English number words | 62% |
+| Roman numerals | 56% |
+| Capitals | 86% |
+| Opposites | 94% |
+| Continents | 76% |
+| Past tense of verbs it never saw | 2% |
+
+v1 of this model scored 47.1%: its tokenizer joined digits, so "47" was one token and it could
+not work sums out. v2 splits every digit; odd/even went from 40% to 82%, roman numerals from 2%
+to 56%.
+
+**Against public models**, on 191 held-out questions with one right answer (translations both
+ways, maths in both languages, capitals, opposites) that none of them trained on, scored leniently
+(the right word or number anywhere in the first line, ignoring case and accents):
+
+| Model | Parameters | Right |
+|---|---:|---:|
+| **Bit 10M** | 10,000,000 | **67.5%** |
+| SmolLM2-135M-Instruct | 134,515,008 | 28.3% |
+| TinyStories-8M | 19,702,528 | 1.0% |
+
+Fair warning on what that shows: the questions are the kinds Bit was trained for, and SmolLM2 is
+a general model that knows far more about the world and writes far better. Bit is a specialist
+that beats a 13× bigger generalist at its speciality. TinyStories-8M, the best-known model of
+its size class, writes children's stories and cannot answer questions at all.
+
+Checked in the app's own  (llama.cpp b11700): it loads as  and gives the
+Python model's exact answer on 100 of 100 held-out questions.
+
+Weak spots: some translations ( comes out wrong), and past tenses of verbs it never saw
+(it memorised the ones it trained on instead of learning "add -ed").
