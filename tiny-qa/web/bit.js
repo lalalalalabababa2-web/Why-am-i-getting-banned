@@ -1,29 +1,35 @@
-// Bit: runs the 100,000-parameter transformer from tiny_qa.py in plain JavaScript.
+// Bit: runs the transformers from tiny_qa.py in plain JavaScript, either size.
 // Works in a browser (window.Bit) and in Node (module.exports) for testing.
 (function (root) {
   const CHARS = "\n |abcdefghijklmnopqrstuvwxyz0123456789'.,!?+-*=";
-  const V = 48, D = 48, L = 4, H = 136, HEADS = 4, HD = D / HEADS, CTX = 130, MAX_Q = 64, MAX_A = 64;
+  const V = 48;
+  // Same numbers as SIZES in tiny_qa.py.
+  const SIZES = {
+    '100k': { params: 100000, D: 48, L: 4, H: 136, HEADS: 4, CTX: 130, MAX_Q: 64, MAX_A: 64, untied: false },
+    '1m': { params: 1000000, D: 96, L: 8, H: 428, HEADS: 3, CTX: 291, MAX_Q: 128, MAX_A: 160, untied: true },
+  };
   const STOI = Object.create(null);
   for (let i = 0; i < V; i++) STOI[CHARS[i]] = i;
 
   // Same clean-up as clean() in tiny_qa.py.
-  function clean(q) {
+  function clean(q, maxQ = 64) {
     q = String(q).toLowerCase().replace(/’/g, "'").replace(/×/g, '*');
     q = Array.from(q, c => (c in STOI && c !== '|' && c !== '\n') ? c : ' ').join('');
     q = q.replace(/(\d)\s*([+\-*x=])\s*(?=\d)/g, '$1 $2 ');
     q = q.trim().split(/\s+/).join(' ');
     q = q.replace(/[\s?.!=]+$/, '');
-    return q.slice(0, MAX_Q);
+    return q.slice(0, maxQ);
   }
 
   // Same order as export() in tiny_qa.py. Linear weights are [out][in], row-major.
-  function unpack(buf) {
+  function unpack(buf, C) {
     const f = new Float32Array(buf);
-    if (f.length !== 100000) throw new Error('expected 100,000 weights, got ' + f.length);
+    if (f.length !== C.params) throw new Error('expected ' + C.params + ' weights, got ' + f.length);
+    const { D, H } = C;
     let o = 0;
     const take = n => { const a = f.subarray(o, o + n); o += n; return a; };
-    const w = { tok: take(V * D), pos: take(CTX * D), blocks: [] };
-    for (let l = 0; l < L; l++) {
+    const w = { tok: take(V * D), pos: take(C.CTX * D), blocks: [] };
+    for (let l = 0; l < C.L; l++) {
       w.blocks.push({
         ln1w: take(D), ln1b: take(D), qkvW: take(3 * D * D), qkvB: take(3 * D),
         projW: take(D * D), projB: take(D), ln2w: take(D), ln2b: take(D),
@@ -31,34 +37,37 @@
       });
     }
     w.lnfw = take(D); w.lnfb = take(D);
+    w.head = C.untied ? take(V * D) : w.tok;   // the 100k model reuses its letter table as output
     return w;
-  }
-
-  function layerNorm(x, g, b) {
-    let m = 0, v = 0;
-    for (let i = 0; i < D; i++) m += x[i];
-    m /= D;
-    for (let i = 0; i < D; i++) v += (x[i] - m) ** 2;
-    const s = 1 / Math.sqrt(v / D + 1e-5), y = new Float64Array(D);
-    for (let i = 0; i < D; i++) y[i] = (x[i] - m) * s * g[i] + b[i];
-    return y;
-  }
-
-  function linear(x, W, B, nin, nout) {
-    const y = new Float64Array(nout);
-    for (let o = 0; o < nout; o++) {
-      let s = B[o];
-      const r = o * nin;
-      for (let i = 0; i < nin; i++) s += W[r + i] * x[i];
-      y[o] = s;
-    }
-    return y;
   }
 
   const gelu = x => 0.5 * x * (1 + Math.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
 
-  function create(buf) {
-    const w = unpack(buf);
+  function create(buf, size = '100k') {
+    const C = SIZES[size];
+    const { D, L, H, HEADS, CTX, MAX_Q, MAX_A } = C, HD = D / HEADS;
+    const w = unpack(buf, C);
+
+    function layerNorm(x, g, b) {
+      let m = 0, v = 0;
+      for (let i = 0; i < D; i++) m += x[i];
+      m /= D;
+      for (let i = 0; i < D; i++) v += (x[i] - m) ** 2;
+      const s = 1 / Math.sqrt(v / D + 1e-5), y = new Float64Array(D);
+      for (let i = 0; i < D; i++) y[i] = (x[i] - m) * s * g[i] + b[i];
+      return y;
+    }
+
+    function linear(x, W, B, nin, nout) {
+      const y = new Float64Array(nout);
+      for (let o = 0; o < nout; o++) {
+        let s = B ? B[o] : 0;
+        const r = o * nin;
+        for (let i = 0; i < nin; i++) s += W[r + i] * x[i];
+        y[o] = s;
+      }
+      return y;
+    }
 
     // Feed one character at position t, keeping each layer's keys and values for later ones.
     function feed(cache, id, t) {
@@ -99,15 +108,9 @@
     }
 
     function probs(x) {
-      const h = layerNorm(x, w.lnfw, w.lnfb), lg = new Float64Array(V);
-      let mx = -Infinity;
-      for (let v = 0; v < V; v++) {
-        let s = 0;
-        for (let i = 0; i < D; i++) s += h[i] * w.tok[v * D + i];
-        lg[v] = s;
-        if (s > mx) mx = s;
-      }
-      let z = 0;
+      const lg = linear(layerNorm(x, w.lnfw, w.lnfb), w.head, null, D, V);
+      let mx = -Infinity, z = 0;
+      for (let v = 0; v < V; v++) if (lg[v] > mx) mx = lg[v];
       for (let v = 0; v < V; v++) { lg[v] = Math.exp(lg[v] - mx); z += lg[v]; }
       for (let v = 0; v < V; v++) lg[v] /= z;
       return lg;
@@ -115,7 +118,7 @@
 
     // Greedy answer, plus how sure it was of each character and what its neurons did.
     function answer(question) {
-      const q = clean(question);
+      const q = clean(question, MAX_Q);
       const cache = Array.from({ length: L }, () => ({ k: [], v: [] }));
       const ids = Array.from(q + '|', c => STOI[c]);
       let out = null, t = 0;
@@ -135,10 +138,10 @@
       return { question: q, text, sure, confidence: sure.length ? Math.min(...sure) : 0, trace };
     }
 
-    return { answer, clean };
+    return { answer, clean: q => clean(q, MAX_Q), config: C };
   }
 
-  const api = { create, clean, CHARS };
+  const api = { create, clean, CHARS, SIZES };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Bit = api;
 })(typeof window !== 'undefined' ? window : globalThis);

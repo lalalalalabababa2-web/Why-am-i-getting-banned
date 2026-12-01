@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """
-Bit: a tiny AI with exactly 100,000 parameters that answers simple questions.
+Bit: tiny AIs that answer simple questions, in two sizes with exact parameter counts.
 
-A character-level transformer (GPT-style, 4 layers, 48 wide) trained from scratch on
-generated questions: arithmetic, comparisons, counting, capitals, colours, animals,
-opposites, plurals, simple facts and some small talk. It reads your question one
-character at a time and writes the answer one character at a time.
+    100k   4 layers, 48 wide, 130-character context: exactly 100,000 parameters
+    1m     8 layers, 96 wide, 291-character context: exactly 1,000,000 parameters,
+           trained on a bigger set (spelling, number words, roman numerals, past tenses,
+           continents, more capitals, animal kinds and food, money, planets)
+
+Character-level transformers (GPT-style) trained from scratch on generated questions. They
+read your question one character at a time and write the answer one character at a time.
 
 Python 3.9+, PyTorch, NumPy.
 
-    python3 tiny_qa.py train       build the dataset, train, test, export web/brain.bin
-    python3 tiny_qa.py chat        ask it questions in the terminal
-    python3 tiny_qa.py count       list all 100,000 parameters
-    python3 tiny_qa.py gguf        write bit-100k.gguf for llama.cpp / the Offline AI app
+    python3 tiny_qa.py train --size 1m   build the dataset, train, test, export web/brain-1m.bin
+    python3 tiny_qa.py chat  --size 1m   ask it questions in the terminal
+    python3 tiny_qa.py count --size 1m   list all 1,000,000 parameters
+    python3 tiny_qa.py gguf  --size 1m   write bit-1m.gguf for llama.cpp / the Offline AI app
+
+--size defaults to 100k.
 """
 
 import argparse
@@ -38,9 +43,31 @@ CHARS = "\n |abcdefghijklmnopqrstuvwxyz0123456789'.,!?+-*="
 assert len(CHARS) == 48
 STOI = {c: i for i, c in enumerate(CHARS)}
 SEP, END = "|", "\n"
-CTX = 130          # characters of context
-MAX_Q = 64         # longest question it reads
-MAX_A = 64         # longest answer it writes (64 + 1 + 64 + 1 = 130)
+V = len(CHARS)
+
+# Every size-dependent setting. use_size() copies one into the module globals below, which the
+# classes and functions read when they run.
+SIZES = {
+    "100k": dict(params=100_000, D=48, L=4, H=136, HEADS=4, CTX=130, MAX_Q=64, MAX_A=64, untied=False,
+                 extended=False, steps=9_000, batch=192, lr=3e-3, eval_limit=None,
+                 ckpt="bit.pt", web="brain.bin", gguf="bit-100k.gguf", tests="test_questions.json",
+                 name="Bit 100K", says="100,000"),
+    "1m": dict(params=1_000_000, D=96, L=8, H=428, HEADS=3, CTX=291, MAX_Q=128, MAX_A=160, untied=True,
+               extended=True, steps=5_000, batch=160, lr=1.5e-3, eval_limit=300,
+               ckpt="bit-1m.pt", web="brain-1m.bin", gguf="bit-1m.gguf", tests="test_questions-1m.json",
+               name="Bit 1M", says="1,000,000"),
+}
+
+
+def use_size(name):
+    global SIZE, CTX, MAX_Q, MAX_A, D, L, H, HEADS, UNTIED
+    SIZE = dict(SIZES[name], size=name)
+    CTX, MAX_Q, MAX_A = SIZE["CTX"], SIZE["MAX_Q"], SIZE["MAX_A"]   # context, longest question, answer
+    D, L, H, HEADS, UNTIED = SIZE["D"], SIZE["L"], SIZE["H"], SIZE["HEADS"], SIZE["untied"]
+    assert MAX_Q + 1 + MAX_A + 1 <= CTX
+
+
+use_size("100k")
 
 
 def clean(q):
@@ -68,7 +95,7 @@ def article_variants(phrase):
     return [phrase]
 
 
-def build_dataset(seed=0):
+def build_dataset(seed=0, extended=False):
     rng = random.Random(seed)
     data = {}          # category -> list of (question, answer, group)
 
@@ -83,8 +110,9 @@ def build_dataset(seed=0):
              "subtract {b} from {a}"]
     mul_t = ["what is {a} times {b}", "what's {a} * {b}", "{a} x {b}", "{a} times {b}",
              "multiply {a} by {b}", "what is {a} x {b}"]
-    for a in range(21):
-        for b in range(21):
+    amax = 31 if extended else 21
+    for a in range(amax):
+        for b in range(amax):
             for t in add_t:
                 add("addition", t.format(a=a, b=b), str(a + b), f"add{a},{b}")
             if b <= a:
@@ -94,10 +122,11 @@ def build_dataset(seed=0):
                 for t in mul_t:
                     add("multiplication", t.format(a=a, b=b), str(a * b), f"mul{a},{b}")
 
-    for a in range(51):
-        for b in range(51):
-            if a == b:
-                continue
+    pairs = [(a, b) for a in range(51) for b in range(51) if a != b]
+    if extended:
+        big = [(a, b) for a in range(101) for b in range(101) if a != b and max(a, b) > 50]
+        pairs += rng.sample(big, 2500)
+    for a, b in pairs:
             g = f"cmp{a},{b}"
             add("comparing", f"which is bigger {a} or {b}", str(max(a, b)), g)
             add("comparing", f"which is smaller {a} or {b}", str(min(a, b)), g)
@@ -105,13 +134,14 @@ def build_dataset(seed=0):
             add("comparing", f"is {a} bigger than {b}", "yes" if a > b else "no", g)
             add("comparing", f"is {a} less than {b}", "yes" if a < b else "no", g)
 
-    for n in range(101):
+    nmax = 201 if extended else 101
+    for n in range(nmax):
         g = f"num{n}"
         for t in ("is {n} even", "is {n} an even number"):
             add("even and odd", t.format(n=n), "yes" if n % 2 == 0 else "no", g)
         for t in ("is {n} odd", "is {n} an odd number"):
             add("even and odd", t.format(n=n), "yes" if n % 2 else "no", g)
-        if n < 100:
+        if n < nmax - 1:
             for t in ("what comes after {n}", "what number comes after {n}", "{n} plus one"):
                 add("counting", t.format(n=n), str(n + 1), g)
         if n > 0:
@@ -380,16 +410,17 @@ def build_dataset(seed=0):
         (["hi", "hello", "hey", "yo", "sup", "hiya", "hello there", "hey there", "good morning",
           "good evening"], "hey! ask me something simple."),
         (["how are you", "how are you doing", "how's it going", "you good", "how are you today",
-          "how do you feel"], "good. i'm 100,000 numbers doing my best."),
+          "how do you feel"], f"good. i'm {SIZE['says']} numbers doing my best."),
         (["what is your name", "what's your name", "who are you", "what are you", "what should i call you",
-          "do you have a name", "tell me your name"], "i'm bit, a tiny ai with 100,000 parameters."),
+          "do you have a name", "tell me your name"], f"i'm bit, a tiny ai with {SIZE['says']} parameters."),
         (["who made you", "who built you", "who created you", "who trained you", "who is your creator"],
          "larpbase and nyx made me."),
         (["how many parameters do you have", "how big are you", "how many parameters",
-          "what size are you", "how many numbers are you"], "exactly 100,000."),
+          "what size are you", "how many numbers are you"], f"exactly {SIZE['says']}."),
         (["how smart are you", "are you smart", "are you clever"], "smart enough for simple questions."),
         (["what can you do", "what do you know", "what can i ask you", "help", "what can you answer"],
-         "math, colors, capitals, opposites, animals and simple facts."),
+         "math, spelling, colors, capitals, animals, words and simple facts." if extended
+         else "math, colors, capitals, opposites, animals and simple facts."),
         (["thank you", "thanks", "ty", "thanks a lot", "thank you so much", "cool thanks"], "you're welcome!"),
         (["bye", "goodbye", "see you", "see you later", "good night", "gotta go"], "bye! come back soon."),
         (["are you a robot", "are you real", "are you human", "are you alive", "are you a person"],
@@ -408,8 +439,8 @@ def build_dataset(seed=0):
         (["what's the weather", "what is the weather like", "is it raining"], "i can't see outside."),
         (["what time is it", "what's the time", "what day is it", "what is today's date"],
          "i don't have a clock."),
-        (["i love you", "love you"], "aw. i'm only 100,000 numbers but thanks."),
-        (["you're dumb", "you are stupid", "you suck"], "i'm only 100,000 parameters. be nice."),
+        (["i love you", "love you"], f"aw. i'm only {SIZE['says']} numbers but thanks."),
+        (["you're dumb", "you are stupid", "you suck"], f"i'm only {SIZE['says']} parameters. be nice."),
         (["can you learn", "do you learn"], "only while i'm being trained."),
         (["what is 1 + 1 in binary"], "10"),
     ]
@@ -417,17 +448,235 @@ def build_dataset(seed=0):
         for q in qs:
             add("small talk", q, a, f"chat:{qs[0]}")
 
+    if extended:
+        add_extended(add, facts, rng)
+
     for cat, items in data.items():
         for q, a, _ in items:
             assert len(q) <= MAX_Q and len(a) <= MAX_A, (q, a)
+            assert all(c in STOI for c in q + a), (q, a)
     return data
+
+
+ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+        "sixteen seventeen eighteen nineteen").split()
+TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+
+def in_words(n):
+    if n < 20:
+        return ONES[n]
+    if n < 100:
+        return TENS[n // 10] + ("" if n % 10 == 0 else " " + ONES[n % 10])
+    return "one hundred"
+
+
+def roman(n):
+    out = ""
+    for v, r in ((100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")):
+        while n >= v:
+            out += r
+            n -= v
+    return out
+
+
+def add_extended(add, facts, rng):
+    """The 1m model's extra topics."""
+    for n in range(101):
+        g, w = f"word{n}", in_words(n)
+        for t in ("how do you write {n} in words", "write {n} in words", "{n} in words", "say {n} in words"):
+            add("number words", t.format(n=n), w, g)
+        for t in ("what number is {w}", "{w} as a number", "write {w} as a number", "{w} in numbers"):
+            add("number words", t.format(w=w), str(n), g)
+    for n in range(1, 101):
+        for t in ("what is {n} in roman numerals", "{n} in roman numerals", "write {n} as a roman numeral",
+                  "how do you write {n} in roman numerals"):
+            add("roman numerals", t.format(n=n), roman(n), f"roman{n}")
+
+    words = set("""
+        apple banana orange grape lemon cherry melon peach pear plum mango kiwi berry carrot potato tomato onion
+        bread cheese butter milk water juice cake pizza pasta rice soup salad cookie candy sugar salt honey egg
+        cat dog cow pig horse sheep goat duck chicken mouse rabbit lion tiger bear wolf fox deer zebra giraffe
+        monkey elephant whale shark dolphin snake frog turtle eagle owl parrot penguin spider bee ant butterfly
+        house home school book pencil paper table chair door window floor wall roof garden tree flower grass leaf
+        river ocean sea lake beach sand rock stone mountain hill forest island cloud rain snow wind storm sun moon
+        star planet earth fire light dark night day morning evening summer winter spring autumn week month year
+        red blue green yellow purple pink black white brown gray silver gold happy sad angry funny quiet loud
+        big small tall short long fast slow hot cold warm cool new old young good bad nice kind brave clever
+        mother father sister brother baby friend teacher doctor family people child king queen prince princess
+        run walk jump swim fly sing dance play read write draw paint cook clean sleep dream laugh smile think
+        car bus train plane boat bike truck rocket road bridge city town village street park shop market
+        music song game ball kite doll robot computer phone camera clock watch money ticket letter gift party
+        head hand foot finger nose mouth ear eye hair heart tooth arm leg knee shoulder face back neck
+        monday friday sunday january march july october december number answer question word story picture
+        apple dinosaur dragon castle pirate treasure jungle desert volcano rainbow thunder lightning
+        bottle basket blanket pillow pocket button jacket shirt shoes socks glove scarf hat dress
+        chocolate sandwich popcorn pancake noodle burger cereal yogurt pepper garlic cabbage pumpkin
+        guitar piano drum violin trumpet flute circle square triangle heart diamond oval
+        """.split())
+    for w in sorted(words):
+        g = f"spell {w}"
+        for t in ("spell {w}", "how do you spell {w}", "what is the spelling of {w}"):
+            add("spelling", t.format(w=w), "-".join(w), g)
+        for t in ("what is the first letter of {w}", "what letter does {w} start with"):
+            add("spelling", t.format(w=w), w[0], g)
+        for t in ("what is the last letter of {w}", "what letter does {w} end with"):
+            add("spelling", t.format(w=w), w[-1], g)
+        for t in ("how many letters are in {w}", "how many letters does {w} have"):
+            add("spelling", t.format(w=w), str(len(w)), g)
+
+    verbs = """walk walked jump jumped play played talk talked look looked cook cooked clean cleaned open opened
+        help helped call called kick kicked paint painted laugh laughed climb climbed watch watched wash washed
+        push pushed pull pulled want wanted need needed start started finish finished rain rained listen listened
+        answer answered ask asked work worked visit visited smile smiled dance danced bake baked love loved
+        like liked close closed move moved live lived hope hoped use used stop stopped plan planned drop dropped
+        hug hugged clap clapped cry cried try tried carry carried study studied hurry hurried stay stayed
+        enjoy enjoyed jog jogged shop shopped fix fixed mix mixed kiss kissed miss missed point pointed
+        go went run ran eat ate see saw swim swam sing sang drink drank write wrote ride rode drive drove
+        take took give gave make made come came get got have had do did say said think thought bring brought
+        buy bought catch caught teach taught fly flew know knew grow grew throw threw draw drew fall fell
+        feel felt sleep slept keep kept leave left meet met sit sat stand stood win won lose lost find found
+        tell told sell sold put put cut cut hit hit begin began break broke speak spoke wake woke wear wore
+        choose chose forget forgot hide hid bite bit build built send sent spend spent hold held hear heard
+        pay paid become became""".split()
+    for v, past in zip(verbs[::2], verbs[1::2]):
+        for t in ("what is the past tense of {v}", "past tense of {v}", "what's the past tense of {v}",
+                  "yesterday i did what? {v}"):
+            add("past tense", t.format(v=v), past, f"past {v}")
+    add("past tense", "what is the past tense of be", "was", "past be")
+
+    facts("capitals", ["what is the capital of {x}", "what's the capital of {x}", "capital of {x}",
+                       "{x} capital", "what city is the capital of {x}", "tell me the capital of {x}"], [
+        ("afghanistan", "kabul"), ("albania", "tirana"), ("algeria", "algiers"), ("bangladesh", "dhaka"),
+        ("bulgaria", "sofia"), ("cambodia", "phnom penh"), ("croatia", "zagreb"), ("ecuador", "quito"),
+        ("estonia", "tallinn"), ("fiji", "suva"), ("iceland", "reykjavik"), ("jordan", "amman"),
+        ("kazakhstan", "astana"), ("latvia", "riga"), ("lebanon", "beirut"), ("libya", "tripoli"),
+        ("lithuania", "vilnius"), ("malaysia", "kuala lumpur"), ("malta", "valletta"),
+        ("mongolia", "ulaanbaatar"), ("nepal", "kathmandu"), ("panama", "panama city"),
+        ("paraguay", "asuncion"), ("qatar", "doha"), ("romania", "bucharest"), ("senegal", "dakar"),
+        ("serbia", "belgrade"), ("singapore", "singapore"), ("slovakia", "bratislava"),
+        ("slovenia", "ljubljana"), ("somalia", "mogadishu"), ("sudan", "khartoum"), ("syria", "damascus"),
+        ("tanzania", "dodoma"), ("tunisia", "tunis"), ("uganda", "kampala"), ("uruguay", "montevideo"),
+        ("venezuela", "caracas"), ("zambia", "lusaka"), ("zimbabwe", "harare"), ("costa rica", "san jose"),
+        ("honduras", "tegucigalpa"), ("guatemala", "guatemala city"), ("haiti", "port au prince"),
+        ("cyprus", "nicosia"), ("belarus", "minsk"), ("armenia", "yerevan"), ("azerbaijan", "baku"),
+        ("uzbekistan", "tashkent"), ("laos", "vientiane"), ("north macedonia", "skopje"),
+        ("montenegro", "podgorica"), ("moldova", "chisinau"), ("rwanda", "kigali"), ("cameroon", "yaounde"),
+        ("angola", "luanda"), ("madagascar", "antananarivo"), ("mozambique", "maputo"),
+        ("namibia", "windhoek"), ("botswana", "gaborone"), ("the uae", "abu dhabi"), ("oman", "muscat"),
+        ("kuwait", "kuwait city"), ("bahrain", "manama"), ("nicaragua", "managua"),
+        ("el salvador", "san salvador"), ("belize", "belmopan"), ("the bahamas", "nassau"),
+        ("samoa", "apia"), ("bhutan", "thimphu"), ("luxembourg", "luxembourg"), ("taiwan", "taipei"),
+    ])
+    continents = {
+        "europe": "france germany italy spain england portugal greece sweden norway denmark finland poland "
+                  "belgium austria switzerland ukraine ireland scotland wales hungary romania bulgaria "
+                  "croatia serbia iceland",
+        "asia": "japan china india thailand vietnam indonesia pakistan iran iraq nepal bangladesh malaysia "
+                "singapore mongolia afghanistan",
+        "africa": "egypt kenya nigeria morocco ghana ethiopia algeria tanzania uganda senegal zimbabwe "
+                  "madagascar somalia",
+        "north america": "canada mexico cuba jamaica panama guatemala haiti",
+        "south america": "brazil argentina peru chile colombia venezuela ecuador uruguay paraguay bolivia",
+        "oceania": "australia fiji samoa",
+    }
+    table = [(c, cont) for cont, cs in continents.items() for c in cs.split()]
+    table += [("the netherlands", "europe"), ("the czech republic", "europe"), ("south korea", "asia"),
+              ("north korea", "asia"), ("the philippines", "asia"), ("saudi arabia", "asia"),
+              ("south africa", "africa"), ("the usa", "north america"), ("america", "north america"),
+              ("costa rica", "north america"), ("new zealand", "oceania"),
+              ("russia", "europe and asia"), ("turkey", "europe and asia")]
+    facts("continents", ["what continent is {x} in", "which continent is {x} on", "{x} is on which continent",
+                         "what continent is {x} on", "where is {x}"], table)
+
+    kinds = {
+        "a mammal": "dog cat cow horse pig sheep lion tiger elephant whale dolphin bat bear monkey mouse rabbit "
+                    "kangaroo giraffe zebra goat deer wolf fox",
+        "a bird": "eagle owl penguin parrot chicken duck crow ostrich flamingo swan pigeon",
+        "a fish": "shark salmon goldfish tuna",
+        "a reptile": "snake lizard crocodile turtle alligator",
+        "an amphibian": "frog toad salamander",
+        "an insect": "ant bee butterfly fly mosquito ladybug beetle",
+    }
+    animals = [(x, k) for k, xs in kinds.items() for x in xs.split()] + [("spider", "an arachnid")]
+    for x, k in animals:
+        art = "an" if x[0] in "aeiou" else "a"
+        g = f"kind {x}"
+        for t in ("what kind of animal is {a} {x}", "what type of animal is {a} {x}", "{a} {x} is what kind of animal"):
+            add("animal kinds", t.format(a=art, x=x), k, g)
+        for cls in ("a mammal", "a bird", "a fish", "a reptile", "an insect"):
+            add("animal kinds", f"is {art} {x} {cls}", "yes" if cls == k else "no", g)
+    facts("animal food", ["what does {x} eat", "what food does {x} eat", "what does {x} like to eat"], [
+        ("a lion", "meat"), ("a tiger", "meat"), ("a wolf", "meat"), ("a shark", "fish"), ("a horse", "grass and hay"),
+        ("a sheep", "grass"), ("a koala", "eucalyptus leaves"), ("a bee", "nectar"), ("a spider", "insects"),
+        ("a frog", "insects"), ("a penguin", "fish"), ("a cat", "meat and fish"), ("a dog", "meat"),
+        ("an owl", "mice"), ("an eagle", "fish and small animals"), ("a giraffe", "leaves"),
+        ("an elephant", "plants"), ("a squirrel", "nuts"), ("a bird", "seeds and worms"),
+        ("a caterpillar", "leaves"), ("a blue whale", "krill"), ("a goat", "grass"), ("a chicken", "seeds"),
+    ])
+    facts("money", ["what is the currency of {x}", "what money do they use in {x}", "what currency does {x} use"], [
+        ("japan", "yen"), ("the usa", "dollar"), ("america", "dollar"), ("the uk", "pound"), ("england", "pound"),
+        ("france", "euro"), ("germany", "euro"), ("italy", "euro"), ("spain", "euro"), ("india", "rupee"),
+        ("china", "yuan"), ("mexico", "peso"), ("russia", "ruble"), ("canada", "dollar"),
+        ("australia", "dollar"), ("brazil", "real"), ("south korea", "won"), ("switzerland", "franc"),
+    ])
+    planets = "mercury venus earth mars jupiter saturn uranus neptune".split()
+    ords = "first second third fourth fifth sixth seventh eighth".split()
+    for i, (pl, o) in enumerate(zip(planets, ords)):
+        for t in ("what is the {o} planet from the sun", "which planet is {o} from the sun", "{o} planet from the sun"):
+            add("planets", t.format(o=o), pl, f"planet {pl}")
+        if i < 7:
+            for t in ("what planet comes after {p}", "which planet is after {p}"):
+                add("planets", t.format(p=pl), planets[i + 1], f"planet {pl}")
+
+    more = [
+        (["what is the chemical symbol for gold", "symbol for gold"], "au"),
+        (["what is the chemical symbol for silver", "symbol for silver"], "ag"),
+        (["what is the chemical symbol for iron", "symbol for iron"], "fe"),
+        (["what is the chemical symbol for oxygen", "symbol for oxygen"], "o"),
+        (["what is the chemical symbol for sodium", "symbol for sodium"], "na"),
+        (["how fast is light", "what is the speed of light"], "about 300,000 km per second"),
+        (["how far away is the moon", "how far is the moon"], "about 384,000 km"),
+        (["what is the biggest bone in the body", "what is the longest bone"], "the femur"),
+        (["how many teeth do adults have", "how many teeth does an adult have"], "32"),
+        (["what is the largest organ", "what is the biggest organ in the body"], "the skin"),
+        (["what pumps blood around the body", "what pumps blood"], "the heart"),
+        (["what do you see with", "what do we use to see"], "eyes"),
+        (["what do you hear with", "what do we use to hear"], "ears"),
+        (["what do you smell with", "what do we use to smell"], "the nose"),
+        (["what do you taste with", "what do we use to taste"], "the tongue"),
+        (["who invented the telephone", "who made the first telephone"], "alexander graham bell"),
+        (["who invented the airplane", "who made the first airplane"], "the wright brothers"),
+        (["who wrote harry potter", "who is the author of harry potter"], "j.k. rowling"),
+        (["what is the tallest building", "what is the tallest building in the world"], "burj khalifa"),
+        (["what is the largest hot desert", "what is the biggest hot desert"], "the sahara"),
+        (["what planet is closest to earth", "which planet is nearest to earth"], "venus"),
+        (["how many moons does earth have", "how many moons does the earth have"], "1"),
+        (["what is the longest animal", "which animal is the longest"], "blue whale"),
+        (["what is the slowest animal", "which animal is the slowest"], "sloth"),
+        (["what is the fastest bird", "which bird is the fastest"], "peregrine falcon"),
+        (["what is the biggest bird", "which bird is the biggest"], "ostrich"),
+        (["what is the smallest bird", "which bird is the smallest"], "bee hummingbird"),
+        (["how many legs does a centipede have", "does a centipede have 100 legs"], "between 30 and 354"),
+        (["what is a group of lions called", "group of lions"], "a pride"),
+        (["what is a group of birds called", "group of birds"], "a flock"),
+        (["what is a group of bees called", "group of bees"], "a swarm"),
+    ]
+    for qs, a in more:
+        for q in qs:
+            add("facts", q, a, f"fact:{qs[0]}")
+    for q, a in [("can you spell", "yes. try me, ask me to spell elephant."), ("do you know roman numerals", "yes, up to 100."),
+                 ("are you bigger than the other bit", "yes, ten times bigger."),
+                 ("how many layers do you have", "8."), ("how much smarter are you", "ten times the parameters.")]:
+        add("small talk", q, a, f"chat:{q}")
 
 
 def split(data, seed=0, holdout=0.12):
     """Hold out whole groups for numeric categories, and single phrasings for fact categories."""
     rng = random.Random(seed)
     train, test = {}, {}
-    numeric = {"addition", "subtraction", "multiplication", "comparing", "even and odd", "counting"}
+    numeric = {"addition", "subtraction", "multiplication", "comparing", "even and odd", "counting",
+               "number words", "roman numerals", "spelling", "past tense"}
     for cat, items in data.items():
         if cat in numeric:
             groups = sorted({g for _, _, g in items})
@@ -458,11 +707,9 @@ def split(data, seed=0, holdout=0.12):
 
 
 # ---------------------------------------------------------------------------
-# The model: 4-layer character transformer, 48 wide, 4 heads, 130 context.
-# 100,000 parameters exactly.
+# The model: a character transformer. 100k: 4 layers, 48 wide, 4 heads, output layer shared with
+# the input letters. 1m: 8 layers, 96 wide, 3 heads, its own output layer.
 # ---------------------------------------------------------------------------
-
-V, D, L, H, HEADS = len(CHARS), 48, 4, 136, 4
 
 
 class Block(nn.Module):
@@ -491,6 +738,7 @@ class Bit(nn.Module):
         self.pos = nn.Embedding(CTX, D)
         self.blocks = nn.ModuleList(Block() for _ in range(L))
         self.ln_f = nn.LayerNorm(D)
+        self.head = nn.Linear(D, V, bias=False) if UNTIED else None
         self.apply(self._init)
 
     @staticmethod
@@ -504,7 +752,8 @@ class Bit(nn.Module):
         x = self.tok(idx) + self.pos(torch.arange(idx.shape[1], device=idx.device))
         for b in self.blocks:
             x = b(x)
-        return self.ln_f(x) @ self.tok.weight.T     # output layer shares the input embedding
+        x = self.ln_f(x)
+        return self.head(x) if self.head is not None else x @ self.tok.weight.T
 
     @torch.no_grad()
     def answer(self, question):
@@ -536,6 +785,8 @@ CATEGORY_WEIGHT = {
     "counting": 0.8, "days and months": 0.6, "letters": 0.5, "capitals": 1.0, "colours": 0.8,
     "animal sounds": 0.5, "legs and counts": 0.8, "opposites": 0.9, "plurals": 0.5, "baby animals": 0.5,
     "languages": 0.4, "facts": 1.0, "yes or no": 0.6, "small talk": 0.8,
+    "number words": 1.0, "roman numerals": 0.8, "spelling": 1.4, "past tense": 0.8, "continents": 0.8,
+    "animal kinds": 0.8, "animal food": 0.4, "money": 0.4, "planets": 0.4,
 }
 
 
@@ -581,7 +832,7 @@ def train(args):
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
     torch.set_num_threads(os.cpu_count() or 4)
-    data = build_dataset(args.seed)
+    data = build_dataset(args.seed, extended=SIZE["extended"])
     tr, te = split(data, args.seed)
     cats = sorted(tr)
     weights = [CATEGORY_WEIGHT[c] for c in cats]
@@ -589,7 +840,7 @@ def train(args):
           f"{sum(map(len, te.values())):,} held back for testing, {len(cats)} topics")
 
     model = Bit()
-    assert n_params(model) == 100_000, n_params(model)
+    assert n_params(model) == SIZE["params"], n_params(model)
     print(f"Model: {n_params(model):,} parameters")
     decay = [p for n, p in model.named_parameters() if p.dim() >= 2]
     no_decay = [p for n, p in model.named_parameters() if p.dim() < 2]
@@ -619,11 +870,15 @@ def train(args):
             print(f"  step {step:>6,}/{args.steps:,}  loss {run:.4f}  lr {lr_at(step):.5f}  "
                   f"{time.time() - t0:5.0f}s", flush=True)
 
-    torch.save(model.state_dict(), os.path.join(HERE, "bit.pt"))
+    torch.save(model.state_dict(), os.path.join(HERE, SIZE["ckpt"]))
     export(model)
-    print_report("Held-out questions it never saw", evaluate(model, te))
+    with open(os.path.join(HERE, SIZE["tests"]), "w") as f:
+        json.dump({c: v for c, v in te.items()}, f)
+    lim = SIZE["eval_limit"]
+    print_report("Held-out questions it never saw" + (f" (up to {lim} per topic)" if lim else ""),
+                 evaluate(model, te, limit=lim))
     print_report("Training questions (sample of 150 per topic)", evaluate(model, tr, limit=150))
-    with open(os.path.join(HERE, "test_questions.json"), "w") as f:
+    with open(os.path.join(HERE, SIZE["tests"]), "w") as f:
         json.dump({c: v for c, v in te.items()}, f)
 
 
@@ -638,13 +893,13 @@ def export(model):
         order += [f"blocks.{i}.{n}" for n in ("ln1.weight", "ln1.bias", "qkv.weight", "qkv.bias",
                                                "proj.weight", "proj.bias", "ln2.weight", "ln2.bias",
                                                "fc.weight", "fc.bias", "out.weight", "out.bias")]
-    order += ["ln_f.weight", "ln_f.bias"]
+    order += ["ln_f.weight", "ln_f.bias"] + (["head.weight"] if UNTIED else [])
     assert set(order) == set(sd), set(sd) ^ set(order)
     flat = np.concatenate([sd[k].detach().cpu().numpy().astype("<f4").ravel() for k in order])
-    assert flat.size == 100_000
+    assert flat.size == SIZE["params"]
     os.makedirs(os.path.join(HERE, "web"), exist_ok=True)
-    flat.tofile(os.path.join(HERE, "web", "brain.bin"))
-    print(f"Exported {flat.size:,} weights to web/brain.bin")
+    flat.tofile(os.path.join(HERE, "web", SIZE["web"]))
+    print(f"Exported {flat.size:,} weights to web/{SIZE['web']}")
 
 
 # ---------------------------------------------------------------------------
@@ -660,6 +915,10 @@ GGUF_CTX = 32768   # positions table padded to the largest context the app offer
 # prompt keeps every position well inside what it was trained on. The content test comes first
 # so every message, system included, is read: llama.cpp checks that a template reads the system
 # message, and if it does not, pastes the system prompt into the first question.
+def chat_template():
+    return CHAT_TEMPLATE.replace("q[:64]", f"q[:{MAX_Q}]")
+
+
 CHAT_TEMPLATE = (
     "{%- set ns = namespace(q='') -%}"
     "{%- for m in messages -%}"
@@ -699,8 +958,8 @@ def export_gguf(path, gguf_py=None):
 
     sd = {k: v.detach().cpu().numpy().astype(np.float32) for k, v in load().state_dict().items()}
     w = gguf.GGUFWriter(path, "gpt2")
-    w.add_name("Bit 100K")
-    w.add_description("A 100,000-parameter character-level transformer that answers simple questions.")
+    w.add_name(SIZE["name"])
+    w.add_description(f"A {SIZE['says']}-parameter character-level transformer that answers simple questions.")
     w.add_file_type(gguf.LlamaFileType.ALL_F32)
     w.add_context_length(GGUF_CTX)
     w.add_embedding_length(D)
@@ -722,7 +981,7 @@ def export_gguf(path, gguf_py=None):
     w.add_eot_token_id(STOI[END])
     w.add_add_bos_token(False)
     w.add_add_eos_token(False)
-    w.add_chat_template(CHAT_TEMPLATE)
+    w.add_chat_template(chat_template())
 
     pos = sd["pos.weight"]
     pos = np.concatenate([pos, np.repeat(pos[-1:], GGUF_CTX - CTX, axis=0)])
@@ -736,6 +995,8 @@ def export_gguf(path, gguf_py=None):
                 w.add_tensor(f"blk.{i}.{theirs}.{kind}", sd[f"blocks.{i}.{ours}.{kind}"])
     w.add_tensor("output_norm.weight", sd["ln_f.weight"])
     w.add_tensor("output_norm.bias", sd["ln_f.bias"])
+    if UNTIED:
+        w.add_tensor("output.weight", sd["head.weight"])
 
     w.write_header_to_file()
     w.write_kv_data_to_file()
@@ -747,7 +1008,7 @@ def export_gguf(path, gguf_py=None):
 
 def load():
     model = Bit()
-    model.load_state_dict(torch.load(os.path.join(HERE, "bit.pt"), map_location="cpu"))
+    model.load_state_dict(torch.load(os.path.join(HERE, SIZE["ckpt"]), map_location="cpu"))
     model.eval()
     return model
 
@@ -775,16 +1036,22 @@ def count(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Bit: a 100,000-parameter question answerer.")
+    ap = argparse.ArgumentParser(description="Bit: tiny question answerers with exact parameter counts.")
     ap.add_argument("mode", choices=["train", "chat", "count", "gguf"])
-    ap.add_argument("--steps", type=int, default=9_000)
-    ap.add_argument("--batch", type=int, default=192)
-    ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--size", choices=sorted(SIZES), default="100k")
+    ap.add_argument("--steps", type=int, help="training steps (default depends on --size)")
+    ap.add_argument("--batch", type=int, help="batch size (default depends on --size)")
+    ap.add_argument("--lr", type=float, help="peak learning rate (default depends on --size)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--out", default=os.path.join(HERE, "bit-100k.gguf"))
+    ap.add_argument("--out", help="GGUF path (default bit-100k.gguf or bit-1m.gguf)")
     ap.add_argument("--gguf-py", default=os.path.join(HERE, "..", "third_party", "llama.cpp", "gguf-py"),
                     help="llama.cpp's gguf-py folder (or pip install gguf)")
     args = ap.parse_args()
+    use_size(args.size)
+    for k in ("steps", "batch", "lr"):
+        if getattr(args, k) is None:
+            setattr(args, k, SIZE[k])
+    args.out = args.out or os.path.join(HERE, SIZE["gguf"])
     if args.mode == "gguf":
         export_gguf(args.out, args.gguf_py if os.path.isdir(args.gguf_py) else None)
         return
