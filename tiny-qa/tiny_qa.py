@@ -711,7 +711,10 @@ def export_gguf(path, gguf_py=None):
     w.add_tokenizer_pre("gpt-2")
     w.add_token_list([gpt2_byte_char(c) for c in CHARS])
     w.add_token_types([gguf.TokenType.NORMAL] * V)
-    w.add_token_merges([])
+    # llama.cpp requires a merge list and the writer drops an empty one. "=" never reaches the
+    # model (the template removes it), and a merge whose result is not a token splits back into
+    # its two single-character tokens anyway, so this changes nothing.
+    w.add_token_merges(["= ="])
     w.add_bos_token_id(STOI[END])
     w.add_eos_token_id(STOI[END])
     w.add_add_bos_token(False)
