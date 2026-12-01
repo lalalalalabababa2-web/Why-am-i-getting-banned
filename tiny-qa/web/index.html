@@ -1,0 +1,205 @@
+<title>Ask Bit</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800&family=Caveat:wght@600&display=swap" rel="stylesheet">
+<style>
+/* VOICE everyday: a toy brain you can quiz
+   IDEA flashcards on a desk: you write the question by hand, Bit stamps the answer, a report card grades it
+   PICTURE the stack of answered cards, each with the strip of neurons that fired while Bit wrote it
+   COLOUR cobalt desk, paper white cards with blue rules and a red margin, highlighter yellow for how sure it is
+   TYPE Archivo 800 + Archivo, Caveat for handwritten questions
+   LAYOUT laptop: title across the top, cards + ask box left, report card and insides right; phone: title, cards, ask box, the rest below */
+:root{color-scheme:light dark;--desk:light-dark(#1f45c9,#0e2265);--desk2:light-dark(#2a52d8,#16307f);--on:#ffffff;--onsoft:light-dark(#d6e0ff,#aebcf0);--paper:#fffdf5;--rule:#c6dbf6;--margin:#ef5a4f;--ink:#14213d;--soft:#5b6478;--hi:#ffe14d;--pink:#ff7aa8}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--desk);color:var(--on);font:16px/1.55 Archivo,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(20px,3.5vw,48px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1180px;margin:0 auto}
+header{display:flex;flex-wrap:wrap;align-items:end;justify-content:space-between;gap:8px 24px;margin-bottom:20px}
+h1{font-weight:800;font-size:clamp(38px,6vw,56px);line-height:1.02;letter-spacing:-.03em;margin:0}
+header p{margin:0;max-width:46ch;color:var(--onsoft);font-size:16px}
+.main{display:grid;gap:24px;align-items:start}
+@media(min-width:860px){.main{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}}
+.desk{display:flex;flex-direction:column;gap:12px}
+#cards{display:flex;flex-direction:column;gap:14px;height:clamp(340px,56vh,600px);overflow-y:auto;padding:4px 6px 12px 2px;scroll-behavior:smooth;overscroll-behavior:contain}
+.card{position:relative;flex:none;background:var(--paper);color:var(--ink);border-radius:6px;padding:12px 16px 12px 52px;background-image:linear-gradient(90deg,transparent 38px,var(--margin) 38px,var(--margin) 40px,transparent 40px),repeating-linear-gradient(transparent 0 31px,var(--rule) 31px 32px);background-position:0 0,0 10px;box-shadow:0 2px 0 #0002,0 8px 18px #0a1a5a40}
+.card:nth-child(odd){transform:rotate(-.4deg)}
+.card:nth-child(even){transform:rotate(.35deg)}
+.q{font:600 25px/32px Caveat,cursive;margin:0;color:#24408f;overflow-wrap:anywhere}
+.a{font:800 24px/32px Archivo,sans-serif;margin:0;letter-spacing:-.01em;overflow-wrap:anywhere;min-height:32px}
+.caret{display:inline-block;width:3px;height:22px;background:var(--ink);margin-left:2px;vertical-align:-3px;animation:blink 1s steps(1) infinite}
+.done .caret{display:none}
+@keyframes blink{50%{opacity:0}}
+.foot{display:flex;align-items:center;gap:10px;margin-top:6px}
+.neurons{flex:1;height:30px;display:block}
+.stamp{flex:none;margin:0;font:800 13px/1 Archivo,sans-serif;padding:6px 8px;border-radius:3px;background:var(--hi);color:var(--ink);transform:rotate(-2deg);white-space:nowrap}
+.stamp.low{background:var(--pink)}
+.ask{position:sticky;bottom:0;padding-bottom:env(safe-area-inset-bottom,0px);display:flex;flex-direction:column;gap:10px;background:var(--desk)}
+.chips{display:flex;gap:8px;overflow-x:auto;padding:2px 0 4px;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:none;font:600 14px Archivo,sans-serif;color:var(--on);background:var(--desk2);border:1.5px solid #ffffff55;border-radius:18px;min-height:36px;padding:0 14px;cursor:pointer;white-space:nowrap}
+.chip:hover{border-color:#fff}
+form{display:flex;gap:8px}
+input{flex:1;font:16px Archivo,sans-serif;min-height:50px;padding:0 16px;border-radius:12px;border:2px solid #ffffff66;background:var(--paper);color:var(--ink)}
+input::placeholder{color:#7c8498}
+button.go{font:800 16px Archivo,sans-serif;min-height:50px;padding:0 22px;border:0;border-radius:12px;background:var(--hi);color:var(--ink);cursor:pointer;box-shadow:0 3px 0 #0004}
+button.go:active{transform:translateY(2px);box-shadow:0 1px 0 #0004}
+button:focus-visible,input:focus-visible,.chip:focus-visible{outline:3px solid var(--hi);outline-offset:2px}
+button.go:disabled{opacity:.6}
+.side{display:grid;gap:20px}
+.panel{background:var(--paper);color:var(--ink);border-radius:8px;padding:18px 18px 14px;box-shadow:0 8px 18px #0a1a5a40}
+.panel h2{font-size:24px;line-height:1.15;letter-spacing:-.02em;margin:0 0 4px}
+.panel p{margin:0 0 12px;color:var(--soft);font-size:15px}
+.row{display:grid;grid-template-columns:8.5em minmax(0,1fr) 3.4em 2em;gap:10px;align-items:center;padding:6px 0;border-top:1px solid var(--rule);font-size:15px}
+.row .bar{height:10px;border-radius:5px;background:#e8eefb;overflow:hidden}
+.row .bar i{display:block;height:100%;background:var(--desk)}
+.row b{text-align:right;font-variant-numeric:tabular-nums}
+.grade{font:600 26px/1 Caveat,cursive;color:var(--margin);text-align:center}
+.topics{display:flex;flex-wrap:wrap;gap:6px}
+.topics button{font:600 14px Archivo,sans-serif;border:1.5px solid var(--rule);background:#f3f7ff;color:#24408f;border-radius:16px;min-height:34px;padding:0 12px;cursor:pointer}
+.topics button:hover{border-color:#24408f}
+table{border-collapse:collapse;width:100%;font-size:15px;font-variant-numeric:tabular-nums}
+td{padding:6px 4px;border-top:1px solid var(--rule)}
+td:last-child{text-align:right;white-space:nowrap}
+tr.tot td{font-weight:800;border-top:2px solid var(--ink)}
+.note{font-size:14px;color:var(--onsoft);margin:16px 0 0;max-width:70ch}
+@media(max-width:600px){.row{grid-template-columns:7em minmax(0,1fr) 3.2em 1.6em;gap:8px;font-size:14px}.card{padding-left:46px;background-image:linear-gradient(90deg,transparent 32px,var(--margin) 32px,var(--margin) 34px,transparent 34px),repeating-linear-gradient(transparent 0 31px,var(--rule) 31px 32px)}}
+@media(prefers-reduced-motion:reduce){.caret{animation:none}#cards{scroll-behavior:auto}}
+</style>
+
+<div class="band"><div class="wrap">
+  <header>
+    <h1>Ask Bit</h1>
+    <p>A tiny AI with exactly 100,000 parameters, trained from scratch on simple questions. It runs on your phone, right here, with no server.</p>
+  </header>
+
+  <div class="main">
+    <section class="desk" aria-label="Questions and answers">
+      <div id="cards" aria-live="polite"></div>
+      <div class="ask">
+        <div class="chips" id="chips"></div>
+        <form id="f" autocomplete="off">
+          <input id="q" maxlength="64" placeholder="Loading Bit's brain…" aria-label="Your question" disabled>
+          <button class="go" id="go" disabled>Ask</button>
+        </form>
+      </div>
+    </section>
+
+    <aside class="side">
+      <div class="panel">
+        <h2>Report card</h2>
+        <p id="rcNote">Graded on questions held back from training, so it never saw any of these.</p>
+        <div id="report"></div>
+      </div>
+      <div class="panel">
+        <h2>Things to ask it</h2>
+        <p>Tap one. It only knows what it was trained on, so anything else gets a confident guess.</p>
+        <div class="topics" id="topics"></div>
+      </div>
+      <div class="panel">
+        <h2>What's inside</h2>
+        <p>A 4-layer transformer, the same design as the big chat models, shrunk way down. It reads 48 different characters and writes its answer one letter at a time.</p>
+        <table>
+          <tr><td>Letter shapes (48 × 48)</td><td>2,304</td></tr>
+          <tr><td>Position memory (130 × 48)</td><td>6,240</td></tr>
+          <tr><td>4 layers × 22,840</td><td>91,360</td></tr>
+          <tr><td>Final normalise</td><td>96</td></tr>
+          <tr class="tot"><td>Total</td><td>100,000</td></tr>
+        </table>
+      </div>
+    </aside>
+  </div>
+  <p class="note">The strip under each answer shows Bit's 544 hidden neurons, one row per layer, at the moment it wrote the last letter. Blue means firing.</p>
+</div></div>
+
+<script src="bit.js"></script>
+<script>
+{
+const $ = s => document.querySelector(s);
+const cards = $('#cards'), input = $('#q'), go = $('#go');
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let bit = null, busy = false;
+
+// Held-out test results from training (tiny_qa.py train).
+const REPORT = __REPORT__;
+const TOPICS = [
+  ['Times tables', 'what is 7 times 8'], ['Adding', '15 + 6'], ['Taking away', "what's 20 - 13"],
+  ['Bigger or smaller', 'which is bigger 23 or 41'], ['Odd or even', 'is 37 odd'],
+  ['Capitals', 'capital of japan'], ['Colours', 'what color is a flamingo'], ['Mixing paint', 'mix blue and yellow'],
+  ['Animal sounds', 'what does a cow say'], ['Baby animals', 'what is a baby kangaroo called'],
+  ['Legs', 'how many legs does a spider have'], ['Opposites', 'opposite of loud'], ['Plurals', 'plural of mouse'],
+  ['Days', 'what comes after friday'], ['Space', 'what is the biggest planet'], ['Famous people', 'who painted the mona lisa'],
+  ['Yes or no', 'can penguins fly'], ['About Bit', 'who made you'], ['A joke', 'tell me a joke'],
+];
+const CHIPS = ['what is 9 times 6', 'capital of france', 'opposite of happy', 'which is smaller 18 or 7', 'what does a duck say', 'how many days in a week'];
+
+const grade = p => p >= .97 ? 'A+' : p >= .9 ? 'A' : p >= .8 ? 'B' : p >= .7 ? 'C' : 'D';
+$('#report').innerHTML = REPORT.map(([name, r, n]) =>
+  `<div class="row"><span>${name}</span><div class="bar"><i style="width:${(100 * r / n).toFixed(1)}%"></i></div><b>${Math.round(100 * r / n)}%</b><span class="grade">${grade(r / n)}</span></div>`).join('');
+const tot = REPORT.reduce((a, [, r, n]) => [a[0] + r, a[1] + n], [0, 0]);
+$('#rcNote').textContent = `Graded on ${tot[1].toLocaleString()} questions held back from training, so it never saw any of these. ${Math.round(100 * tot[0] / tot[1])}% right overall.`;
+$('#topics').innerHTML = TOPICS.map(([t, q]) => `<button type="button" data-q="${q}">${t}</button>`).join('');
+$('#chips').innerHTML = CHIPS.map(q => `<button type="button" class="chip" data-q="${q}">${q}</button>`).join('');
+document.addEventListener('click', e => { const b = e.target.closest('[data-q]'); if (b) ask(b.dataset.q); });
+
+function drawNeurons(cv, acts) {
+  const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  const c = cv.getContext('2d'); c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, W, H);
+  if (!acts) return;
+  const rows = acts.length, cols = acts[0].length, cw = W / cols, rh = H / rows;
+  acts.forEach((layer, r) => {
+    let mx = 1e-6; for (const v of layer) if (v > mx) mx = v;
+    for (let i = 0; i < cols; i++) {
+      const t = Math.max(0, layer[i]) / mx;
+      c.fillStyle = t > 0.02 ? `rgba(31,69,201,${0.12 + 0.88 * t})` : '#e8eefb';
+      c.fillRect(i * cw, r * rh + 1, Math.max(1, cw - 0.6), rh - 2);
+    }
+  });
+}
+
+async function ask(q) {
+  q = (q || '').trim();
+  if (!bit || busy || !q) return;
+  busy = true; go.disabled = true; input.value = '';
+  const card = document.createElement('article');
+  card.className = 'card';
+  card.innerHTML = '<p class="q"></p><p class="a"><span class="txt"></span><span class="caret"></span></p><div class="foot"><canvas class="neurons"></canvas><p class="stamp" hidden></p></div>';
+  card.querySelector('.q').textContent = q;
+  cards.append(card);
+  cards.scrollTop = cards.scrollHeight;
+  const txt = card.querySelector('.txt'), cv = card.querySelector('.neurons'), stamp = card.querySelector('.stamp');
+  await sleep(reduce ? 0 : 120);
+  const r = bit.answer(q);
+  if (!r.question) {
+    txt.textContent = 'try a question with some words in it.';
+  } else {
+    for (let i = 1; i <= r.text.length; i++) {
+      txt.textContent = r.text.slice(0, i);
+      drawNeurons(cv, r.trace[i - 1]);
+      if (!reduce) await sleep(r.text[i - 1] === ' ' ? 20 : 40);
+    }
+    drawNeurons(cv, r.trace[Math.max(0, r.text.length - 1)]);
+    const p = Math.round(100 * r.confidence);
+    stamp.textContent = p >= 60 ? `${p}% sure` : `guessing, ${p}%`;
+    stamp.classList.toggle('low', p < 60);
+    stamp.hidden = false;
+  }
+  card.classList.add('done');
+  cards.scrollTop = cards.scrollHeight;
+  busy = false; go.disabled = false;
+}
+
+$('#f').addEventListener('submit', e => { e.preventDefault(); ask(input.value); });
+
+fetch('brain.bin').then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }).then(async buf => {
+  bit = Bit.create(buf);
+  input.disabled = false; go.disabled = false; input.placeholder = 'Ask something simple';
+  for (const q of ['hi', 'what is 7 times 8', "what's the capital of japan", 'what does a cow say']) await ask(q);
+}).catch(() => {
+  input.placeholder = "Couldn't load Bit's brain. Reload to try again.";
+});
+}
+</script>
