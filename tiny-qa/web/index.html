@@ -90,7 +90,7 @@ tr.tot td{font-weight:800;border-top:2px solid var(--ink)}
       <div class="ask">
         <div class="chips" id="chips"></div>
         <form id="f" autocomplete="off">
-          <input id="q" maxlength="64" placeholder="Loading Bit's brain…" aria-label="Your question" disabled>
+          <input id="q" maxlength="128" placeholder="Loading Bit&rsquo;s brain&hellip;" aria-label="Your question" disabled>
           <button class="go" id="go" disabled>Ask</button>
         </form>
       </div>
@@ -134,13 +134,13 @@ const INFO = {
     label: '100K', file: 'brain',
     report: [["Adding", 300, 312], ["Taking away", 109, 135], ["Times tables", 73, 120], ["Bigger, smaller", 1498, 1530], ["Odd or even", 47, 48], ["Counting", 59, 60], ["Capitals", 27, 33], ["Colours", 14, 15], ["Animal sounds", 10, 10], ["Baby animals", 2, 5], ["Legs and counts", 14, 25], ["Opposites", 53, 56], ["Plurals", 4, 7], ["Days and months", 7, 15], ["Languages", 7, 9]],
     about: 'A 4-layer transformer, the same design as the big chat models, shrunk way down. It reads 48 different characters and writes its answer one letter at a time.',
-    rows: [['Letter shapes (48 × 48)', 2304], ['Position memory (130 × 48)', 6240], ['4 layers × 22,840', 91360], ['Final normalise', 96]],
+    rows: [['Letter shapes (48 \u00d7 48)', 2304], ['Position memory (130 \u00d7 48)', 6240], ['4 layers \u00d7 22,840', 91360], ['Final normalise', 96]],
   },
   '1m': {
     label: '1M', file: 'brain-1m',
-    report: /*REPORT_1M*/[],
+    report: [["Spelling", 252, 300], ["Number words", 63, 96], ["Roman numerals", 46, 48], ["Past tense", 5, 56], ["Adding", 295, 300], ["Taking away", 256, 295], ["Times tables", 85, 120], ["Bigger, smaller", 284, 300], ["Odd or even", 96, 96], ["Counting", 103, 118], ["Capitals", 54, 62], ["Continents", 34, 42], ["Colours", 16, 21], ["Animal kinds", 19, 26], ["Animal food", 8, 9], ["Animal sounds", 11, 11], ["Baby animals", 4, 10], ["Legs and counts", 8, 16], ["Opposites", 56, 57], ["Plurals", 13, 14], ["Days and months", 15, 19], ["Languages", 5, 7], ["Money", 8, 11], ["Planets", 0, 3]],
     about: 'An 8-layer transformer, twice as wide and twice as deep, trained on twice as many questions, including spelling, roman numerals, number words and past tenses.',
-    rows: [['Letter shapes (48 × 96)', 4608], ['Position memory (291 × 96)', 27936], ['8 layers × 120,332', 962656], ['Final normalise', 192], ['Output letters (96 × 48)', 4608]],
+    rows: [['Letter shapes (48 \u00d7 96)', 4608], ['Position memory (291 \u00d7 96)', 27936], ['8 layers \u00d7 120,332', 962656], ['Final normalise', 192], ['Output letters (96 \u00d7 48)', 4608]],
   },
 };
 const TOPICS = [
@@ -167,7 +167,7 @@ function showInfo() {
   $('#insideH').textContent = `What's inside Bit ${it.label}`;
   $('#insideP').textContent = it.about;
   $('#inside').innerHTML = it.rows.map(([k, v]) => `<tr><td>${k}</td><td>${fmt(v)}</td></tr>`).join('') + `<tr class="tot"><td>Total</td><td>${fmt(cfg.params)}</td></tr>`;
-  $('#note').textContent = `The strip under each answer shows that Bit's ${fmt(cfg.L * cfg.H)} hidden neurons, one row per layer, at the moment it wrote the last letter. Blue means firing.`;
+  $('#note').textContent = `The strip under each answer shows Bit ${it.label}'s ${fmt(cfg.L * cfg.H)} hidden neurons, one row per layer, at the moment it wrote the last letter. Blue means firing.`;
   document.querySelectorAll('.seg button').forEach(b => b.setAttribute('aria-checked', b.dataset.size === size));
 }
 $('#topics').innerHTML = TOPICS.map(([t, q, n]) => `<button type="button" class="${n ? 'new' : ''}" data-q="${q}">${t}</button>`).join('');
@@ -235,7 +235,7 @@ const fromB64 = t => { const s = atob(t.trim()), u = new Uint8Array(s.length); f
 const loading = {};
 function load(which) {
   if (brains[which]) { input.disabled = false; go.disabled = false; input.placeholder = 'Ask something simple'; return Promise.resolve(); }
-  input.disabled = true; go.disabled = true; input.placeholder = `Loading Bit ${INFO[which].label}…`;
+  input.disabled = true; go.disabled = true; input.placeholder = `Loading Bit ${INFO[which].label}\u2026`;
   const f = INFO[which].file, bytes = Bit.SIZES[which].params * 4;
   loading[which] = loading[which] || fetch(f + '.bin').then(r => r.ok ? r.arrayBuffer() : Promise.reject())
     .then(b => b.byteLength === bytes ? b : Promise.reject())
@@ -249,7 +249,7 @@ function load(which) {
 showInfo();
 load('1m').then(async () => {
   if (!brains['1m']) return;
-  for (const q of /*DEMO*/['hi']) await ask(q);
+  for (const q of ['hi', 'how do you spell giraffe', 'what is 47 in roman numerals', 'what continent is peru in']) await ask(q);
 });
 }
 </script>
