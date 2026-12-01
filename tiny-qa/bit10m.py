@@ -697,7 +697,9 @@ def cmd_gguf(args):
     w = gguf.GGUFWriter(args.out, "llama")
     w.add_name(SIZE["name"])
     w.add_description(f"A {SIZE['says']}-parameter English and Spanish word-meaning model.")
-    w.add_file_type(gguf.LlamaFileType.MOSTLY_F16)
+    ftype = {"f16": gguf.LlamaFileType.MOSTLY_F16, "q8": gguf.LlamaFileType.MOSTLY_Q8_0,
+             "q8q5": gguf.LlamaFileType.MOSTLY_Q5_0}[args.quant]
+    w.add_file_type(ftype)
     w.add_context_length(32768)   # rotary positions: no table to run past; prompts are one short question
     w.add_embedding_length(D)
     w.add_block_count(L)
@@ -720,20 +722,31 @@ def cmd_gguf(args):
     w.add_add_eos_token(False)
     w.add_chat_template(CHAT_TEMPLATE)
 
-    f16 = lambda a: a.astype(np.float16)
-    w.add_tensor("token_embd.weight", f16(sd["emb.weight"]))
+    Q = gguf.GGMLQuantizationType
+
+    def put(name, a, ffn=False):
+        """Norms stay float32. Matrices are F16, or with --quant q8 all Q8_0, or with q8q5 the
+        feed-forward matrices Q5_0 and the rest Q8_0 (keeps a 100M file under GitHub's 100 MB)."""
+        if a.ndim == 1:
+            w.add_tensor(name, a)
+        elif args.quant == "f16":
+            w.add_tensor(name, a.astype(np.float16))
+        else:
+            qt = Q.Q5_0 if (ffn and args.quant == "q8q5") else Q.Q8_0
+            w.add_tensor(name, gguf.quants.quantize(a, qt), raw_dtype=qt)
+
+    put("token_embd.weight", sd["emb.weight"])
     names = {"attn_norm": "attn_norm", "ffn_norm": "ffn_norm", "wq": "attn_q", "wk": "attn_k", "wv": "attn_v",
              "wo": "attn_output", "gate": "ffn_gate", "up": "ffn_up", "down": "ffn_down"}
     for i in range(L):
         for ours, theirs in names.items():
-            a = sd[f"blocks.{i}.{ours}.weight"]
-            w.add_tensor(f"blk.{i}.{theirs}.weight", a if a.ndim == 1 else f16(a))
+            put(f"blk.{i}.{theirs}.weight", sd[f"blocks.{i}.{ours}.weight"], ffn=ours in ("gate", "up", "down"))
     w.add_tensor("output_norm.weight", sd["norm.weight"])
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
-    print(f"Wrote {args.out} ({os.path.getsize(args.out) / 1e6:.1f} MB) from step {step}")
+    print(f"Wrote {args.out} ({os.path.getsize(args.out) / 1e6:.1f} MB, {args.quant}) from step {step}")
 
 
 def main():
@@ -751,6 +764,7 @@ def main():
     ap.add_argument("--per-topic", type=int, default=100)
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--out", help="GGUF path (default bit-10m.gguf or bit-100m.gguf)")
+    ap.add_argument("--quant", choices=["f16", "q8", "q8q5"], default="f16", help="GGUF weight format")
     ap.add_argument("--gguf-py", default=os.path.join(HERE, "..", "third_party", "llama.cpp", "gguf-py"))
     args = ap.parse_args()
     use_size(args.size)
