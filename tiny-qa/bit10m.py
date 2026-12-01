@@ -53,7 +53,7 @@ SIZES = {
                 name="Bit 10M", says="10,000,000", gguf="bit-10m.gguf", tokdir="bit10m"),
     "100m": dict(params=100_000_000, V=16821, D=640, L=18, FF=1728, NH=10,
                  n_en=30000, n_es=22000, n_tr=20000, n_spell_en=6000, n_spell_es=3000,
-                 steps=1200, batch=32, lr=6e-4, warm=100,
+                 steps=6000, batch=16, lr=4e-4, warm=200,
                  name="Bit 100M", says="100,000,000", gguf="bit-100m.gguf", tokdir="bit100m"),
 }
 
