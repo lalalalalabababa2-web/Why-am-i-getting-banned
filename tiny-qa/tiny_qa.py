@@ -12,6 +12,7 @@ Python 3.9+, PyTorch, NumPy.
     python3 tiny_qa.py train       build the dataset, train, test, export web/brain.bin
     python3 tiny_qa.py chat        ask it questions in the terminal
     python3 tiny_qa.py count       list all 100,000 parameters
+    python3 tiny_qa.py gguf        write bit-100k.gguf for llama.cpp / the Offline AI app
 """
 
 import argparse
@@ -646,6 +647,98 @@ def export(model):
     print(f"Exported {flat.size:,} weights to web/brain.bin")
 
 
+# ---------------------------------------------------------------------------
+# Export as GGUF for llama.cpp (and the Offline AI app). Bit is a GPT-2-shaped model:
+# learned positions, pre-norm LayerNorm blocks, fused qkv, tanh GELU, tied output layer.
+# ---------------------------------------------------------------------------
+
+GGUF_CTX = 32768   # positions table padded to the largest context the app offers
+
+# The model only ever sees the latest question, cleaned the way training data was:
+# lowercase, "7x8" -> "7 x 8", no ? or !, single spaces, at most 64 characters, then "|".
+# Earlier turns are left out on purpose: Bit has no memory past one question, and a short
+# prompt keeps every position well inside what it was trained on.
+CHAT_TEMPLATE = (
+    "{%- set ns = namespace(q='') -%}"
+    "{%- for m in messages -%}"
+    "{%- if m.role == 'user' and m.content is string -%}{%- set ns.q = m.content -%}{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- set q = ns.q | lower -%}"
+    "{%- set q = q | replace('’', \"'\") | replace('×', ' * ') | replace('?', ' ') | replace('!', ' ') -%}"
+    "{%- set q = q | replace('=', ' ') | replace('|', ' ') | replace('\n', ' ') | replace('\t', ' ') -%}"
+    "{%- set q = q | replace('+', ' + ') | replace('*', ' * ') | replace('-', ' - ') -%}"
+    "{%- set nd = namespace(q=q) -%}"
+    "{%- for d in ['0','1','2','3','4','5','6','7','8','9'] -%}"
+    "{%- set nd.q = nd.q | replace(d ~ 'x', d ~ ' x') | replace('x' ~ d, 'x ' ~ d) -%}"
+    "{%- endfor -%}"
+    "{%- set q = nd.q | replace('  ', ' ') | replace('  ', ' ') | replace('  ', ' ') | replace('  ', ' ') -%}"
+    "{%- set q = q | replace('  ', ' ') | replace('  ', ' ') | trim -%}"
+    "{%- set q = q.rstrip(' .') -%}"
+    "{%- set q = q[:64] | trim -%}"
+    "{{- q -}}"
+    "{%- if add_generation_prompt -%}|{%- endif -%}"
+)
+
+
+def gpt2_byte_char(c):
+    """GPT-2 BPE vocabularies store bytes as printable characters: space is 'Ġ', newline 'Ċ'."""
+    b = ord(c)
+    printable = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100))
+    if b in printable:
+        return c
+    return chr(256 + sorted(set(range(256)) - set(printable)).index(b))
+
+
+def export_gguf(path, gguf_py=None):
+    import sys
+    if gguf_py:
+        sys.path.insert(0, gguf_py)
+    import gguf
+
+    sd = {k: v.detach().cpu().numpy().astype(np.float32) for k, v in load().state_dict().items()}
+    w = gguf.GGUFWriter(path, "gpt2")
+    w.add_name("Bit 100K")
+    w.add_description("A 100,000-parameter character-level transformer that answers simple questions.")
+    w.add_file_type(gguf.LlamaFileType.ALL_F32)
+    w.add_context_length(GGUF_CTX)
+    w.add_embedding_length(D)
+    w.add_feed_forward_length(H)
+    w.add_block_count(L)
+    w.add_head_count(HEADS)
+    w.add_layer_norm_eps(1e-5)
+
+    w.add_tokenizer_model("gpt2")
+    w.add_tokenizer_pre("gpt-2")
+    w.add_token_list([gpt2_byte_char(c) for c in CHARS])
+    w.add_token_types([gguf.TokenType.NORMAL] * V)
+    w.add_token_merges([])
+    w.add_bos_token_id(STOI[END])
+    w.add_eos_token_id(STOI[END])
+    w.add_add_bos_token(False)
+    w.add_add_eos_token(False)
+    w.add_chat_template(CHAT_TEMPLATE)
+
+    pos = sd["pos.weight"]
+    pos = np.concatenate([pos, np.repeat(pos[-1:], GGUF_CTX - CTX, axis=0)])
+    w.add_tensor("token_embd.weight", sd["tok.weight"])
+    w.add_tensor("position_embd.weight", pos)
+    names = {"ln1": "attn_norm", "qkv": "attn_qkv", "proj": "attn_output", "ln2": "ffn_norm",
+             "fc": "ffn_up", "out": "ffn_down"}
+    for i in range(L):
+        for ours, theirs in names.items():
+            for kind in ("weight", "bias"):
+                w.add_tensor(f"blk.{i}.{theirs}.{kind}", sd[f"blocks.{i}.{ours}.{kind}"])
+    w.add_tensor("output_norm.weight", sd["ln_f.weight"])
+    w.add_tensor("output_norm.bias", sd["ln_f.bias"])
+
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    print(f"Wrote {path} ({os.path.getsize(path) / 1e6:.1f} MB). The positions table is padded from "
+          f"{CTX} to {GGUF_CTX} rows so no context size in the app can index past it.")
+
+
 def load():
     model = Bit()
     model.load_state_dict(torch.load(os.path.join(HERE, "bit.pt"), map_location="cpu"))
@@ -677,12 +770,18 @@ def count(args):
 
 def main():
     ap = argparse.ArgumentParser(description="Bit: a 100,000-parameter question answerer.")
-    ap.add_argument("mode", choices=["train", "chat", "count"])
+    ap.add_argument("mode", choices=["train", "chat", "count", "gguf"])
     ap.add_argument("--steps", type=int, default=9_000)
     ap.add_argument("--batch", type=int, default=192)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", default=os.path.join(HERE, "bit-100k.gguf"))
+    ap.add_argument("--gguf-py", default=os.path.join(HERE, "..", "third_party", "llama.cpp", "gguf-py"),
+                    help="llama.cpp's gguf-py folder (or pip install gguf)")
     args = ap.parse_args()
+    if args.mode == "gguf":
+        export_gguf(args.out, args.gguf_py if os.path.isdir(args.gguf_py) else None)
+        return
     {"train": train, "chat": chat, "count": count}[args.mode](args)
 
 
