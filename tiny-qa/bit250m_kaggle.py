@@ -38,7 +38,15 @@ TMP = os.environ.get("BIT_TMP", "/tmp/bit250m")
 REPO = "https://github.com/lalalalalabababa2-web/why-am-i-getting-banned.git"
 BRANCH = "ccr-fa9c30c3-tkm7p7"
 SEQ_PRE, SEQ_SFT = (256, 256) if SMOKE else (1024, 1024)
-MICRO, ACCUM = (2, 2) if SMOKE else (4, 8)          # per GPU: 4 x 1024 tokens, 8 accumulations
+# Per GPU: MICRO rows of SEQ_PRE tokens, ACCUM accumulations per step (an H100 takes e.g. 16 x 2).
+MICRO = int(os.environ.get("BIT_MICRO", "2" if SMOKE else "4"))
+ACCUM = int(os.environ.get("BIT_ACCUM", "2" if SMOKE else "8"))
+# How many source files to download: enough text for a fast GPU to read for hours.
+N_WEB_EN = int(os.environ.get("BIT_WEB_EN_FILES", "2"))     # FineWeb-Edu, ~0.7B tokens each
+N_WEB_ES = int(os.environ.get("BIT_WEB_ES_FILES", "1"))     # FineWeb-2 Spanish, ~1.5B tokens each
+N_CODE = int(os.environ.get("BIT_CODE_FILES", "2"))         # codeparrot-clean, ~0.15B tokens each
+N_SFT_CHAT = int(os.environ.get("BIT_SFT_CHAT", "50000"))
+N_SFT_CODE = int(os.environ.get("BIT_SFT_CODE", "50000"))
 RESERVE_MIN = float(os.environ.get("BIT_RESERVE_MIN", "6" if SMOKE else "105"))  # instruction tuning, grading, export
 TOK_CHARS = float(os.environ.get("BIT_TOK_CHARS", "4e6" if SMOKE else "3e8"))      # text the tokenizer learns from
 
@@ -101,9 +109,9 @@ def corpus_files(src):
     files = {"wiki_en": [os.path.join(wiki, "20231101.simple", "train-00000-of-00001.parquet")],
              "wiki_es": [os.path.join(wiki, "20231101.es", "train-00000-of-00013.parquet")]}
     if not SMOKE:
-        files["web_en"] = [hf("HuggingFaceFW/fineweb-edu", f"sample/10BT/00{i}_00000.parquet") for i in range(2)]
-        files["web_es"] = [hf("HuggingFaceFW/fineweb-2", "data/spa_Latn/train/000_00000.parquet")]
-        files["code"] = [hf("codeparrot/codeparrot-clean", f"file-00000000000{i}.json.gz") for i in (1, 2)]
+        files["web_en"] = [hf("HuggingFaceFW/fineweb-edu", f"sample/10BT/{i:03d}_00000.parquet") for i in range(N_WEB_EN)]
+        files["web_es"] = [hf("HuggingFaceFW/fineweb-2", f"data/spa_Latn/train/000_{i:05d}.parquet") for i in range(N_WEB_ES)]
+        files["code"] = [hf("codeparrot/codeparrot-clean", f"file-{i:012d}.json.gz") for i in range(1, N_CODE + 1)]
     return files
 
 
@@ -533,7 +541,7 @@ def main():
 
     # 2. Instruction tuning on Bit's questions and chat data, each answer graded, each example on its own.
     ex = []
-    for q, a, _ in bit_train + chat[: (3000 if SMOKE else 50000)] + code[: (3000 if SMOKE else 50000)]:
+    for q, a, _ in bit_train + chat[: (3000 if SMOKE else N_SFT_CHAT)] + code[: (3000 if SMOKE else N_SFT_CODE)]:
         qi, ai = tok.encode(q).ids, tok.encode(a).ids
         if len(qi) > 384 or len(ai) > 512:      # skip rather than cut: a cut answer teaches stopping mid-code
             continue
