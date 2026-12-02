@@ -823,7 +823,7 @@ CHAT_TEMPLATE = (
     "{%- for m in messages -%}"
     "{%- if m.content is string and m.role == 'user' -%}{%- set ns.q = m.content -%}{%- endif -%}"
     "{%- endfor -%}"
-    "{{- '<|q|>' -}}{{- (ns.q | trim)[:300] | trim -}}"
+    "{{- '<|q|>' -}}{{- (ns.q | trim)[:1500] | trim -}}"
     "{%- if add_generation_prompt -%}{{- '<|a|>' -}}{%- endif -%}"
 )
 
