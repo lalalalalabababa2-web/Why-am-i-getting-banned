@@ -47,6 +47,11 @@ N_WEB_ES = int(os.environ.get("BIT_WEB_ES_FILES", "1"))     # FineWeb-2 Spanish,
 N_CODE = int(os.environ.get("BIT_CODE_FILES", "2"))         # codeparrot-clean, ~0.15B tokens each
 N_SFT_CHAT = int(os.environ.get("BIT_SFT_CHAT", "50000"))
 N_SFT_CODE = int(os.environ.get("BIT_SFT_CODE", "50000"))
+N_SFT_THINK = int(os.environ.get("BIT_SFT_THINK", "40000"))
+# Continue from a previous run: the folder holding its bit-250m-fp16.pt and tokenizer.json (on Kaggle, the
+# earlier notebook added as an input). BIT_SHARD picks the next slice of the web data so it reads new text.
+INIT_DIR = os.environ.get("BIT_INIT_DIR")
+SHARD = int(os.environ.get("BIT_SHARD", "0"))
 RESERVE_MIN = float(os.environ.get("BIT_RESERVE_MIN", "6" if SMOKE else "105"))  # instruction tuning, grading, export
 TOK_CHARS = float(os.environ.get("BIT_TOK_CHARS", "4e6" if SMOKE else "3e8"))      # text the tokenizer learns from
 
@@ -109,9 +114,10 @@ def corpus_files(src):
     files = {"wiki_en": [os.path.join(wiki, "20231101.simple", "train-00000-of-00001.parquet")],
              "wiki_es": [os.path.join(wiki, "20231101.es", "train-00000-of-00013.parquet")]}
     if not SMOKE:
-        files["web_en"] = [hf("HuggingFaceFW/fineweb-edu", f"sample/10BT/{i:03d}_00000.parquet") for i in range(N_WEB_EN)]
-        files["web_es"] = [hf("HuggingFaceFW/fineweb-2", f"data/spa_Latn/train/000_{i:05d}.parquet") for i in range(N_WEB_ES)]
-        files["code"] = [hf("codeparrot/codeparrot-clean", f"file-{i:012d}.json.gz") for i in range(1, N_CODE + 1)]
+        en0, es0, c0 = SHARD * N_WEB_EN, SHARD * N_WEB_ES, 1 + SHARD * N_CODE
+        files["web_en"] = [hf("HuggingFaceFW/fineweb-edu", f"sample/10BT/{i:03d}_00000.parquet") for i in range(en0, en0 + N_WEB_EN)]
+        files["web_es"] = [hf("HuggingFaceFW/fineweb-2", f"data/spa_Latn/train/000_{i:05d}.parquet") for i in range(es0, es0 + N_WEB_ES)]
+        files["code"] = [hf("codeparrot/codeparrot-clean", f"file-{i:012d}.json.gz") for i in range(c0, c0 + N_CODE)]
     return files
 
 
@@ -231,6 +237,49 @@ def code_data(rng):
     items = [(q.strip(), a.strip(), c) for q, a, c in items if q and a and len(q) < 3000 and len(a) < 4000]
     rng.shuffle(items)
     return items
+
+
+def think_data(rng):
+    """Answers that think first, in <think>...</think>: GSM8K and MetaMathQA worked solutions, and Bit's sums
+    broken into steps when asked for steps. Returns (train, test); test is GSM8K's own test set."""
+    import re
+    tr, te = [], []
+    if not SMOKE:
+        import pyarrow.parquet as pq
+        for split, out in (("train", tr), ("test", te)):
+            for d in pq.read_table(hf("openai/gsm8k", f"main/{split}-00000-of-00001.parquet")).to_pylist():
+                steps, _, final = d["answer"].rpartition("####")
+                steps = re.sub(r"<<[^>]*>>", "", steps).strip()
+                out.append((d["question"].strip(), f"<think>{steps}</think>{final.strip().replace(',', '')}", "gsm8k (thinking)"))
+        mm = json.load(open(hf("meta-math/MetaMathQA", "MetaMathQA-395K.json"), encoding="utf-8"))
+        rng.shuffle(mm)
+        for d in mm:
+            steps, sep, final = d.get("response", "").rpartition("The answer is:")
+            final = final.strip()
+            if sep and final and len(final) <= 40:
+                tr.append((d["query"].strip(), f"<think>{steps.strip()}</think>{final}", "maths (thinking)"))
+            if len(tr) >= 45000:
+                break
+    forms = ["Work out {a}{op}{b} step by step.", "Calculate {a}{op}{b} and show your steps.", "Show the steps: {a}{op}{b}",
+             "¿Cuánto es {a}{op}{b}? Explica los pasos."]
+    for _ in range(300 if SMOKE else 6000):
+        op = rng.choice("+-×")
+        if op == "+":
+            a, b = rng.randint(11, 99), rng.randint(11, 99)
+            t, o = a // 10 * 10 + b // 10 * 10, a % 10 + b % 10
+            th, ans = f"{a} + {b}: {a // 10 * 10} + {b // 10 * 10} = {t}, {a % 10} + {b % 10} = {o}, {t} + {o} = {a + b}.", a + b
+        elif op == "-":
+            a = rng.randint(20, 99)
+            b = rng.randint(11, a)
+            x = a - b // 10 * 10
+            th, ans = f"{a} - {b}: {a} - {b // 10 * 10} = {x}, {x} - {b % 10} = {a - b}.", a - b
+        else:
+            a, b = rng.randint(11, 99), rng.randint(2, 9)
+            p1, p2 = a // 10 * 10 * b, a % 10 * b
+            th, ans = f"{a} × {b}: {a // 10 * 10} × {b} = {p1}, {a % 10} × {b} = {p2}, {p1} + {p2} = {a * b}.", a * b
+        tr.append((rng.choice(forms).format(a=a, op=op, b=b), f"<think>{th}</think>{ans}", "sums (thinking)"))
+    rng.shuffle(tr)
+    return tr, te
 
 
 def bit_questions(B, src, rng):
@@ -453,7 +502,15 @@ GENERAL = ["What is love?", "20+20", "20×20", "What is 15*3?", "100/4", "¿Cuá
            "Give me three tips to sleep better.", "What does blorptax mean?", "Who made you?", "How many parameters do you have?",
            "Write a Python function that reverses a string.", "Write a C++ program that prints the numbers 1 to 10.",
            "What does a for loop do?", "Fix this Python code: def add(a, b) return a + b",
-           "Escribe una función en Python que sume dos números.", "Write a JavaScript function that checks if a number is even."]
+           "Escribe una función en Python que sume dos números.", "Write a JavaScript function that checks if a number is even.",
+           "Tom has 3 apples and buys 5 more. Then he eats 2. How many apples does he have?", "Work out 47+28 step by step.",
+           "A shop sells pens for 4 dollars each. How much do 7 pens cost?"]
+
+
+def final(ans):
+    """The answer without its thinking."""
+    import re
+    return re.sub(r"<think>.*?</think>", "", ans, flags=re.S).strip()
 
 
 def grade(qa_dir, ckpt, tok_path, test, per_topic):
@@ -472,9 +529,12 @@ def grade(qa_dir, ckpt, tok_path, test, per_topic):
     report = {}
     for c, rows in sorted(by.items()):
         rows = rows if len(rows) <= per_topic else rng.sample(rows, per_topic)
-        right = sum(B.answer(model, tok, q)[0].strip() == a for q, a in rows)
+        if "thinking" in c:
+            rows = rows if len(rows) <= 40 else rng.sample(rows, 40)
+        right = sum(final(B.answer(model, tok, q, max_new=400 if "thinking" in c else 96)[0]) == final(a)
+                    for q, a in rows)
         report[c] = [right, len(rows)]
-    samples = {q: B.answer(model, tok, q, max_new=160)[0] for q in GENERAL}
+    samples = {q: B.answer(model, tok, q, max_new=400)[0] for q in GENERAL}
     tot = [sum(v[0] for v in report.values()), sum(v[1] for v in report.values())]
     log(f"held-out: {tot[0]}/{tot[1]} = {100 * tot[0] / max(1, tot[1]):.1f}% exact")
     for c, (r, n) in sorted(report.items(), key=lambda kv: -kv[1][0] / kv[1][1]):
@@ -506,13 +566,26 @@ def main():
     bit_train, bit_test = bit_questions(B, src, rng)
     chat = chat_data(rng)
     code = code_data(rng)
-    log(f"Bit questions: {len(bit_train):,} train, {len(bit_test):,} held out; chat: {len(chat):,}; code: {len(code):,}")
+    think, think_test = think_data(rng)
+    bit_test += think_test
+    log(f"Bit questions: {len(bit_train):,} train, {len(bit_test):,} held out; chat: {len(chat):,}; code: {len(code):,}; "
+        f"thinking: {len(think):,}")
     files = corpus_files(src)
 
     # Tokenizer: 33,113 tokens (250M), every digit its own token, <|q|> <|a|> <|end|> = 0, 1, 2.
     qa_texts = ([q + "\n" + a for q, a, _ in bit_train[:200000]] + [q + "\n" + a for q, a, _ in chat[:40000]]
                 + [q + "\n" + a for q, a, _ in code[:30000]])
-    tok = B.train_tokenizer(tokenizer_sample(files, qa_texts, TOK_CHARS))
+    init_ckpt = None
+    if INIT_DIR:
+        # Continue: the same tokenizer, and the weights the last run ended with (fp16 there, fp32 here).
+        from tokenizers import Tokenizer
+        tok = Tokenizer.from_file(os.path.join(INIT_DIR, "tokenizer.json"))
+        sd = torch.load(os.path.join(INIT_DIR, f"bit-{SIZE}-fp16.pt"), map_location="cpu", weights_only=False)["model"]
+        init_ckpt = os.path.join(TMP, "init.pt")
+        torch.save({"model": {k: v.float() for k, v in sd.items()}}, init_ckpt)
+        log(f"continuing from {INIT_DIR}")
+    else:
+        tok = B.train_tokenizer(tokenizer_sample(files, qa_texts, TOK_CHARS))
     tok_path = os.path.join(OUT, "tokenizer.json")
     tok.save(tok_path)
     log(f"tokenizer: {tok.get_vocab_size():,} tokens")
@@ -534,14 +607,16 @@ def main():
     pre_steps = max(20, int((left() - RESERVE_MIN * 60) * tps / per_step))
     pre_ckpt = os.path.join(OUT, "pretrain.pt")
     run_workers({"mode": "pretrain", "qa_dir": qa_dir, "data": [(p, n) for p, n in data.values() if n > SEQ_PRE * 4],
-                 "steps": pre_steps, "warm": min(300, pre_steps // 10 + 1), "lr": 6e-4,
+                 "steps": pre_steps, "warm": min(300, pre_steps // 10 + 1), "lr": 3e-4 if init_ckpt else 6e-4,
+                 "init": init_ckpt,
                  "out": pre_ckpt, "save_every_s": 1800, "log_every": 5 if SMOKE else 100,
                  "micro": micro, "accum": accum})
     log("pretraining done")
 
     # 2. Instruction tuning on Bit's questions and chat data, each answer graded, each example on its own.
     ex = []
-    for q, a, _ in bit_train + chat[: (3000 if SMOKE else N_SFT_CHAT)] + code[: (3000 if SMOKE else N_SFT_CODE)]:
+    for q, a, _ in (bit_train + chat[: (3000 if SMOKE else N_SFT_CHAT)] + code[: (3000 if SMOKE else N_SFT_CODE)]
+                    + think[: (300 if SMOKE else N_SFT_THINK)]):
         qi, ai = tok.encode(q).ids, tok.encode(a).ids
         if len(qi) > 384 or len(ai) > 512:      # skip rather than cut: a cut answer teaches stopping mid-code
             continue
