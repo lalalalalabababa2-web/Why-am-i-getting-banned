@@ -37,7 +37,8 @@ REPO = "https://github.com/lalalalalabababa2-web/why-am-i-getting-banned.git"
 BRANCH = "ccr-fa9c30c3-tkm7p7"
 SEQ_PRE, SEQ_SFT = (256, 256) if SMOKE else (1024, 1024)
 MICRO, ACCUM = (2, 2) if SMOKE else (4, 8)          # per GPU: 4 x 1024 tokens, 8 accumulations
-RESERVE_MIN = 6 if SMOKE else 105                   # minutes kept for instruction tuning, grading, export
+RESERVE_MIN = float(os.environ.get("BIT_RESERVE_MIN", "6" if SMOKE else "105"))  # instruction tuning, grading, export
+TOK_CHARS = float(os.environ.get("BIT_TOK_CHARS", "4e6" if SMOKE else "3e8"))      # text the tokenizer learns from
 
 
 def log(*a):
@@ -465,7 +466,7 @@ def main():
 
     # Tokenizer: 33,113 tokens (250M), every digit its own token, <|q|> <|a|> <|end|> = 0, 1, 2.
     qa_texts = [q + "\n" + a for q, a, _ in bit_train[:200000]] + [q + "\n" + a for q, a, _ in chat[:40000]]
-    tok = B.train_tokenizer(tokenizer_sample(files, qa_texts, 4e6 if SMOKE else 3e8))
+    tok = B.train_tokenizer(tokenizer_sample(files, qa_texts, TOK_CHARS))
     tok_path = os.path.join(OUT, "tokenizer.json")
     tok.save(tok_path)
     log(f"tokenizer: {tok.get_vocab_size():,} tokens")
@@ -504,7 +505,7 @@ def main():
     sft_npz = os.path.join(TMP, "sft.npz")
     np.savez(sft_npz, idx=idx, tgt=tgt, pos=pos, seg=seg)
     sft_tokens = sum(len(x) + len(y) for x, y in ex)
-    sft_budget_s = max(60.0, left() - (2 if SMOKE else 35) * 60)
+    sft_budget_s = max(60.0, left() - (2 if SMOKE else 30) * 60)
     sft_steps = int(min(sft_budget_s / (step_s * 1.25), 2.0 * len(idx) / (micro * world * accum)))
     log(f"instruction tuning: {len(ex):,} examples, {sft_tokens / 1e6:.1f}M tokens in {len(idx):,} rows; {sft_steps:,} steps")
     sft_ckpt = os.path.join(OUT, "sft.pt")
