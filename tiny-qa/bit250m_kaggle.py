@@ -253,6 +253,7 @@ def worker(rank, world, cfg):
     scaler = torch.amp.GradScaler("cuda", enabled=cuda and dtype == torch.float16)
     rng = np.random.default_rng(1000 + rank)
     mode, steps, warm = cfg["mode"], cfg["steps"], cfg["warm"]
+    MICRO, ACCUM = cfg["micro"], cfg["accum"]
 
     if mode == "pretrain":
         srcs = [(np.memmap(p, dtype=np.uint16, mode="r"), w) for p, w in cfg["data"]]
@@ -347,7 +348,23 @@ def run_workers(cfg):
 
 
 def measure_speed(qa_dir):
-    """Steps per second of the pretraining setup, measured on one GPU with random tokens."""
+    """Seconds per step of the pretraining setup on one GPU, with random tokens. If the GPU runs out of
+    memory, halves the micro-batch and doubles accumulation (same tokens per step) until it fits."""
+    import torch
+    micro, accum = MICRO, ACCUM
+    while True:
+        try:
+            s, mem = _measure(qa_dir, micro, accum)
+            return s, mem, micro, accum
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            if micro == 1:
+                raise
+            micro, accum = micro // 2, accum * 2
+            log(f"out of GPU memory; trying micro-batch {micro} x {accum} accumulations")
+
+
+def _measure(qa_dir, MICRO, ACCUM):
     import torch
     import torch.nn.functional as F
     B = import_bit(qa_dir, SIZE)
@@ -454,9 +471,9 @@ def main():
     log(f"tokenizer: {tok.get_vocab_size():,} tokens")
 
     # Plan: how fast it trains and tokenizes decides how much text it reads.
-    step_s, mem = measure_speed(qa_dir)
+    step_s, mem, micro, accum = measure_speed(qa_dir)
     world = max(1, torch.cuda.device_count())
-    per_step = MICRO * ACCUM * SEQ_PRE * world
+    per_step = micro * accum * SEQ_PRE * world
     tps = per_step / step_s * (0.9 if world > 1 else 1.0)
     rate = tokenize_rate(tok, files)
     avail = left() - RESERVE_MIN * 60
@@ -471,7 +488,8 @@ def main():
     pre_ckpt = os.path.join(OUT, "pretrain.pt")
     run_workers({"mode": "pretrain", "qa_dir": qa_dir, "data": [(p, n) for p, n in data.values() if n > SEQ_PRE * 4],
                  "steps": pre_steps, "warm": min(300, pre_steps // 10 + 1), "lr": 6e-4,
-                 "out": pre_ckpt, "save_every_s": 1800, "log_every": 5 if SMOKE else 100})
+                 "out": pre_ckpt, "save_every_s": 1800, "log_every": 5 if SMOKE else 100,
+                 "micro": micro, "accum": accum})
     log("pretraining done")
 
     # 2. Instruction tuning on Bit's questions and chat data, each answer graded, each example on its own.
@@ -487,11 +505,12 @@ def main():
     np.savez(sft_npz, idx=idx, tgt=tgt, pos=pos, seg=seg)
     sft_tokens = sum(len(x) + len(y) for x, y in ex)
     sft_budget_s = max(60.0, left() - (2 if SMOKE else 35) * 60)
-    sft_steps = int(min(sft_budget_s / (step_s * 1.25), 2.0 * len(idx) / (MICRO * world * ACCUM)))
+    sft_steps = int(min(sft_budget_s / (step_s * 1.25), 2.0 * len(idx) / (micro * world * accum)))
     log(f"instruction tuning: {len(ex):,} examples, {sft_tokens / 1e6:.1f}M tokens in {len(idx):,} rows; {sft_steps:,} steps")
     sft_ckpt = os.path.join(OUT, "sft.pt")
     run_workers({"mode": "sft", "qa_dir": qa_dir, "data": sft_npz, "init": pre_ckpt, "steps": max(10, sft_steps),
-                 "warm": 50, "lr": 1e-4, "out": sft_ckpt, "save_every_s": 1800, "log_every": 5 if SMOKE else 50})
+                 "warm": 50, "lr": 1e-4, "out": sft_ckpt, "save_every_s": 1800, "log_every": 5 if SMOKE else 50,
+                 "micro": micro, "accum": accum})
     log("instruction tuning done")
 
     # 3. Grade, then export the GGUF for the app.
