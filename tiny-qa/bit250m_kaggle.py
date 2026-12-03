@@ -51,6 +51,10 @@ N_SFT_THINK = int(os.environ.get("BIT_SFT_THINK", "40000"))
 # Continue from a previous run: the folder holding its bit-250m-fp16.pt and tokenizer.json (on Kaggle, the
 # earlier notebook added as an input). BIT_SHARD picks the next slice of the web data so it reads new text.
 INIT_DIR = os.environ.get("BIT_INIT_DIR")
+# With BIT_SKIP_PRETRAIN=1 and BIT_INIT_DIR holding a pretrain.pt, it goes straight to instruction tuning.
+SKIP_PRETRAIN = os.environ.get("BIT_SKIP_PRETRAIN") == "1"
+SFT_EPOCHS = float(os.environ.get("BIT_SFT_EPOCHS", "2.5"))
+SFT_LR = float(os.environ.get("BIT_SFT_LR", "1.5e-4"))
 SHARD = int(os.environ.get("BIT_SHARD", "0"))
 RESERVE_MIN = float(os.environ.get("BIT_RESERVE_MIN", "6" if SMOKE else "105"))  # instruction tuning, grading, export
 TOK_CHARS = float(os.environ.get("BIT_TOK_CHARS", "4e6" if SMOKE else "3e8"))      # text the tokenizer learns from
@@ -394,8 +398,10 @@ def worker(rank, world, cfg):
             ctx = net.no_sync() if sync else _null()
             with ctx:
                 with torch.autocast(dev.type, dtype=dtype):
-                    logits = net(x, pos, mask=mask)
-                loss = F.cross_entropy(logits.float().view(-1, B.V), y.reshape(-1), ignore_index=-100) / ACCUM
+                    h = net(x, pos, mask=mask, return_hidden=True)
+                    sel = y != -100                     # score only graded tokens: answers in tuning, all in reading
+                    logits = h[sel] @ model.emb.weight.T
+                loss = F.cross_entropy(logits.float(), y[sel]) / ACCUM
                 scaler.scale(loss).backward()
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -557,7 +563,7 @@ def main():
     import torch
     B = import_bit(qa_dir, SIZE)
     log(f"Bit {SIZE}: {sum(p.numel() for p in B.Bit10M().parameters()):,} parameters; "
-        f"{torch.cuda.device_count()} GPU(s): {[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]}; "
+        f"{torch.cuda.device_count()} GPU(s); "
         f"budget {HOURS} h")
 
     src = os.environ.get("BIT_SRC") or os.path.join(TMP, "src")
@@ -570,7 +576,7 @@ def main():
     bit_test += think_test
     log(f"Bit questions: {len(bit_train):,} train, {len(bit_test):,} held out; chat: {len(chat):,}; code: {len(code):,}; "
         f"thinking: {len(think):,}")
-    files = corpus_files(src)
+    files = {} if SKIP_PRETRAIN else corpus_files(src)
 
     # Tokenizer: 33,113 tokens (250M), every digit its own token, <|q|> <|a|> <|end|> = 0, 1, 2.
     qa_texts = ([q + "\n" + a for q, a, _ in bit_train[:200000]] + [q + "\n" + a for q, a, _ in chat[:40000]]
@@ -580,38 +586,46 @@ def main():
         # Continue: the same tokenizer, and the weights the last run ended with (fp16 there, fp32 here).
         from tokenizers import Tokenizer
         tok = Tokenizer.from_file(os.path.join(INIT_DIR, "tokenizer.json"))
-        sd = torch.load(os.path.join(INIT_DIR, f"bit-{SIZE}-fp16.pt"), map_location="cpu", weights_only=False)["model"]
+        src_ckpt = os.path.join(INIT_DIR, "pretrain.pt")
+        if not os.path.exists(src_ckpt):
+            src_ckpt = os.path.join(INIT_DIR, f"bit-{SIZE}-fp16.pt")
+        sd = torch.load(src_ckpt, map_location="cpu", weights_only=False)["model"]
         init_ckpt = os.path.join(TMP, "init.pt")
         torch.save({"model": {k: v.float() for k, v in sd.items()}}, init_ckpt)
-        log(f"continuing from {INIT_DIR}")
+        log(f"continuing from {src_ckpt}")
     else:
         tok = B.train_tokenizer(tokenizer_sample(files, qa_texts, TOK_CHARS))
     tok_path = os.path.join(OUT, "tokenizer.json")
     tok.save(tok_path)
     log(f"tokenizer: {tok.get_vocab_size():,} tokens")
 
-    # Plan: how fast it trains and tokenizes decides how much text it reads.
-    step_s, mem, micro, accum = measure_speed(qa_dir)
+    # Plan: how fast it trains (measured in a child process, so this one never holds GPU memory) and how fast
+    # it tokenizes decide how much text it reads.
+    step_s, mem, micro, accum = measure_in_child(qa_dir)
     world = max(1, torch.cuda.device_count())
     per_step = micro * accum * SEQ_PRE * world
     tps = per_step / step_s * (0.9 if world > 1 else 1.0)
-    rate = tokenize_rate(tok, files)
-    avail = left() - RESERVE_MIN * 60
-    pre_s = avail / (1 + tps / rate)
-    total_tokens = int(tps * pre_s * 1.05)
-    log(f"speed: {step_s:.2f} s/step on one GPU ({mem:.1f} GB), ~{tps:,.0f} tokens/s on {world}; tokenizer "
-        f"{rate:,.0f} tokens/s; plan: read {total_tokens / 1e6:,.0f}M tokens over {pre_s / 3600:.1f} h")
-    data = tokenize_corpus(tok, files, total_tokens, B)
+    log(f"speed: {step_s:.2f} s/step on one GPU ({mem:.1f} GB), ~{tps:,.0f} tokens/s on {world}")
+    if SKIP_PRETRAIN:
+        pre_ckpt = init_ckpt
+        log("skipping pretraining: starting from the given weights")
+    else:
+        rate = tokenize_rate(tok, files)
+        avail = left() - RESERVE_MIN * 60
+        pre_s = avail / (1 + tps / rate)
+        total_tokens = int(tps * pre_s * 1.05)
+        log(f"tokenizer {rate:,.0f} tokens/s; plan: read {total_tokens / 1e6:,.0f}M tokens over {pre_s / 3600:.1f} h")
+        data = tokenize_corpus(tok, files, total_tokens, B)
 
-    # 1. Pretraining.
-    pre_steps = max(20, int((left() - RESERVE_MIN * 60) * tps / per_step))
-    pre_ckpt = os.path.join(OUT, "pretrain.pt")
-    run_workers({"mode": "pretrain", "qa_dir": qa_dir, "data": [(p, n) for p, n in data.values() if n > SEQ_PRE * 4],
-                 "steps": pre_steps, "warm": min(300, pre_steps // 10 + 1), "lr": 3e-4 if init_ckpt else 6e-4,
-                 "init": init_ckpt,
-                 "out": pre_ckpt, "save_every_s": 1800, "log_every": 5 if SMOKE else 100,
-                 "micro": micro, "accum": accum})
-    log("pretraining done")
+        # 1. Pretraining.
+        pre_steps = max(20, int((left() - RESERVE_MIN * 60) * tps / per_step))
+        pre_ckpt = os.path.join(OUT, "pretrain.pt")
+        run_workers({"mode": "pretrain", "qa_dir": qa_dir, "data": [(p, n) for p, n in data.values() if n > SEQ_PRE * 4],
+                     "steps": pre_steps, "warm": min(300, pre_steps // 10 + 1), "lr": 3e-4 if init_ckpt else 6e-4,
+                     "init": init_ckpt,
+                     "out": pre_ckpt, "save_every_s": 1800, "log_every": 5 if SMOKE else 100,
+                     "micro": micro, "accum": accum})
+        log("pretraining done")
 
     # 2. Instruction tuning on Bit's questions and chat data, each answer graded, each example on its own.
     ex = []
@@ -629,12 +643,15 @@ def main():
     np.savez(sft_npz, idx=idx, tgt=tgt, pos=pos, seg=seg)
     sft_tokens = sum(len(x) + len(y) for x, y in ex)
     sft_budget_s = max(60.0, left() - (2 if SMOKE else 30) * 60)
-    sft_steps = int(min(sft_budget_s / (step_s * 1.25), 2.0 * len(idx) / (micro * world * accum)))
+    # Half the rows per micro-batch, twice the accumulation: same rows per step, less GPU memory (the attention
+    # mask that keeps packed examples apart costs memory the reading stage does not need).
+    sft_micro, sft_accum = max(1, micro // 2), accum * (2 if micro > 1 else 1)
+    sft_steps = int(min(sft_budget_s / (step_s * 1.3), SFT_EPOCHS * len(idx) / (sft_micro * world * sft_accum)))
     log(f"instruction tuning: {len(ex):,} examples, {sft_tokens / 1e6:.1f}M tokens in {len(idx):,} rows; {sft_steps:,} steps")
     sft_ckpt = os.path.join(OUT, "sft.pt")
     run_workers({"mode": "sft", "qa_dir": qa_dir, "data": sft_npz, "init": pre_ckpt, "steps": max(10, sft_steps),
-                 "warm": 50, "lr": 1e-4, "out": sft_ckpt, "save_every_s": 1800, "log_every": 5 if SMOKE else 50,
-                 "micro": micro, "accum": accum})
+                 "warm": 50, "lr": SFT_LR, "out": sft_ckpt, "save_every_s": 1800, "log_every": 5 if SMOKE else 50,
+                 "micro": sft_micro, "accum": sft_accum})
     log("instruction tuning done")
 
     # 3. Grade, then export the GGUF for the app.
@@ -655,5 +672,17 @@ def main():
     log(f"done: {gguf_out} ({os.path.getsize(gguf_out) / 1e6:.0f} MB)")
 
 
+def measure_in_child(qa_dir):
+    out = subprocess.run([sys.executable, os.path.abspath(__file__), "--measure", qa_dir],
+                         capture_output=True, text=True, env=os.environ.copy())
+    if out.returncode != 0:
+        print(out.stdout[-3000:], out.stderr[-3000:], flush=True)
+        raise RuntimeError("speed measurement failed")
+    return tuple(json.loads(out.stdout.strip().splitlines()[-1]))
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 2 and sys.argv[1] == "--measure":
+        print(json.dumps(list(measure_speed(sys.argv[2]))), flush=True)
+    else:
+        main()

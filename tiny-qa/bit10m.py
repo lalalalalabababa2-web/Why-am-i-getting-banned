@@ -597,13 +597,16 @@ class Bit10M(nn.Module):
             nn.init.normal_(b.wo.weight, std=0.02 / math.sqrt(2 * L))
             nn.init.normal_(b.down.weight, std=0.02 / math.sqrt(2 * L))
 
-    def forward(self, idx, pos, mask=None, cache=None):
+    def forward(self, idx, pos, mask=None, cache=None, return_hidden=False):
         cos, sin = rope_tables(pos)
         cos, sin = cos[:, None], sin[:, None]          # broadcast over heads
         x = self.emb(idx)
         for i, b in enumerate(self.blocks):
             x = b(x, cos, sin, mask, None if cache is None else cache[i])
-        return self.norm(x) @ self.emb.weight.T        # output layer shares the token table
+        x = self.norm(x)
+        if return_hidden:       # the caller projects only the positions it grades (saves GPU memory)
+            return x
+        return x @ self.emb.weight.T                    # output layer shares the token table
 
 
 def n_params(m):
