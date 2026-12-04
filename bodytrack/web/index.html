@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f8f7f4" />
+    <link rel="icon" href="/favicon.png" />
+    <meta name="description" content="Track full-body movement in real time with your camera." />
+    <title>Bodytrack Studio</title>
+    <script type="module" src="/src/main.js"></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="shell topbar">
+        <div class="brand">
+          <span class="brand-mark"><i data-lucide="person-standing" aria-hidden="true"></i></span>
+          <span>bodytrack<span class="brand-light"> studio</span></span>
+        </div>
+        <span class="privacy"><i data-lucide="shield-check" aria-hidden="true"></i> On-device processing</span>
+      </div>
+    </header>
+
+    <main class="shell">
+      <div class="intro">
+        <p class="section-label"><span></span> FULL-BODY TRACKING</p>
+        <h1>Motion, mapped.</h1>
+        <p class="intro-copy">55 body points tracked in real time with your camera.</p>
+      </div>
+
+      <div class="workspace">
+        <section class="panel camera" aria-labelledby="camera-title">
+          <header class="panel-header">
+            <h2 id="camera-title"><i data-lucide="video" aria-hidden="true"></i> Camera feed</h2>
+            <div class="feed-options">
+              <select id="camera-facing" class="view-select" aria-label="Camera">
+                <option value="user">Front camera</option>
+                <option value="environment">Rear camera</option>
+              </select>
+              <span class="feed-status" id="feed-status" role="status"><span></span><span id="feed-label">Demo mode</span></span>
+            </div>
+          </header>
+          <div class="viewfinder" id="viewfinder">
+            <img id="demo-image" src="/demo-body.webp" alt="A person standing with both hands raised" />
+            <video id="camera-video" autoplay muted playsinline hidden aria-label="Live camera feed"></video>
+            <canvas id="overlay" aria-hidden="true"></canvas>
+            <div class="frame-guide" aria-hidden="true"></div>
+            <span id="source-label" class="view-label source-label"><span></span><span id="source-name">SAMPLE IMAGE</span></span>
+            <span class="view-label resolution" id="resolution" aria-hidden="true"></span>
+            <span class="view-label engine-label" id="engine" title="Inference backend · model · frame path"></span>
+            <button class="button expanded-close" type="button" id="close-fullscreen" aria-label="Close expanded feed" hidden><i data-lucide="x" aria-hidden="true"></i></button>
+          </div>
+          <div class="camera-controls">
+            <button class="button primary" id="camera-button" type="button">
+              <i data-lucide="video" aria-hidden="true"></i><span id="camera-action">Start camera</span>
+            </button>
+            <button class="button secondary" type="button" id="demo-button" aria-pressed="true">
+              <i data-lucide="image" aria-hidden="true"></i> Demo image
+            </button>
+            <label class="tracking-control">
+              <span>Model</span>
+              <select id="model" class="view-select">
+                <option value="lite">Lite · fastest</option>
+                <option value="full" selected>Full · balanced</option>
+                <option value="heavy">Heavy · most precise</option>
+              </select>
+            </label>
+            <button class="button expand" type="button" id="fullscreen-button" aria-label="Expand camera feed" title="Expand camera feed">
+              <i data-lucide="maximize" aria-hidden="true"></i>
+            </button>
+          </div>
+          <p class="notice" id="camera-notice" role="alert" hidden></p>
+        </section>
+
+        <aside class="sidebar" aria-label="Tracking information and settings">
+          <section class="panel tracking" aria-labelledby="tracking-title">
+            <header class="panel-header">
+              <h2 id="tracking-title"><i data-lucide="scan-line" aria-hidden="true"></i> Tracking overview</h2>
+            </header>
+            <div class="stats">
+              <div class="stat">
+                <span class="stat-icon"><i data-lucide="crosshair" aria-hidden="true"></i></span>
+                <div><div class="stat-label">Visible points</div><div class="stat-value" id="landmarks">—</div></div>
+              </div>
+              <div class="stat">
+                <span class="stat-icon"><i data-lucide="activity" aria-hidden="true"></i></span>
+                <div><div class="stat-label">Tracking rate</div><div class="stat-value" id="fps">—</div></div>
+              </div>
+              <div class="stat">
+                <span class="stat-icon"><i data-lucide="timer" aria-hidden="true"></i></span>
+                <div><div class="stat-label">Frame → points</div><div class="stat-value" id="latency">—</div></div>
+              </div>
+              <div class="stat">
+                <span class="stat-icon"><i data-lucide="cpu" aria-hidden="true"></i></span>
+                <div><div class="stat-label">Model time per frame</div><div class="stat-value" id="infer">—</div></div>
+              </div>
+              <div class="stat">
+                <span class="stat-icon"><i data-lucide="video" aria-hidden="true"></i></span>
+                <div><div class="stat-label">Camera FPS</div><div class="stat-value" id="camera-fps">—</div></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel settings" aria-labelledby="settings-title">
+            <header class="panel-header">
+              <h2 id="settings-title"><i data-lucide="sliders-horizontal" aria-hidden="true"></i> Settings</h2>
+            </header>
+            <div class="settings-list">
+              <label class="setting"><span>Show points</span><input id="show-landmarks" type="checkbox" role="switch" checked /><span class="switch" aria-hidden="true"></span></label>
+              <label class="setting"><span>Show connections</span><input id="show-connections" type="checkbox" role="switch" checked /><span class="switch" aria-hidden="true"></span></label>
+              <label class="setting"><span>Spine, neck &amp; limb points</span><input id="extra-points" type="checkbox" role="switch" checked /><span class="switch" aria-hidden="true"></span></label>
+              <label class="setting"><span>Latency compensation</span><input id="predict" type="checkbox" role="switch" checked /><span class="switch" aria-hidden="true"></span></label>
+              <label class="setting"><span>Mirror view</span><input id="mirror" type="checkbox" role="switch" /><span class="switch" aria-hidden="true"></span></label>
+              <label class="setting select-setting"><span>Smoothing</span>
+                <select id="smoothing" class="view-select">
+                  <option value="off">Off · raw</option>
+                  <option value="light" selected>Light</option>
+                  <option value="strong">Strong</option>
+                </select>
+              </label>
+            </div>
+          </section>
+          <div class="tip"><i data-lucide="info" aria-hidden="true"></i><p>Step back until your head and feet are in the frame. Even, bright light keeps the points steady and lets the camera run at full speed.</p></div>
+        </aside>
+      </div>
+
+      <footer><span><i data-lucide="lock-keyhole" aria-hidden="true"></i> Camera frames stay on your device.</span><span>Powered by MediaPipe</span></footer>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,4 @@
+.cache/
+out/
+# Signing key: made by build-apk.sh on first run, kept out of git.
+bodytrack.jks
