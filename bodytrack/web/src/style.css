@@ -335,6 +335,9 @@ h2 svg {
 .tracking-control select {
   min-height: 37px;
 }
+.tracking-control + .tracking-control {
+  margin-left: 0;
+}
 .button {
   border: 1px solid var(--line);
   background: var(--paper);

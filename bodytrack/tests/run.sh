@@ -5,7 +5,7 @@
 # usage: tests/run.sh [built.apk]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-apk=${1:-$here/../out/BodytrackStudio-2.0.apk}
+apk=${1:-$here/../out/BodytrackStudio-2.1.apk}
 video=$("$here/make-video.sh")
 web=$(mktemp -d)
 unzip -q "$apk" 'assets/web/*' -d "$web"

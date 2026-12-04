@@ -24,7 +24,7 @@
       <div class="intro">
         <p class="section-label"><span></span> FULL-BODY TRACKING</p>
         <h1>Motion, mapped.</h1>
-        <p class="intro-copy">55 body points tracked in real time with your camera.</p>
+        <p class="intro-copy">55 body points per person for up to 6 people, or crowds of 100+ in one pass, tracked in real time with your camera.</p>
       </div>
 
       <div class="workspace">
@@ -57,11 +57,30 @@
               <i data-lucide="image" aria-hidden="true"></i> Demo image
             </button>
             <label class="tracking-control">
+              <span>People</span>
+              <select id="people" class="view-select">
+                <optgroup label="Detailed · 55 points each">
+                  <option value="1">1 · fastest</option>
+                  <option value="2">2</option>
+                  <option value="3" selected>3</option>
+                  <option value="4">4</option>
+                  <option value="6">6</option>
+                </optgroup>
+                <optgroup label="Crowd · one pass for everyone">
+                  <option value="25">25</option>
+                  <option value="50">50</option>
+                  <option value="100">100</option>
+                  <option value="200">200</option>
+                </optgroup>
+              </select>
+            </label>
+            <label class="tracking-control model-control">
               <span>Model</span>
               <select id="model" class="view-select">
                 <option value="lite">Lite · fastest</option>
                 <option value="full" selected>Full · balanced</option>
                 <option value="heavy">Heavy · most precise</option>
+                <option value="crowd">Crowd · RTMO, 100+ people</option>
               </select>
             </label>
             <button class="button expand" type="button" id="fullscreen-button" aria-label="Expand camera feed" title="Expand camera feed">
@@ -77,6 +96,10 @@
               <h2 id="tracking-title"><i data-lucide="scan-line" aria-hidden="true"></i> Tracking overview</h2>
             </header>
             <div class="stats">
+              <div class="stat">
+                <span class="stat-icon"><i data-lucide="users" aria-hidden="true"></i></span>
+                <div><div class="stat-label">People tracked</div><div class="stat-value" id="people-count">—</div></div>
+              </div>
               <div class="stat">
                 <span class="stat-icon"><i data-lucide="crosshair" aria-hidden="true"></i></span>
                 <div><div class="stat-label">Visible points</div><div class="stat-value" id="landmarks">—</div></div>
@@ -119,7 +142,7 @@
               </label>
             </div>
           </section>
-          <div class="tip"><i data-lucide="info" aria-hidden="true"></i><p>Step back until your head and feet are in the frame. Even, bright light keeps the points steady and lets the camera run at full speed.</p></div>
+          <div class="tip"><i data-lucide="info" aria-hidden="true"></i><p>Step back until your head and feet are in the frame. Even, bright light keeps the points steady and lets the camera run at full speed. In detailed mode each extra person costs one more model run per frame: set People to 1 for the highest frame rate. Crowd mode (25 and up) finds everyone in one pass, so its cost doesn't grow with the crowd.</p></div>
         </aside>
       </div>
 

@@ -4,19 +4,20 @@ import '@fontsource/ibm-plex-mono/latin-500.css';
 import './style.css';
 import {
   Activity, Cpu, Crosshair, Image, Info, LockKeyhole, Maximize, PersonStanding,
-  ScanLine, ShieldCheck, SlidersHorizontal, Timer, Video, X, createIcons,
+  ScanLine, ShieldCheck, SlidersHorizontal, Timer, Users, Video, X, createIcons,
 } from 'lucide';
 import {
   BASE_CONNECTIONS, BASE_COUNT, DEMO_POSE, FULL_CONNECTIONS, SIDE, STRIDE,
   TOTAL_COUNT, expandPose,
 } from './skeleton.js';
-import { PoseFilter, SMOOTHING } from './filter.js';
+import { SMOOTHING } from './filter.js';
+import { PoseTracker } from './tracker.js';
 import TrackingWorker from './worker.js?worker';
 
 createIcons({
   icons: {
     Activity, Cpu, Crosshair, Image, Info, LockKeyhole, Maximize, PersonStanding,
-    ScanLine, ShieldCheck, SlidersHorizontal, Timer, Video, X,
+    ScanLine, ShieldCheck, SlidersHorizontal, Timer, Users, Video, X,
   },
 });
 
@@ -31,6 +32,7 @@ const cameraButton = $('camera-button');
 const facingSelect = $('camera-facing');
 const modelSelect = $('model');
 const smoothingSelect = $('smoothing');
+const peopleSelect = $('people');
 const fullscreenButton = $('fullscreen-button');
 const closeFullscreen = $('close-fullscreen');
 const showPoints = $('show-landmarks');
@@ -43,6 +45,7 @@ const notice = $('camera-notice');
 const resolution = $('resolution');
 const engineLabel = $('engine');
 const statPoints = $('landmarks');
+const statPeople = $('people-count');
 const statFps = $('fps');
 const statLatency = $('latency');
 const statInfer = $('infer');
@@ -50,6 +53,8 @@ const statCamera = $('camera-fps');
 
 const params = new URLSearchParams(location.search);
 const FORCE_VIDEO_PIPELINE = params.get('pipeline') === 'video';
+// ?debug=1 exposes who is drawn where (label and mid-hip) for the tests.
+const DEBUG = params.get('debug') === '1';
 const FORCE_CPU = params.get('delegate') === 'cpu';
 const FORCE_GPU = params.get('delegate') === 'gpu'; // testing: GPU even on software GL
 const FALLBACK_MAX_SIDE = 960; // frames sent through the fallback path are scaled to this
@@ -64,7 +69,22 @@ let session;
 
 const SETTINGS_KEY = 'bodytrack.settings.v1';
 const switches = { showPoints, showLines, extraPoints, predictToggle, mirrorToggle };
-const selects = { facingSelect, modelSelect, smoothingSelect };
+const selects = { facingSelect, modelSelect, smoothingSelect, peopleSelect };
+const maxPeople = () => Number(peopleSelect.value) || 1;
+// More than 6 people: the crowd engine (one pass for everyone) replaces the
+// detailed model, which runs once per person.
+const CROWD_FROM = 7;
+let detailModel = 'full';
+const engineModel = () => (maxPeople() >= CROWD_FROM ? 'crowd' : modelSelect.value);
+
+function syncModel() {
+  if (maxPeople() >= CROWD_FROM) {
+    if (modelSelect.value !== 'crowd') detailModel = modelSelect.value;
+    modelSelect.value = 'crowd';
+  } else if (modelSelect.value === 'crowd') {
+    modelSelect.value = detailModel;
+  }
+}
 
 function restoreSettings() {
   let saved = {};
@@ -114,18 +134,34 @@ function canStreamFrames() {
 
 // ---------- drawing ----------
 
-const PALETTE = [
-  { line: '#c8baff', ring: '#7154c4' }, // centre line
-  { line: '#ff9b78', ring: '#de4d2d' }, // person's left
-  { line: '#84e9ca', ring: '#25856e' }, // person's right
+// Per person: [centre line, person's left, person's right]. P1 keeps the
+// original colours; others get their own hue, left a little warmer and
+// stronger than right.
+const FIRST_PALETTE = [
+  { line: '#c8baff', ring: '#7154c4' },
+  { line: '#ff9b78', ring: '#de4d2d' },
+  { line: '#84e9ca', ring: '#25856e' },
 ];
+const PERSON_HUES = [48, 200, 330, 100, 270, 20, 170];
+function paletteFor(label) {
+  if (label <= 1) return FIRST_PALETTE;
+  const hue = PERSON_HUES[(label - 2) % PERSON_HUES.length];
+  const tone = (shift, sat, light, ringLight) => ({
+    line: `hsl(${hue + shift} ${sat}% ${light}%)`,
+    ring: `hsl(${hue + shift} ${sat}% ${ringLight}%)`,
+  });
+  return [tone(0, 85, 76, 38), tone(14, 95, 64, 34), tone(-14, 70, 84, 42)];
+}
 const expanded = new Float32Array(TOTAL_COUNT * STRIDE);
 const screenX = new Float32Array(TOTAL_COUNT);
 const screenY = new Float32Array(TOTAL_COUNT);
 const level = new Uint8Array(TOTAL_COUNT); // 0 hidden, 1 uncertain, 2 confident
 
-/** Draws a pose (BASE_COUNT points) and returns how many points are visible. */
-function draw(base) {
+/**
+ * Draws people ([{ label, pose }], pose: BASE_COUNT points) and returns how
+ * many points are visible in total.
+ */
+function draw(people, labelled = false) {
   const width = viewfinder.clientWidth;
   const height = viewfinder.clientHeight;
   const dpr = window.devicePixelRatio || 1;
@@ -137,7 +173,7 @@ function draw(base) {
   }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, width, height);
-  if (!base) return 0;
+  if (!people.length) return 0;
 
   const live = mode !== 'demo';
   const sourceWidth = live ? video.videoWidth : demoImage.naturalWidth;
@@ -150,13 +186,119 @@ function draw(base) {
   const drawHeight = sourceHeight * k;
   const left = (width - drawWidth) / 2;
   const top = (height - drawHeight) * (contain ? 0.5 : 0.31);
+  const place = { left, top, drawWidth, drawHeight, r: Math.min(4.4, Math.max(2.4, width / 170)) };
+  let visible = 0;
+  if (people.length > CROWD_DRAW) return drawCrowd(people, place);
+  for (const person of people) visible += drawPerson(person, place, labelled);
+  ctx.globalAlpha = 1;
+  return visible;
+}
 
+// Above this many people, everyone is drawn in a handful of batched paths
+// (one per colour) instead of ~20 canvas calls each, without name tags. A
+// person's colours come from their label, in CROWD_COLOURS groups.
+const CROWD_DRAW = 12;
+const CROWD_COLOURS = 8;
+const CROWD_PALETTES = Array.from({ length: CROWD_COLOURS }, (_, g) => paletteFor(g + 1));
+const crowdX = new Float32Array(TOTAL_COUNT);
+const crowdY = new Float32Array(TOTAL_COUNT);
+const crowdLevel = new Uint8Array(TOTAL_COUNT);
+
+function drawCrowd(people, { left, top, drawWidth, drawHeight, r }) {
+  const extra = extraPoints.checked;
+  const count = extra ? TOTAL_COUNT : BASE_COUNT;
+  const connections = extra ? FULL_CONNECTIONS : BASE_CONNECTIONS;
+  const mirror = mirrorToggle.checked;
+  const outline = new Path2D();
+  const paths = () => [new Path2D(), new Path2D(), new Path2D()];
+  const lines = Array.from({ length: CROWD_COLOURS }, paths);
+  const points = Array.from({ length: CROWD_COLOURS }, paths);
+  const used = new Uint8Array(CROWD_COLOURS);
+  let visible = 0;
+  const sizes = [];
+  for (const { label, pose: base } of people) {
+    const group = (label - 1) % CROWD_COLOURS;
+    const pose = extra ? expandPose(base, expanded) : base;
+    let minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < count; i++) {
+      const x = pose[i * STRIDE], y = pose[i * STRIDE + 1], v = pose[i * STRIDE + 3];
+      const inside = x >= -0.01 && x <= 1.01 && y >= -0.01 && y <= 1.01;
+      crowdLevel[i] = !inside || v < 0.5 ? 0 : 1;
+      if (!crowdLevel[i]) continue;
+      visible++;
+      crowdX[i] = left + (mirror ? 1 - x : x) * drawWidth;
+      crowdY[i] = top + y * drawHeight;
+      if (crowdY[i] < minY) minY = crowdY[i];
+      if (crowdY[i] > maxY) maxY = crowdY[i];
+    }
+    const height = maxY - minY;
+    if (!(height > 0)) continue;
+    sizes.push(height);
+    used[group] = 1;
+    // Points scale with the person: a far-away body gets small dots.
+    const radius = Math.min(r, Math.max(1.1, height / 55));
+    if (showLines.checked) {
+      for (const [a, b] of connections) {
+        if (!crowdLevel[a] || !crowdLevel[b]) continue;
+        outline.moveTo(crowdX[a], crowdY[a]);
+        outline.lineTo(crowdX[b], crowdY[b]);
+        const side = SIDE[a] === SIDE[b] ? SIDE[a] : 0;
+        lines[group][side].moveTo(crowdX[a], crowdY[a]);
+        lines[group][side].lineTo(crowdX[b], crowdY[b]);
+      }
+    }
+    if (showPoints.checked) {
+      for (let i = 0; i < count; i++) {
+        if (!crowdLevel[i]) continue;
+        const pr = i < BASE_COUNT ? radius : radius * 0.7;
+        points[group][SIDE[i]].moveTo(crowdX[i] + pr, crowdY[i]);
+        points[group][SIDE[i]].arc(crowdX[i], crowdY[i], pr, 0, 2 * Math.PI);
+      }
+    }
+  }
+  sizes.sort((a, b) => a - b);
+  const typical = sizes.length ? sizes[sizes.length >> 1] : 100;
+  const width = Math.min(r * 0.53, Math.max(1, typical / 90));
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.globalAlpha = 1;
+  if (showLines.checked) {
+    ctx.strokeStyle = '#44251f9c';
+    ctx.lineWidth = width * 2;
+    ctx.stroke(outline);
+    ctx.lineWidth = width;
+    for (let g = 0; g < CROWD_COLOURS; g++) {
+      if (!used[g]) continue;
+      for (let side = 0; side < 3; side++) {
+        ctx.strokeStyle = CROWD_PALETTES[g][side].line;
+        ctx.stroke(lines[g][side]);
+      }
+    }
+  }
+  if (showPoints.checked) {
+    ctx.fillStyle = '#fff6e9';
+    ctx.lineWidth = Math.min(1.45, width);
+    for (let g = 0; g < CROWD_COLOURS; g++) {
+      if (!used[g]) continue;
+      for (let side = 0; side < 3; side++) {
+        ctx.fill(points[g][side]);
+        ctx.strokeStyle = CROWD_PALETTES[g][side].ring;
+        ctx.stroke(points[g][side]);
+      }
+    }
+  }
+  return visible;
+}
+
+function drawPerson({ label, pose: base }, { left, top, drawWidth, drawHeight, r }, labelled) {
+  const palette = paletteFor(labelled ? label : 1);
   const extra = extraPoints.checked;
   const pose = extra ? expandPose(base, expanded) : base;
   const count = extra ? TOTAL_COUNT : BASE_COUNT;
   const connections = extra ? FULL_CONNECTIONS : BASE_CONNECTIONS;
   const mirror = mirrorToggle.checked;
   let visible = 0;
+  let headX = 0, headY = Infinity;
   for (let i = 0; i < count; i++) {
     const x = pose[i * STRIDE];
     const y = pose[i * STRIDE + 1];
@@ -166,9 +308,12 @@ function draw(base) {
     if (level[i]) visible++;
     screenX[i] = left + (mirror ? 1 - x : x) * drawWidth;
     screenY[i] = top + y * drawHeight;
+    if (level[i] && screenY[i] < headY) {
+      headY = screenY[i];
+      headX = screenX[i];
+    }
   }
 
-  const r = Math.min(4.4, Math.max(2.4, width / 170));
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   for (const confidence of [1, 2]) {
@@ -193,7 +338,7 @@ function draw(base) {
           ctx.moveTo(screenX[a], screenY[a]);
           ctx.lineTo(screenX[b], screenY[b]);
         }
-        ctx.strokeStyle = PALETTE[side].line;
+        ctx.strokeStyle = palette[side].line;
         ctx.lineWidth = r * 0.53;
         ctx.stroke();
       }
@@ -210,13 +355,27 @@ function draw(base) {
         }
         ctx.fillStyle = '#fff6e9';
         ctx.fill();
-        ctx.strokeStyle = PALETTE[side].ring;
+        ctx.strokeStyle = palette[side].ring;
         ctx.lineWidth = 1.45;
         ctx.stroke();
       }
     }
   }
   ctx.globalAlpha = 1;
+  if (labelled && visible && Number.isFinite(headY)) {
+    // Name tag above the highest visible point.
+    const text = `P${label}`;
+    ctx.font = '500 11px "IBM Plex Mono", monospace';
+    const w = ctx.measureText(text).width + 10;
+    const x = headX - w / 2, y = headY - 26;
+    ctx.fillStyle = palette[0].ring;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, 17, 4);
+    ctx.fill();
+    ctx.fillStyle = '#fffaf2';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x + 5, y + 9);
+  }
   return visible;
 }
 
@@ -225,7 +384,7 @@ function pointTotal() {
 }
 
 function drawDemo() {
-  const visible = draw(DEMO_POSE);
+  const visible = draw([{ label: 1, pose: DEMO_POSE }]);
   setText(statPoints, demoImage.naturalWidth ? `${visible} / ${pointTotal()}` : '—');
 }
 
@@ -261,11 +420,11 @@ function setMode(next) {
   demoImage.hidden = live;
   updateResolution();
   if (mode === 'demo') drawDemo();
-  else draw(null);
+  else draw([]);
 }
 
 function resetStats() {
-  for (const el of [statFps, statLatency, statInfer, statCamera]) setText(el, '—');
+  for (const el of [statFps, statLatency, statInfer, statCamera, statPeople]) setText(el, '—');
   setText(engineLabel, '');
 }
 
@@ -350,7 +509,8 @@ async function startCamera() {
 
 function createSession() {
   const worker = new TrackingWorker({ name: 'pose-tracking' });
-  const filter = new PoseFilter();
+  const tracker = new PoseTracker();
+  tracker.setMaxPeople(maxPeople());
   const hasRvfc = typeof video.requestVideoFrameCallback === 'function';
   let ended = false;
   let inflight = false;
@@ -403,7 +563,7 @@ function createSession() {
     streamTrack = null;
     s.pipeline = 'video';
     inflight = false;
-    filter.reset();
+    tracker.reset();
     updateEngine();
   }
 
@@ -421,8 +581,27 @@ function createSession() {
         return;
       }
     }
-    if (msg.data) {
-      filter.update(msg.data, frameTime, msg.width / msg.height, SMOOTHING[smoothingSelect.value]);
+    const poses = [];
+    const looks = [];
+    const size = 33 * 5;
+    for (let n = 0; n < msg.count; n++) {
+      poses.push(msg.data.subarray(n * size, (n + 1) * size));
+      looks.push(msg.appearance ? msg.appearance.subarray(n * msg.appearanceSize, (n + 1) * msg.appearanceSize) : null);
+    }
+    tracker.update(poses, looks, frameTime, msg.width / msg.height, SMOOTHING[smoothingSelect.value], doneTime, msg.regions ?? null);
+    if (DEBUG) {
+      window.bodytrackFound = poses.map((p) => ({ x: (p[23 * 5] + p[24 * 5]) / 2, vis: p[11 * 5 + 3] }));
+      // Raw results, for replaying through the tracker offline (not crowds).
+      const log = (window.bodytrackLog ??= []);
+      if (log.length < 2000 && poses.length <= 12) {
+        log.push({
+          t: frameTime,
+          arrived: doneTime,
+          aspect: msg.width / msg.height,
+          poses: poses.map((p) => Array.from(p)),
+          looks: looks.map((l) => l && Array.from(l)),
+        });
+      }
     }
     stats.results++;
     stats.latency += doneTime - frameTime;
@@ -435,7 +614,7 @@ function createSession() {
       case 'ready':
         s.delegate = msg.delegate;
         s.model = msg.model;
-        filter.reset();
+        tracker.reset();
         updateEngine();
         if (pendingLoad) {
           pendingLoad.resolve();
@@ -498,7 +677,14 @@ function createSession() {
           reject(error);
         },
       };
-      worker.postMessage({ type: 'load', model, forceCpu: FORCE_CPU, forceGpu: FORCE_GPU, cpuMaxSide: CPU_MAX_SIDE });
+      worker.postMessage({
+        type: 'load',
+        model,
+        people: maxPeople(),
+        forceCpu: FORCE_CPU,
+        forceGpu: FORCE_GPU,
+        cpuMaxSide: CPU_MAX_SIDE,
+      });
     });
 
   function scheduleVideoFrame() {
@@ -552,13 +738,22 @@ function createSession() {
   function render(now) {
     if (ended) return;
     animation = requestAnimationFrame(render);
-    const base = filter.sample(now, predictToggle.checked);
-    if (base || drewPose) stats.visible = draw(base);
-    drewPose = Boolean(base);
+    const people = tracker.sample(now, predictToggle.checked);
+    if (people.length || drewPose) stats.visible = draw(people, maxPeople() > 1);
+    drewPose = people.length > 0;
+    if (DEBUG) {
+      window.bodytrackPeople = people.map(({ label, pose }) => ({
+        label,
+        x: (pose[23 * STRIDE] + pose[24 * STRIDE]) / 2,
+        y: (pose[23 * STRIDE + 1] + pose[24 * STRIDE + 1]) / 2,
+      }));
+    }
 
     if (now - stats.textSince >= 250) {
       stats.textSince = now;
-      setText(statPoints, base ? `${stats.visible} / ${pointTotal()}` : `0 / ${pointTotal()}`);
+      const total = pointTotal() * Math.max(1, people.length);
+      setText(statPoints, `${people.length ? stats.visible : 0} / ${total}`);
+      setText(statPeople, people.length);
     }
     const elapsed = now - stats.since;
     if (elapsed >= 1000) {
@@ -604,7 +799,12 @@ function createSession() {
     });
   };
 
-  s.resetFilter = () => filter.reset();
+  s.resetFilter = () => tracker.reset();
+
+  s.setPeople = (count) => {
+    tracker.setMaxPeople(count);
+    worker.postMessage({ type: 'people', count });
+  };
 
   s.end = () => {
     if (ended) return;
@@ -627,7 +827,7 @@ async function startTracking() {
   session = s;
   setFeedLabel('Loading model…');
   try {
-    await s.load(modelSelect.value);
+    await s.load(engineModel());
     if (s.ended) return;
     setMode('live');
     s.run();
@@ -661,8 +861,24 @@ facingSelect.addEventListener('change', () => {
 });
 
 modelSelect.addEventListener('change', () => {
+  // Picking the crowd engine means a crowd; picking a detailed model means
+  // at most 6 people.
+  if (modelSelect.value === 'crowd' && maxPeople() < CROWD_FROM) peopleSelect.value = '50';
+  if (modelSelect.value !== 'crowd') {
+    detailModel = modelSelect.value;
+    if (maxPeople() >= CROWD_FROM) peopleSelect.value = '6';
+  }
   saveSettings();
-  if (mode === 'live' && session) session.changeModel(modelSelect.value);
+  session?.setPeople(maxPeople());
+  if (mode === 'live' && session && session.model !== engineModel()) session.changeModel(engineModel());
+});
+
+peopleSelect.addEventListener('change', () => {
+  syncModel();
+  saveSettings();
+  session?.setPeople(maxPeople());
+  if (mode === 'live' && session && session.model !== engineModel()) session.changeModel(engineModel());
+  if (mode === 'demo') drawDemo();
 });
 
 smoothingSelect.addEventListener('change', () => {
@@ -718,4 +934,6 @@ window.addEventListener('pagehide', stopAll);
 window.addEventListener('handtrack:background', stopAll);
 
 restoreSettings();
+if (modelSelect.value !== 'crowd') detailModel = modelSelect.value;
+syncModel();
 stopAll();

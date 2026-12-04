@@ -10,7 +10,7 @@ import zipfile
 
 # Already compressed or barely compressible: store them, so the WebView can
 # read them without inflating. resources.arsc must be stored for API 30+.
-STORE = (".png", ".webp", ".woff", ".woff2", ".task", "resources.arsc")
+STORE = (".png", ".webp", ".woff", ".woff2", ".task", ".onnx", "resources.arsc")
 EPOCH = (1980, 1, 1, 0, 0, 0)
 
 

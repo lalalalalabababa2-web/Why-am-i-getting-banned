@@ -25,14 +25,25 @@ export const SMOOTHING = {
 // Picked with bodytrack/tools/filter-sim.mjs (grid search for the lowest
 // error in motion at a given jitter at rest), backed off from the most
 // aggressive values because real landmarks have outliers white noise lacks.
+const BODY = [11, 12, 23, 24]; // shoulders and hips: where the body is going
+const MAX_DRIFT = 1.5; // torsos the whole body may be carried on between results
+
 export const TUNING = {
   velocityCutoff: 12, // Hz, low-pass on the velocity used for prediction
   deadzone: 0.4, // torso/s below which nothing is predicted
   deadzoneRamp: 0.6, // torso/s over which prediction fades in
   maxPredictMs: 80,
+  // Glitch rejection: a point that lands further from where it was heading
+  // than a body part can move (glitchSpeed torso/s, at least glitchMin
+  // torsos) while the rest of the body agrees with its prediction is a
+  // misdetection. It is held on its prediction for up to glitchFrames
+  // results; if it is still there after that, it was real and the point
+  // jumps to it. glitchFrames 0 turns this off.
+  glitchSpeed: 12,
+  glitchMin: 0.45,
+  glitchFrames: 2,
 };
 const HOLD_MS = 160; // keep drawing a lost pose this long (at least)
-const JUMP_TORSOS = 1.2; // a point moving further than this in one frame is re-seeded
 const VISIBLE = 0.5;
 
 export class PoseFilter {
@@ -43,6 +54,8 @@ export class PoseFilter {
     this.deriv = new Float32Array(this.n * 3);
     this.vel = new Float32Array(this.n * 3);
     this.vis = new Float32Array(this.n);
+    this.glitch = new Uint8Array(this.n);
+    this.jumps = new Float32Array(this.n);
     this.out = new Float32Array(this.n * STRIDE);
     this.reset();
   }
@@ -50,8 +63,10 @@ export class PoseFilter {
   reset() {
     this.has = false;
     this.interval = 33; // ms between results, smoothed
+    this.updates = 0; // results since the last fresh start
     this.t = 0;
     this.seen = -Infinity;
+    this.arrived = -Infinity;
     this.scale = 0.3;
     this.aspect = 1;
   }
@@ -74,32 +89,73 @@ export class PoseFilter {
    * @param {number} t capture time of the frame, ms (performance.now clock)
    * @param {number} aspect frame width / height
    * @param {{minCutoff:number,beta:number,dCutoff:number}|null} cfg
+   * @param {number} [arrived] when the result reached the page, ms; the hold
+   *   on screen counts from here, so slow multi-person frames don't flicker
    */
-  update(raw, t, aspect, cfg) {
+  update(raw, t, aspect, cfg, arrived = t) {
     const { n, pos, deriv, vel, vis } = this;
     const measured = this.measureScale(raw, aspect);
     if (measured > 0.02) {
       this.scale = this.has ? this.scale + 0.2 * (measured - this.scale) : measured;
     }
     this.aspect = aspect;
-    const fresh = !this.has || t - this.seen > this.hold() * 2 || t <= this.t;
-    if (!fresh) this.interval += 0.1 * (Math.min(t - this.t, 1000) - this.interval);
-    const dt = fresh ? 0 : clamp((t - this.t) / 1000, 0.001, 0.25);
+    // Start over after a long gap. Crowd tracks are refreshed only every few
+    // results by design, so a gap under a second keeps the speed.
+    const fresh = !this.has || t - this.seen > Math.max(this.hold() * 2, 1500) || t <= this.t;
+    if (!fresh) {
+      const gap = Math.min(t - this.t, 1500);
+      this.interval = this.updates === 1 ? Math.max(this.interval, gap) : this.interval + 0.2 * (gap - this.interval);
+    }
+    this.updates = fresh ? 1 : this.updates + 1;
+    const dt = fresh ? 0 : clamp((t - this.t) / 1000, 0.001, 1);
     const scale = Math.max(this.scale, 0.04);
+    const { glitch, jumps } = this;
+
+    // How far each point landed from where it was heading, in torsos.
+    let counted = 0;
+    for (let i = 0; i < n; i++) {
+      const r = i * 5, o = i * 3;
+      jumps[i] = fresh
+        ? 0
+        : Math.hypot((raw[r] - pos[o] - vel[o] * dt) * aspect, raw[r + 1] - pos[o + 1] - vel[o + 1] * dt) / scale;
+      if (raw[r + 3] >= VISIBLE) counted++;
+    }
+    const { glitchSpeed, glitchMin, glitchFrames } = this.tuning;
+    const limit = Math.max(glitchMin, glitchSpeed * dt);
+    // The body as a whole agrees with its prediction when the median visible
+    // point does; then a lone far-off point is a glitch, not a move.
+    let bodySteady = false;
+    if (!fresh && counted >= 8) {
+      const visible = [];
+      for (let i = 0; i < n; i++) if (raw[i * 5 + 3] >= VISIBLE) visible.push(jumps[i]);
+      visible.sort((a, b) => a - b);
+      bodySteady = visible[visible.length >> 1] < limit * 0.35;
+    }
 
     for (let i = 0; i < n; i++) {
       const r = i * 5, o = i * 3;
       const v = raw[r + 3];
-      const jump = Math.hypot((raw[r] - pos[o]) * aspect, raw[r + 1] - pos[o + 1]) / scale;
-      if (fresh || jump > JUMP_TORSOS || (vis[i] < VISIBLE && v >= VISIBLE)) {
+      if (!fresh && bodySteady && jumps[i] > limit && glitch[i] < glitchFrames && vis[i] >= VISIBLE) {
+        // Hold on the prediction, and trust this point a little less.
+        glitch[i]++;
+        for (let k = 0; k < 3; k++) {
+          pos[o + k] += vel[o + k] * dt * 0.5;
+          vel[o + k] *= 0.5;
+        }
+        vis[i] *= 0.85;
+        continue;
+      }
+      if (fresh || jumps[i] > limit || (vis[i] < VISIBLE && v >= VISIBLE)) {
         pos[o] = raw[r];
         pos[o + 1] = raw[r + 1];
         pos[o + 2] = raw[r + 2];
         deriv.fill(0, o, o + 3);
         vel.fill(0, o, o + 3);
         vis[i] = v;
+        glitch[i] = 0;
         continue;
       }
+      glitch[i] = 0;
 
       let a = 1;
       if (cfg) {
@@ -125,12 +181,30 @@ export class PoseFilter {
     this.has = true;
     this.t = t;
     this.seen = t;
+    this.arrived = arrived;
+  }
+
+  /**
+   * Where each point should be at time t (ms) by its velocity alone, for
+   * matching new detections to this body. Fills `out` with x, y, z, visibility.
+   */
+  expected(t, out = new Float32Array(this.n * STRIDE)) {
+    const { n, pos, vel, vis } = this;
+    const h = clamp(t - this.t, 0, 600) / 1000;
+    for (let i = 0; i < n; i++) {
+      const o = i * 3, w = i * STRIDE;
+      out[w] = pos[o] + vel[o] * h;
+      out[w + 1] = pos[o + 1] + vel[o + 1] * h;
+      out[w + 2] = pos[o + 2] + vel[o + 2] * h;
+      out[w + 3] = vis[i];
+    }
+    return out;
   }
 
   // A lost pose stays on screen for a few result intervals, so slow models
   // (heavy on CPU) don't flicker between results.
   hold() {
-    return clamp(this.interval * 2.5, HOLD_MS, 700);
+    return clamp(this.interval * 2.5, HOLD_MS, 1200);
   }
 
   /**
@@ -138,12 +212,33 @@ export class PoseFilter {
    * Returns null when no pose was seen recently.
    */
   sample(now, predict) {
-    if (!this.has || now - this.seen > this.hold()) return null;
+    if (!this.has || now - this.arrived > this.hold()) return null;
     const { n, pos, vel, vis, out, aspect } = this;
     const scale = Math.max(this.scale, 0.04);
     const { deadzone, deadzoneRamp, maxPredictMs } = this.tuning;
-    const h = predict ? clamp(now - this.t, 0, maxPredictMs) / 1000 : 0;
+    const ahead = predict ? Math.max(0, now - this.t) / 1000 : 0;
+    const h = Math.min(ahead, maxPredictMs / 1000);
     const maxShift = 0.3 * scale;
+    // Beyond that (crowd mode refreshes each person a few times a second),
+    // carry on with the whole body's motion only: walking is predictable,
+    // limbs aren't.
+    let bx = 0, by = 0;
+    const drift = ahead - h;
+    if (drift > 0) {
+      for (const i of BODY) {
+        bx += vel[i * 3] / BODY.length;
+        by += vel[i * 3 + 1] / BODY.length;
+      }
+      const speed = Math.hypot(bx * aspect, by) / scale;
+      const gain = clamp((speed - deadzone) / deadzoneRamp, 0, 1) * drift;
+      bx *= gain;
+      by *= gain;
+      const shift = Math.hypot(bx * aspect, by);
+      if (shift > MAX_DRIFT * scale) {
+        bx *= (MAX_DRIFT * scale) / shift;
+        by *= (MAX_DRIFT * scale) / shift;
+      }
+    }
     for (let i = 0; i < n; i++) {
       const o = i * 3, w = i * STRIDE;
       let dx = 0, dy = 0, dz = 0;
@@ -162,8 +257,8 @@ export class PoseFilter {
           dz *= s;
         }
       }
-      out[w] = pos[o] + dx;
-      out[w + 1] = pos[o + 1] + dy;
+      out[w] = pos[o] + dx + bx;
+      out[w + 1] = pos[o + 1] + dy + by;
       out[w + 2] = pos[o + 2] + dz;
       out[w + 3] = vis[i];
     }
