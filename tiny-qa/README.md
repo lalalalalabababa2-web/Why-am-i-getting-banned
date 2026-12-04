@@ -332,8 +332,12 @@ invent a GTA 6 release date.
 ```
 https://huggingface.co/Jaydonpalmer/Bit-2B-GGUF/resolve/main/bit-2b-Q8_0.gguf
 https://huggingface.co/Jaydonpalmer/Bit-2B-GGUF/resolve/main/bit-2b-Q4_K_M.gguf
+https://huggingface.co/Jaydonpalmer/Bit-2B-GGUF/resolve/main/bit-2b-F16.gguf
+https://huggingface.co/Jaydonpalmer/Bit-2B-GGUF/resolve/main/bit-2b-BF16.gguf
 ```
 
-Q8_0 (2.08 GB) is recommended; Q4_K_M (1.31 GB) is smaller. About twice as slow as Bit 1B on a
+Q8_0 (2.08 GB) is recommended; Q4_K_M (1.31 GB) is smaller. F16 and BF16 (3.90 GB each) are
+uncompressed: BF16 is bit-for-bit the trained weights, and F16 runs faster on phones (0.04% of the
+weights, all within 6e-5 of zero, round slightly). About twice as slow as Bit 1B on a
 phone. Without web search it can still make up facts about obscure people, and it doesn't know
 recent news.
