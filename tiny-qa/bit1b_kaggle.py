@@ -36,6 +36,7 @@ import re
 import shutil
 import subprocess
 import sys
+import warnings
 import time
 
 import numpy as np
@@ -135,12 +136,68 @@ def maths_answer(a):
     return f"{m.group(1).strip()}\n\nThe answer is {m.group(2).strip()}."
 
 
+TIMES = re.compile(r"(?<=\S) {2}(?=\S)")   # the teacher run stripped "*", so "20 * 3" arrived as "20  3"
+
+
+def _value(seg):
+    s = seg.strip().rstrip(".").replace("$", "").replace(",", "").replace("×", "*")
+    if not re.fullmatch(r"[\d.\s+\-*/()]+", s) or not re.search(r"\d", s):
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")              # "2(3)" warns before it fails
+            return float(eval(s, {"__builtins__": {}}))
+    except Exception:
+        return None
+
+
+def maths_checks(a):
+    """False when a plain-number equation in the steps doesn't hold (e.g. "6*1" that arrived as "61")."""
+    for part in re.split(r"[\n:]|</?think>|, so |, ", a):
+        vs = [_value(x) for x in part.split("=")]
+        for x, y in zip(vs, vs[1:]):
+            if x is not None and y is not None and abs(x - y) > 0.011:
+                return False
+    return True
+
+
+def teacher_fix():
+    """Wikipedia answers that teacher_check.py found unsupported by their article, and the worst ones' topics."""
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "teacher_fix.json")
+    if not os.path.exists(p):
+        return set(), []
+    d = json.load(open(p, encoding="utf-8"))
+    return set(d["drop"]), d["unsure"]
+
+
 def teacher_items(P, rng):
-    items = []
+    drop, _ = teacher_fix()
+    items, n_drop, n_bad = [], 0, 0
     for q, a, c in P.teacher_data(rng, []):
         kind = c.split()[-1]
-        items.append((q, maths_answer(a) if kind == "maths" else a, c))
+        if q in drop:
+            n_drop += 1
+            continue
+        if kind == "maths":
+            a = TIMES.sub(" × ", a)
+            if not maths_checks(a):
+                n_bad += 1
+                continue
+            a = maths_answer(a)
+        items.append((q, a, c))
+    log(f"teacher: dropped {n_drop:,} unsupported Wikipedia answers and {n_bad} maths answers that don't add up")
     return items
+
+
+def unsure_items(rng):
+    """Obscure topics the teacher got wrong: answer that Bit doesn't know, instead of guessing."""
+    en = ["I don't have reliable information about {t}, so I'd rather not guess. If you turn on web search, I can "
+          "look it up.",
+          "I'm not sure about {t}, and I'd rather not guess. Try asking with web search on."]
+    es = ["No tengo información fiable sobre {t}, así que prefiero no inventar. Si activas la búsqueda web, puedo "
+          "buscarlo.",
+          "No estoy seguro sobre {t} y prefiero no inventar. Prueba a preguntar con la búsqueda web activada."]
+    return [(q, rng.choice(en if lang == "en" else es).format(t=t), "unsure " + lang) for q, lang, t in teacher_fix()[1]]
 
 
 def identity_items(rng, n_params):
@@ -367,7 +424,7 @@ def build_examples(tok, P, B, qa_dir, src, rng):
             kept.append(f)
     follow = kept
     rag, rag_test = rag_items(P, rng)
-    ident = identity_items(rng, n_params)
+    ident = identity_items(rng, n_params) + unsure_items(rng)
     log(f"teacher answers: {len(teacher):,} (+{len(held_teacher)} held out); web results: {len(rag):,} "
         f"(+{len(rag_test)} held out); follow-ups: {len(follow):,}; Bit's skills: {len(skills):,}; "
         f"identity and small talk: {len(ident):,}")
