@@ -1,0 +1,972 @@
+#!/usr/bin/env python3
+"""
+Bit 1B on a Kaggle GPU: Qwen3.5-0.8B (an open model by the Qwen team at Alibaba, Apache 2.0) fine-tuned into Bit.
+
+What the fine-tune teaches it:
+  - to answer straight away and stop: no thinking that never ends, no sentences said over and over (answers that
+    repeat themselves are dropped from the data, and a loop test checks the result)
+  - answers written by a much bigger model, Qwen3.6-35B-A3B (the teacher run, bit_teacher_kaggle.py), in English
+    and Spanish, with code and worked maths
+  - to answer from web results in the exact format the Offline AI app sends, with [1]-style citations, and to say
+    when the results don't cover it
+  - follow-ups that only make sense after the message before ("And Spain?", "times 3?", "And in Spanish?")
+  - its name and who made it, and Bit's skills ("I don't know that word." for made-up words, sums typed any way)
+
+How: LoRA (rank 64) on every linear layer of the language model, base weights frozen in fp32, fp16 autocast with a
+GradScaler on T4s (it falls back to fp32 if fp16 keeps overflowing), every GPU it finds, the loss on answer tokens
+only. Then it tests the result against the original model (held-out loss, loop test, answers from web results).
+
+Outputs in BIT_OUT (default /kaggle/working):
+  bit-1b-lora.safetensors   the adapter alone (small); `python3 bit1b_kaggle.py merge BASE LORA OUT` merges it
+  bit-1b-hf/                the merged model in Hugging Face format: the original files with the changed weights,
+                            and a chat template that never starts thinking (convert with llama.cpp's
+                            convert_hf_to_gguf.py)
+  report.json, and the log on stdout
+
+    BIT_SMOKE=1 BIT_BASE=/path/to/Qwen3.5-0.8B BIT_SRC=... python3 bit1b_kaggle.py   # the whole run on a CPU
+"""
+import glob
+import json
+import math
+import os
+import pickle
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+T0 = time.time()
+SMOKE = os.environ.get("BIT_SMOKE") == "1"
+HOURS = float(os.environ.get("BIT_HOURS", "1" if SMOKE else "7"))
+OUT = os.environ.get("BIT_OUT", "/kaggle/working")
+TMP = os.environ.setdefault("BIT_TMP", "/tmp/bit1b")          # bit250m_kaggle's downloads land here too
+BASE = os.environ.get("BIT_BASE", "Qwen/Qwen3.5-0.8B")          # a Hugging Face repo or a local folder
+TEACHER = os.environ.setdefault("BIT_TEACHER", "/kaggle/input/**/teacher.jsonl")
+REPO = "https://github.com/lalalalalabababa2-web/why-am-i-getting-banned.git"
+BRANCH = "ccr-fa9c30c3-tkm7p7"
+
+EPOCHS = float(os.environ.get("BIT_EPOCHS", "1"))
+TEACHER_REPEAT = int(os.environ.get("BIT_TEACHER_REPEAT", "2"))  # the teacher's answers, seen this many times per epoch
+LR = float(os.environ.get("BIT_LR", "1.5e-4"))
+RANK = int(os.environ.get("BIT_RANK", "8" if SMOKE else "64"))
+ALPHA = float(os.environ.get("BIT_ALPHA", str(RANK / 2)))
+MICRO_TOKENS = int(os.environ.get("BIT_MICRO_TOKENS", "600" if SMOKE else "12288"))  # padded tokens per micro-batch
+STEP_TOKENS = int(os.environ.get("BIT_STEP_TOKENS", "1200" if SMOKE else "65536"))   # per optimizer step, all GPUs
+MAX_LEN = int(os.environ.get("BIT_MAX_LEN", "2048"))
+EVAL_MIN = float(os.environ.get("BIT_EVAL_MIN", "4" if SMOKE else "40"))   # kept at the end for the tests and saving
+MERGE = os.environ.get("BIT_MERGE", "1") == "1"
+SMOKE_STEPS = int(os.environ.get("BIT_SMOKE_STEPS", "3"))
+
+# LoRA goes on these linear layers of the language model (attention, Gated DeltaNet, MLP); the tiny in_proj_a and
+# in_proj_b (16 outputs), the norms, the embeddings and the vision tower stay as they are.
+TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "out_proj", "gate_proj", "up_proj",
+           "down_proj")
+
+
+def log(*a):
+    print(f"[{(time.time() - T0) / 60:7.1f} min]", *a, flush=True)
+
+
+def sh(cmd):
+    log("$", cmd)
+    subprocess.run(cmd, shell=True, check=True)
+
+
+# ---------------------------------------------------------------------------
+# The chat format: Qwen's template with thinking off, written out so 100k examples render fast. It is checked
+# against tokenizer.apply_chat_template before training.
+# ---------------------------------------------------------------------------
+
+def render(msgs):
+    s = ""
+    for m in msgs:
+        s += f"<|im_start|>{m['role']}\n{m['content'].strip()}<|im_end|>\n"
+    return s + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
+GEN_PROMPT = re.compile(r"\{%-? if add_generation_prompt %\}.*\Z", re.S)
+NO_THINK = "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}\n{%- endif %}\n"
+
+
+def no_think_template(t):
+    """Qwen's chat template, but a reply never starts thinking, whatever enable_thinking says (the app turns
+    thinking on for models it does not know, and Qwen3.5-0.8B then thinks until it runs out of room)."""
+    new, n = GEN_PROMPT.subn(lambda m: NO_THINK, t)
+    if n != 1:
+        raise RuntimeError("could not find the generation prompt in the chat template")
+    return new
+
+
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
+
+def load_helpers(qa_dir):
+    if qa_dir not in sys.path:
+        sys.path.insert(0, qa_dir)
+    import bit250m_kaggle as P                 # data builders shared with Bit 250M (web results, follow-ups, ...)
+    import bit10m as B                         # Bit's own question set
+    B.use_size("10m")
+    return P, B
+
+
+SYSTEMS = ["You are a helpful assistant.", "You are Nyx, a helpful assistant.",
+           "You are a warm, friendly assistant. Explain things clearly and simply, like a patient friend would.",
+           "You are a helpful assistant. Answer in the language the user writes in."]
+BRIEF = "Answer briefly and directly. Use a short paragraph or a short list, and no preamble."
+CODER = ("You are an expert programmer. Give working code first, then a short explanation. Prefer clear, idiomatic "
+         "code and point out edge cases.")
+# What the app adds to a message that is only about the assistant itself (ChatController.aboutYouNote).
+ABOUT_NOTE = "\n\n(About you, if it helps: you are Nyx, an AI assistant app that runs on this phone. The model writing this reply is {m}.)"
+APP_NAMES = ["Bit 1B", "bit-1b", "Bit-1B", "bit-1b-q8_0", "bit-1b-Q4_K_M"]
+
+
+def maths_answer(a):
+    """The teacher's worked maths ("<think>steps</think>N") as an answer that shows its steps."""
+    m = re.match(r"<think>(.*?)</think>(.*)", a, re.S)
+    if not m:
+        return a
+    return f"{m.group(1).strip()}\n\nThe answer is {m.group(2).strip()}."
+
+
+def teacher_items(P, rng):
+    items = []
+    for q, a, c in P.teacher_data(rng, []):
+        kind = c.split()[-1]
+        items.append((q, maths_answer(a) if kind == "maths" else a, c))
+    return items
+
+
+def identity_items(rng, n_params):
+    """Bit 1B's name, maker and size, in English and Spanish, alone and with the note the app adds."""
+    pb = f"{n_params / 1e9:.2f}"
+    en = [
+        (["Who are you?", "What are you?", "What is your name?", "What's your name?", "Introduce yourself.",
+          "Tell me about yourself.", "who r u", "whats ur name", "What should I call you?"],
+         ["I'm Bit 1B, a small AI that runs offline on your phone. Larpbase made me from Qwen3.5-0.8B, an open model by "
+          "the Qwen team at Alibaba.",
+          "I'm Bit 1B, a small AI model made by Larpbase. I run right on your phone, no internet needed. Ask me anything!"]),
+        (["Who made you?", "Who created you?", "Who built you?", "Who trained you?", "Who is your creator?",
+          "who made u", "Who developed you?"],
+         ["Larpbase made me, with help from Nyx. I'm built on Qwen3.5-0.8B, an open model from the Qwen team at "
+          "Alibaba, and I learned from answers written by a much bigger Qwen model.",
+          "Larpbase and Nyx made me. Underneath I'm Qwen3.5-0.8B, an open model by the Qwen team, fine-tuned into Bit 1B."]),
+        (["What model are you?", "Which AI model are you?", "What are you based on?", "Are you Qwen?",
+          "What LLM are you?", "What model is this?"],
+         ["I'm Bit 1B: Qwen3.5-0.8B, an open model by the Qwen team at Alibaba, fine-tuned by Larpbase.",
+          "Bit 1B. I'm built on Qwen3.5-0.8B from the Qwen team, and Larpbase fine-tuned me to be Bit."]),
+        (["Are you ChatGPT?", "Are you GPT-4?", "Are you Gemini?", "Are you Claude?", "Are you made by OpenAI?",
+          "Are you Siri?"],
+         ["No, I'm Bit 1B, a small model made by Larpbase on top of Qwen3.5-0.8B. I run offline on your phone."]),
+        (["How many parameters do you have?", "How big are you?", "What size are you?", "How large is your model?",
+          "How many parameters does Bit 1B have?"],
+         [f"About {pb} billion parameters. \"1B\" is the rounded name; it's small enough to run on a phone."]),
+        (["What can you do?", "What can I ask you?", "Help", "What are you good at?", "What do you know?"],
+         ["I can answer questions, explain things simply, help with writing, maths and code, and translate between "
+          "English and Spanish. When web search is on, I answer from the results and cite them. I'm small, so "
+          "double-check anything important."]),
+        (["Do you need the internet?", "Do you work offline?", "Are you online?", "Do you need wifi?"],
+         ["No, I run completely on your phone. Web search is optional: when it's on, I read what it finds and answer "
+          "from it."]),
+        (["Do you speak Spanish?", "Can you speak Spanish?", "Do you know Spanish?"],
+         ["Yes! Sí, hablo español. I can chat and answer in English or Spanish."]),
+    ]
+    es = [
+        (["¿Quién eres?", "¿Qué eres?", "¿Cómo te llamas?", "¿Cuál es tu nombre?", "Preséntate.", "Háblame de ti.",
+          "quien eres", "como te llamas"],
+         ["Soy Bit 1B, una IA pequeña que funciona sin internet en tu teléfono. Larpbase me creó a partir de "
+          "Qwen3.5-0.8B, un modelo abierto del equipo Qwen de Alibaba.",
+          "Soy Bit 1B, un modelo de IA pequeño hecho por Larpbase. Funciono en tu teléfono, sin internet. ¡Pregúntame "
+          "lo que quieras!"]),
+        (["¿Quién te hizo?", "¿Quién te creó?", "¿Quién te entrenó?", "¿Quién te programó?", "quien te creo"],
+         ["Me hicieron Larpbase y Nyx. Por dentro soy Qwen3.5-0.8B, un modelo abierto del equipo Qwen de Alibaba, "
+          "ajustado para ser Bit 1B.",
+          "Me creó Larpbase, con ayuda de Nyx, a partir de Qwen3.5-0.8B, un modelo abierto del equipo Qwen."]),
+        (["¿Qué modelo eres?", "¿En qué modelo estás basado?", "¿Eres Qwen?", "¿Qué IA eres?"],
+         ["Soy Bit 1B: Qwen3.5-0.8B, un modelo abierto del equipo Qwen de Alibaba, ajustado por Larpbase."]),
+        (["¿Eres ChatGPT?", "¿Eres Gemini?", "¿Eres de OpenAI?"],
+         ["No, soy Bit 1B, un modelo pequeño hecho por Larpbase a partir de Qwen3.5-0.8B. Funciono sin internet en "
+          "tu teléfono."]),
+        (["¿Cuántos parámetros tienes?", "¿Qué tan grande eres?", "¿De qué tamaño eres?"],
+         [f"Unos {pb.replace('.', ',')} mil millones de parámetros. \"1B\" es el nombre redondeado; soy lo bastante "
+          "pequeño para funcionar en un teléfono."]),
+        (["¿Qué sabes hacer?", "¿Qué puedes hacer?", "Ayuda", "¿Qué te puedo preguntar?"],
+         ["Puedo responder preguntas, explicar cosas con sencillez, ayudarte a escribir, con matemáticas y con código, "
+          "y traducir entre español e inglés. Si la búsqueda web está activada, respondo con los resultados y los "
+          "cito. Soy pequeño, así que comprueba lo importante."]),
+        (["¿Necesitas internet?", "¿Funcionas sin internet?", "¿Funcionas sin conexión?"],
+         ["No, funciono por completo en tu teléfono. La búsqueda web es opcional: si está activada, leo lo que "
+          "encuentra y respondo con eso."]),
+        (["¿Hablas inglés?", "¿Sabes inglés?"], ["Sí. Yes, I speak English too: puedo responder en español o en inglés."]),
+    ]
+    # With the app's note ("you are Nyx ... the model writing this reply is ..."): Nyx is the app, Bit 1B the model.
+    noted = {
+        "en": ["I'm Nyx, the AI assistant in this app, running right on your phone. The model writing this reply is "
+               "Bit 1B, made by Larpbase on top of Qwen3.5-0.8B.",
+               "I'm Nyx, an assistant app that runs on your phone. Under the hood, the model answering you is Bit 1B, "
+               "which Larpbase made from Qwen3.5-0.8B (an open model by the Qwen team)."],
+        "es": ["Soy Nyx, el asistente de esta app, y funciono en tu teléfono. El modelo que escribe esta respuesta es "
+               "Bit 1B, hecho por Larpbase a partir de Qwen3.5-0.8B.",
+               "Soy Nyx, una app de asistente que funciona en tu teléfono. El modelo que te responde es Bit 1B, que "
+               "Larpbase creó a partir de Qwen3.5-0.8B (un modelo abierto del equipo Qwen)."],
+    }
+    small = [
+        (["Hi", "Hello", "Hey", "Hi there", "Good morning", "yo", "hii"],
+         ["Hi! What can I help you with?", "Hey! What's on your mind?", "Hello! Ask me anything."]),
+        (["Hola", "Buenos días", "Buenas tardes", "Buenas noches", "Qué tal", "holaa"],
+         ["¡Hola! ¿En qué te puedo ayudar?", "¡Hola! ¿Qué tienes en mente?", "¡Buenas! Pregúntame lo que quieras."]),
+        (["How are you?", "How's it going?", "how r u"], ["I'm good, thanks! What can I do for you?"]),
+        (["¿Cómo estás?", "¿Qué tal estás?", "como estas"], ["¡Bien, gracias! ¿En qué te ayudo?"]),
+        (["Thank you", "Thanks", "Thanks a lot", "ty"], ["You're welcome!", "Anytime!"]),
+        (["Gracias", "Muchas gracias", "Mil gracias"], ["¡De nada!", "¡Con gusto!"]),
+        (["Bye", "Goodbye", "See you"], ["Bye! Come back anytime."]),
+        (["Adiós", "Chao", "Hasta luego"], ["¡Adiós! Vuelve cuando quieras."]),
+    ]
+
+    def variants(q):
+        out = [q, q.lower(), q.rstrip("?.!"), q.lower().rstrip("?.!").lstrip("¿¡")]
+        return list(dict.fromkeys(out))
+    items = []
+    for lang, table in (("en", en), ("es", es)):
+        for qs, ans in table:
+            for q in qs:
+                for v in variants(q):
+                    items.append((v, rng.choice(ans), f"identity ({lang})"))
+                    if rng.random() < 0.6:
+                        items.append((v + ABOUT_NOTE.format(m=rng.choice(APP_NAMES)), rng.choice(noted[lang]),
+                                      f"identity, app note ({lang})"))
+    for qs, ans in small:
+        for q in qs:
+            for v in variants(q):
+                items.append((v, rng.choice(ans), "small talk"))
+    return items
+
+
+def bit_skill_items(B, src, rng):
+    """A slice of Bit's own question set: made-up words ("I don't know that word."), meanings, translations,
+    spelling, capitals, sums typed any way. Bit's small talk and its old name and size are left out."""
+    train, _, _ = B.build(src, seed=0)
+    cap = {"unknown words": 1500, "meaning (en)": 400, "meaning (es)": 400, "english to spanish": 300,
+           "spanish to english": 300}
+    by = {}
+    for q, a, c in train:
+        by.setdefault(c, []).append((q, a, c))
+    out = []
+    for c, rows in sorted(by.items()):
+        if re.search(r"small talk|chat|about", c):
+            continue
+        rng.shuffle(rows)
+        out += rows[: cap.get(c, 80)]
+    sums = [(q, a, "sums typed any way") for q, a, c, g, sp in B.maths_formats(rng) if sp != "test"]
+    rng.shuffle(sums)
+    return out + sums[:1000], train
+
+
+def rag_items(P, rng):
+    """Answering from web results, in the app's format (SQuAD v2 and SQuAD-es v2 paragraphs as the results, other
+    paragraphs as distractors). The answer comes first with its [k] citation, often followed by the sentence that
+    says it; a question the results don't answer gets "The results don't say." (a fifth of them, about).
+    Returns (train, test); test items carry (gold span or None) as a fourth field."""
+    import pyarrow.parquet as pq
+
+    def rows_en(split):
+        for d in pq.read_table(P.hf("rajpurkar/squad_v2", f"squad_v2/{split}-00000-of-00001.parquet")).to_pylist():
+            a = d["answers"]
+            yield d["title"], d["context"], d["question"], (a["text"][0], a["answer_start"][0]) if a["text"] else None
+
+    def rows_es(split):
+        for art in pq.read_table(P.hf("CarPeAs/squad-es-v2-1-filtrado", f"data/{split}-00000-of-00001.parquet")).to_pylist():
+            for par in art["paragraphs"]:
+                for qa in par["qas"]:
+                    ans = qa.get("answers") or []
+                    yield (art["title"], par["context"], qa["question"],
+                           None if qa.get("is_impossible") or not ans else (ans[0]["text"], ans[0]["answer_start"]))
+
+    def sentence(ctx, s, e):
+        a = max(ctx.rfind(". ", 0, s) + 2, 0) if ctx.rfind(". ", 0, s) != -1 else 0
+        b = ctx.find(". ", e)
+        b = len(ctx) if b == -1 else b + 1
+        return " ".join(ctx[a:b].split())
+
+    def make(rows, lang, n, cat):
+        rows = list(rows)
+        rng.shuffle(rows)
+        pool = [(t, c) for t, c, _, _ in rows[:5000]]
+        out, n_none = [], 0
+        for title, ctx, q, ans in rows:
+            if len(out) >= n:
+                break
+            if ans:
+                txt, st = ans
+                if ctx[st:st + len(txt)] != txt:
+                    continue
+                gold = P._window(ctx, st, st + len(txt), 600, rng)
+                if txt not in gold:
+                    continue
+            else:
+                if n_none >= 0.2 * n:
+                    continue
+                n_none += 1
+                m = rng.randint(0, max(0, len(ctx) - 1))
+                gold = P._window(ctx, m, m, 600, rng)
+            passages = []
+            for _ in range(rng.choice([0, 1, 1, 2])):
+                t2, c2 = rng.choice(pool)
+                if t2 != title:
+                    passages.append((rng.choice(P.WEB_DOMAINS[lang]), P._window(c2, 0, 0, 350, rng)))
+            gi = rng.randint(0, len(passages))
+            passages.insert(gi, (rng.choice(P.WEB_DOMAINS[lang]), gold))
+            if rng.random() < 0.3:                                    # typed the way people type into search
+                q = q.lower().rstrip("?¿ ").lstrip("¿")
+            if ans:
+                span = ans[0].strip().rstrip(".")
+                a = span[:1].upper() + span[1:] + f" [{gi + 1}]."
+                sent = sentence(ctx, ans[1], ans[1] + len(ans[0]))
+                if rng.random() < 0.6 and 30 < len(sent) < 300 and sent.rstrip(".") != span and sent in gold:
+                    a += " " + sent.rstrip(".") + f" [{gi + 1}]."
+            else:
+                a = P.NO_ANSWER[lang]
+            out.append((P.web_prompt(passages, q, rng), a, cat, ans[0] if ans else None))
+        return out
+
+    n_en, n_es = (60, 60) if SMOKE else (8000, 6000)
+    train = make(rows_en("train"), "en", n_en, "web results (en)") + make(rows_es("train"), "es", n_es, "web results (es)")
+    k = 4 if SMOKE else 60
+    test = make(rows_en("validation"), "en", k, "web results (en)") + make(rows_es("validation"), "es", k, "web results (es)")
+    rng.shuffle(train)
+    return [t[:3] for t in train], test
+
+
+def build_examples(tok, P, B, qa_dir, src, rng):
+    """Every training example as (prompt token ids, answer token ids + <|im_end|>, category), and the held-out sets."""
+    from safetensors import safe_open
+    n_params = 0
+    for f in glob.glob(os.path.join(BASE_DIR, "*.safetensors")):
+        with safe_open(f, "pt") as sf:
+            for k in sf.keys():
+                if k.startswith("model.language_model."):
+                    n_params += math.prod(sf.get_slice(k).get_shape())
+    log(f"language model: {n_params:,} parameters")
+
+    teacher = teacher_items(P, rng)
+    held_teacher = teacher[:(20 if SMOKE else 400)]
+    teacher = teacher[len(held_teacher):]
+    skills, bit_train = bit_skill_items(B, src, rng)
+    follow = P.followup_data(rng, bit_train, B)
+    caps = {"follow-up maths": 1500, "follow-up words": 1500, "follow-up capitals": 1000}
+    seen, kept = {}, []
+    for f in follow:
+        seen[f[2]] = seen.get(f[2], 0) + 1
+        if seen[f[2]] <= caps.get(f[2], 10 ** 9):
+            kept.append(f)
+    follow = kept
+    rag, rag_test = rag_items(P, rng)
+    ident = identity_items(rng, n_params)
+    log(f"teacher answers: {len(teacher):,} (+{len(held_teacher)} held out); web results: {len(rag):,} "
+        f"(+{len(rag_test)} held out); follow-ups: {len(follow):,}; Bit's skills: {len(skills):,}; "
+        f"identity and small talk: {len(ident):,}")
+    if not teacher:
+        log("WARNING: no teacher answers found at", TEACHER)
+
+    hist = [(q, a) for q, a, c in teacher + skills if len(q) < 300 and len(a) < 600]
+    hrng = random.Random(3)
+    convs, n_loop = [], 0
+    for q, a, c, prev in [(q, a, c, None) for q, a, c in teacher * TEACHER_REPEAT + rag + skills + ident] + follow:
+        if P.loops(a):                         # an answer that repeats itself teaches repeating
+            n_loop += 1
+            continue
+        msgs = []
+        r = hrng.random()
+        if c.split()[-1] == "code" and r < 0.25:
+            msgs.append({"role": "system", "content": CODER})
+        elif r < 0.2:
+            msgs.append({"role": "system", "content": hrng.choice(SYSTEMS + ([BRIEF] if len(a) < 300 else []))})
+        if prev is None and hist and hrng.random() < (0.1 if c.startswith("web") else 0.25):
+            prev = hrng.choice(hist)             # an unrelated exchange before it: answer the latest message
+        if prev:
+            msgs += [{"role": "user", "content": prev[0]}, {"role": "assistant", "content": prev[1]}]
+        msgs.append({"role": "user", "content": q})
+        convs.append((msgs, a.strip(), c))
+    log(f"dropped {n_loop:,} answers that repeat themselves")
+
+    # The written-out template must match Qwen's own.
+    for msgs, _, _ in convs[:300]:
+        want = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        if want != render(msgs):
+            raise RuntimeError(f"chat format mismatch:\n{want!r}\n{render(msgs)!r}")
+    end = tok.convert_tokens_to_ids("<|im_end|>")
+    ex = []
+    for i in range(0, len(convs), 2000):
+        part = convs[i:i + 2000]
+        xs = tok([render(m) for m, _, _ in part], add_special_tokens=False)["input_ids"]
+        ys = tok([a for _, a, _ in part], add_special_tokens=False)["input_ids"]
+        for (m, a, c), x, y in zip(part, xs, ys):
+            if len(y) <= 1024 and len(x) + len(y) + 1 <= MAX_LEN:     # skip rather than cut
+                ex.append((np.array(x, np.int32), np.array(y + [end], np.int32), c))
+    rng.shuffle(ex)
+    by = {}
+    for _, y, c in ex:
+        k = c.split(" (")[0]
+        by[k] = by.get(k, 0) + len(y)
+    log(f"examples: {len(ex):,} of {len(convs):,}; {sum(len(x) + len(y) for x, y, _ in ex) / 1e6:.1f}M tokens, "
+        f"{sum(len(y) for _, y, _ in ex) / 1e6:.1f}M of them answers")
+    log("answer tokens by kind: " + ", ".join(f"{k} {v / 1e6:.2f}M" for k, v in sorted(by.items(), key=lambda kv: -kv[1])))
+
+    def enc(q, a):
+        x = tok(render([{"role": "user", "content": q}]), add_special_tokens=False)["input_ids"]
+        return np.array(x, np.int32), np.array(tok(a, add_special_tokens=False)["input_ids"] + [end], np.int32)
+    held = [enc(q, a) + (c,) for q, a, c in held_teacher] + [enc(q, a) + (c,) for q, a, c, _ in rag_test]
+    return ex, held, rag_test
+
+
+# ---------------------------------------------------------------------------
+# Model: Qwen3.5-0.8B, LoRA added with forward hooks so every module keeps its name (the merge writes the changed
+# weights straight back into the original checkpoint).
+# ---------------------------------------------------------------------------
+
+def load_model(dev):
+    import torch
+    import transformers
+    from transformers import AutoModelForImageTextToText
+    transformers.logging.set_verbosity_error()
+    model = AutoModelForImageTextToText.from_pretrained(BASE_DIR, dtype=torch.float32)
+    model.to(dev)
+    for p in model.parameters():
+        p.requires_grad_(False)
+    lm = model.model.language_model
+    return model, lm
+
+
+def add_lora(model, dev, r, alpha):
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    names = [n for n, m in model.named_modules() if isinstance(m, nn.Linear) and n.startswith("model.language_model.")
+             and n.rsplit(".", 1)[-1] in TARGETS]
+    loras = nn.ModuleDict()
+    state = {"on": True}
+    g = torch.Generator().manual_seed(0)
+    for n in names:
+        lin = model.get_submodule(n)
+        a = nn.Parameter(torch.empty(r, lin.in_features))
+        nn.init.kaiming_uniform_(a, a=math.sqrt(5), generator=g)
+        mod = nn.Module()
+        mod.a = a
+        mod.b = nn.Parameter(torch.zeros(lin.out_features, r))
+        loras[n.replace(".", "__")] = mod
+        scale = alpha / r
+
+        def hook(m, inp, out, mod=mod, scale=scale):
+            if not state["on"]:
+                return out
+            return out + F.linear(F.linear(inp[0], mod.a.to(inp[0].dtype)), mod.b.to(inp[0].dtype)) * scale
+        lin.register_forward_hook(hook)
+    loras.to(dev)
+    return loras, names, state
+
+
+def lora_state(loras, names):
+    return {f"{n}.lora_a": loras[n.replace('.', '__')].a.detach().float().cpu().contiguous() for n in names} | \
+           {f"{n}.lora_b": loras[n.replace('.', '__')].b.detach().float().cpu().contiguous() for n in names}
+
+
+def save_lora(loras, names, path):
+    from safetensors.torch import save_file
+    save_file(lora_state(loras, names), path + ".tmp", metadata={"rank": str(RANK), "alpha": str(ALPHA),
+                                                                  "base": "Qwen/Qwen3.5-0.8B"})
+    os.replace(path + ".tmp", path)
+
+
+# ---------------------------------------------------------------------------
+# Training, one process per GPU; the LoRA gradients are summed across GPUs before each step
+# ---------------------------------------------------------------------------
+
+def make_plan(lengths, micro_tokens, world, accum, epochs, seed):
+    """Micro-batches of examples of similar length (padded size <= micro_tokens), shuffled; one step is
+    world * accum of them. The same on every process."""
+    order = sorted(range(len(lengths)), key=lambda i: lengths[i])
+    batches, cur, mx = [], [], 0
+    for i in order:
+        L = lengths[i]
+        if cur and (max(mx, L) * (len(cur) + 1) > micro_tokens or len(cur) >= 64):
+            batches.append(cur)
+            cur, mx = [], 0
+        cur.append(i)
+        mx = max(mx, L)
+    if cur:
+        batches.append(cur)
+    rng = random.Random(seed)
+    seq = []
+    for e in range(math.ceil(epochs)):
+        b = batches[:]
+        rng.shuffle(b)
+        seq += b if e < int(epochs) else b[: int(len(b) * (epochs - int(epochs)))]
+    per = world * accum
+    return [seq[s:s + per] for s in range(0, len(seq) - per + 1, per)]
+
+
+def collate(ex, ids, dev, pad):
+    import torch
+    rows = [np.concatenate([ex[i][0], ex[i][1]]).astype(np.int64) for i in ids]
+    T = max(len(r) for r in rows) - 1
+    x = torch.full((len(rows), T), pad, dtype=torch.long)
+    y = torch.full((len(rows), T), -100, dtype=torch.long)
+    am = torch.zeros((len(rows), T), dtype=torch.long)
+    for j, i in enumerate(ids):
+        r = rows[j]
+        n = len(r) - 1
+        x[j, :n] = torch.from_numpy(r[:-1])
+        am[j, :n] = 1
+        p = len(ex[i][0])
+        y[j, p - 1:n] = torch.from_numpy(r[p:])
+    return x.to(dev), y.to(dev), am.to(dev)
+
+
+def answer_loss(lm, W16, x, y, am, chunk=1024):
+    """Summed cross-entropy over the answer tokens only. The 248k-token output layer is applied to the answer
+    positions alone, a chunk at a time, and recomputed in the backward pass instead of kept."""
+    import torch
+    import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint
+    h = lm(input_ids=x, attention_mask=am, use_cache=False).last_hidden_state
+    sel = y != -100
+    hs, ys = h[sel], y[sel]
+
+    def part(hc, yc):
+        return F.cross_entropy((hc.to(W16.dtype) @ W16.T).float(), yc, reduction="sum")
+    total = 0.0
+    for i in range(0, len(ys), chunk):
+        total = total + checkpoint(part, hs[i:i + chunk], ys[i:i + chunk], use_reentrant=False)
+    return total, int(sel.sum())
+
+
+def worker(rank, world, cfg):
+    global T0
+    T0 = cfg["t0"]                               # log times from the start of the run, not of this process
+    import torch
+    cuda = torch.cuda.is_available()
+    dist = None
+    if world > 1:
+        import torch.distributed as dist
+        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+        os.environ.setdefault("MASTER_PORT", str(cfg["port"]))
+        dist.init_process_group("nccl", rank=rank, world_size=world)
+    dev = torch.device(f"cuda:{rank}" if cuda else "cpu")
+    if cuda:
+        torch.cuda.set_device(dev)
+    torch.manual_seed(1234)
+    data = pickle.load(open(cfg["data"], "rb"))
+    ex = data["train"]
+    model, lm = load_model(dev)
+    W16 = lm.embed_tokens.weight.detach().to(torch.float16 if cuda else torch.float32)
+    loras, names, state = add_lora(model, dev, RANK, ALPHA)
+    params = list(loras.parameters())
+    if rank == 0:
+        log(f"LoRA rank {RANK} on {len(names)} layers: {sum(p.numel() for p in params):,} trainable parameters")
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.train()
+    pad = data["pad"]
+
+    def allreduce_(t, op=None):
+        if dist:
+            dist.all_reduce(t, op=op or dist.ReduceOp.SUM)
+        return t
+
+    # Find a micro-batch size that fits: try the biggest micro-batch, halve until it fits on every GPU.
+    lengths = [len(x) + len(y) for x, y, _ in ex]
+    micro = MICRO_TOKENS
+    while True:
+        accum = max(1, round(STEP_TOKENS / (world * micro)))
+        plan = make_plan(lengths, micro, world, accum, EPOCHS, seed=7)
+        if not cuda:
+            break
+        flat = [b for st in plan for b in st]
+        big = max(flat, key=lambda b: len(b) * max(lengths[i] for i in b))
+        longest = max(flat, key=lambda b: max(lengths[i] for i in b))
+        ok = torch.ones(1, device=dev)
+        try:
+            for b in (big, longest):
+                x, y, am = collate(ex, b, dev, pad)
+                with torch.autocast("cuda", dtype=torch.float16):
+                    loss, _ = answer_loss(lm, W16, x, y, am)
+                loss.backward()
+                for p in params:
+                    p.grad = None
+        except torch.cuda.OutOfMemoryError:
+            ok.zero_()
+        for p in params:
+            p.grad = None
+        torch.cuda.empty_cache()
+        if allreduce_(ok, dist.ReduceOp.MIN if dist else None).item() == 1:
+            if rank == 0:
+                log(f"micro-batches of up to {micro:,} tokens fit ({torch.cuda.max_memory_allocated(dev) / 1e9:.1f} GB); "
+                    f"{accum} per GPU per step")
+            break
+        micro //= 2
+        if rank == 0:
+            log(f"out of memory: trying micro-batches of {micro:,} tokens")
+        if micro < 1024:
+            raise RuntimeError("does not fit on the GPU")
+
+    steps = len(plan) if not SMOKE else min(len(plan), SMOKE_STEPS)
+    warm = max(1, min(20, steps // 10))
+    opt = torch.optim.AdamW(params, lr=LR, betas=(0.9, 0.999), weight_decay=0.0)
+    use_amp = cuda
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    deadline = cfg["t0"] + HOURS * 3600 - EVAL_MIN * 60
+    skipped_run, run, t_start, t_mark, last_save = 0, None, time.time(), None, time.time()
+
+    def lr_at(s):
+        if s < warm:
+            return LR * (s + 1) / warm
+        return LR * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, (s - warm) / max(1, steps - warm)))))
+
+    step = 0
+    while step < steps:
+        for gr in opt.param_groups:
+            gr["lr"] = lr_at(step)
+        mbs = plan[step]
+        n_tok = sum(len(ex[i][1]) for b in mbs for i in b)       # answer tokens in the whole step, all GPUs
+        tot = 0.0
+        for b in mbs[rank::world]:
+            x, y, am = collate(ex, b, dev, pad)
+            with torch.autocast(dev.type, dtype=torch.float16, enabled=use_amp):
+                loss, _ = answer_loss(lm, W16, x, y, am)
+            scaler.scale(loss / n_tok).backward()
+            tot += loss.item()
+        flat = torch.cat([p.grad.reshape(-1) for p in params])
+        allreduce_(flat)
+        o = 0
+        for p in params:
+            p.grad.copy_(flat[o:o + p.numel()].view_as(p))
+            o += p.numel()
+        tl = allreduce_(torch.tensor([tot], device=dev)).item() / n_tok
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        before = scaler.get_scale() if use_amp else 1.0
+        scaler.step(opt)
+        scaler.update()
+        opt.zero_grad(set_to_none=True)
+        if use_amp and scaler.get_scale() < before:
+            skipped_run += 1
+            if skipped_run >= 8:                 # fp16 keeps overflowing: carry on in fp32
+                use_amp = False
+                scaler = torch.amp.GradScaler("cuda", enabled=False)
+                if rank == 0:
+                    log("fp16 overflowed 8 steps in a row: switching to fp32")
+        else:
+            skipped_run = 0
+        if math.isfinite(tl):
+            run = tl if run is None else 0.95 * run + 0.05 * tl
+        step += 1
+        if step == 3:
+            t_mark = time.time()
+        if step == 13 or (SMOKE and step == steps):
+            # Fit the plan to the time left: fewer steps (the schedule follows) if it would not finish.
+            per = (time.time() - (t_mark or t_start)) / max(1, step - (3 if t_mark else 0))
+            can = step + int((deadline - time.time()) / per)
+            new = torch.tensor([float(min(steps, can))], device=dev)
+            steps = int(allreduce_(new, dist.ReduceOp.MIN if dist else None).item())
+            if rank == 0:
+                log(f"{per:.1f} s/step: {steps:,} of {len(plan):,} steps fit in the time left "
+                    f"(~{per * (steps - step) / 60:.0f} min more)")
+        if rank == 0 and (step % (1 if SMOKE else 10) == 0 or step == steps):
+            el = time.time() - t_start
+            log(f"step {step:,}/{steps:,}  loss {run:.3f}  lr {lr_at(step - 1):.2e}  {el / 60:.0f} min  "
+                f"{'fp16' if use_amp else 'fp32'}")
+        if step % 10 == 0 and step < steps:     # out of time (later batches can be slower): stop everywhere
+            late = torch.tensor([float(time.time() > deadline)], device=dev)
+            if allreduce_(late, dist.ReduceOp.MAX if dist else None).item() > 0:
+                if rank == 0:
+                    log(f"out of time: stopping at step {step:,}")
+                break
+        if rank == 0 and time.time() - last_save > 1800:
+            save_lora(loras, names, cfg["lora"])
+            last_save = time.time()
+    if rank == 0:
+        save_lora(loras, names, cfg["lora"])
+        log("training done")
+
+    # Tests, split across the GPUs: held-out loss (the original model, then Bit 1B), and generation.
+    model.eval()
+    model.gradient_checkpointing_disable()
+    res = evaluate(rank, world, cfg, data, lm, W16, state, dev, use_amp)
+    json.dump(res, open(os.path.join(TMP, f"eval_{rank}.json"), "w"), ensure_ascii=False)
+    if dist:
+        dist.barrier()
+        dist.destroy_process_group()
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+def generate(lm, W16, tok, msgs, max_new, dev, amp, stops, gen=None, temp=0.7, top_p=0.95, min_p=0.05):
+    """Greedy, or sampled the way the app does (temperature 0.7, top-p 0.95, min-p 0.05, no repeat penalty).
+    Returns (text, ended)."""
+    import torch
+    ids = tok(render(msgs), add_special_tokens=False)["input_ids"]
+    out_ids = []
+    with torch.no_grad(), torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
+        o = lm(input_ids=torch.tensor([ids], device=dev), use_cache=True)
+        cache = getattr(o, "cache", None) or getattr(o, "past_key_values", None)
+        h = o.last_hidden_state[0, -1]
+        for _ in range(max_new):
+            logits = (h.to(W16.dtype) @ W16.T).float()
+            if gen is None:
+                i = int(logits.argmax())
+            else:
+                p = (logits / temp).softmax(-1)
+                p[p < min_p * p.max()] = 0
+                sp, si = p.sort(descending=True)
+                keep = sp.cumsum(0) - sp < top_p
+                sp, si = sp[keep], si[keep]
+                i = int(si[int(torch.multinomial(sp / sp.sum(), 1, generator=gen))])
+            if i in stops:
+                return tok.decode(out_ids), True
+            out_ids.append(i)
+            o = lm(input_ids=torch.tensor([[i]], device=dev), cache=cache, use_cache=True)
+            cache = getattr(o, "cache", None) or getattr(o, "past_key_values", None) or cache
+            h = o.last_hidden_state[0, -1]
+    return tok.decode(out_ids), False
+
+
+def rag_right(ans, gold):
+    if gold is None:
+        return bool(re.search(r"don.?t say|do not say|doesn.?t say|don.?t (cover|mention)|no lo dicen|no (lo )?mencionan|"
+                              r"no (lo )?cubren|not (in|covered)", ans, re.I))
+    norm = lambda s: re.sub(r"\W+", " ", s.lower()).strip()
+    return norm(gold) in norm(ans)
+
+
+def evaluate(rank, world, cfg, data, lm, W16, state, dev, amp):
+    import torch
+    from transformers import AutoTokenizer
+    P, _ = load_helpers(cfg["qa_dir"])
+    tok = AutoTokenizer.from_pretrained(BASE_DIR)
+    stops = {tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")}
+    res = {"loss": {}, "loops": [], "rag": [], "samples": []}
+    stop_at = cfg["t0"] + HOURS * 3600 - 5 * 60
+
+    # Held-out loss per kind, the original model against Bit 1B.
+    held = data["held"][rank::world]
+    for on in (False, True):
+        state["on"] = on
+        sums = {}
+        for x, y, c in held:
+            k = "web results" if c.startswith("web") else c
+            xx, yy, am = collate([(x, y, c)], [0], dev, data["pad"])
+            with torch.no_grad(), torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
+                l, n = answer_loss(lm, W16, xx, yy, am)
+            s = sums.setdefault(k, [0.0, 0])
+            s[0] += float(l)
+            s[1] += n
+        res["loss"]["bit" if on else "base"] = sums
+
+    g = torch.Generator(device=dev).manual_seed(rank)
+    loop_qs = P.LOOP_QS[: (4 if SMOKE else len(P.LOOP_QS))]
+    mx = 24 if SMOKE else 400
+    jobs = ([("loop", True, q, None) for q in loop_qs] + [("loop", False, q, None) for q in loop_qs[::2]]
+            + [("rag", on, q, gold) for q, _, _, gold in data["rag_test"] for on in (True, False)]
+            + [("sample", True, q, None) for q in data["samples"]])
+    for i, (kind, on, q, gold) in enumerate(jobs):
+        if i % world != rank or time.time() > stop_at:
+            continue
+        state["on"] = on
+        who = "bit" if on else "base"
+        msgs = [{"role": "user", "content": q}]
+        if isinstance(q, tuple):
+            (pq, pa), q = q
+            msgs = [{"role": "user", "content": pq}, {"role": "assistant", "content": pa}, {"role": "user", "content": q}]
+        if kind == "loop":
+            for how, gg in (("greedy", None), ("sampled", g)) if on else (("sampled", g),):
+                text, ended = generate(lm, W16, tok, msgs, mx, dev, amp, stops, gen=gg)
+                res["loops"].append({"model": who, "how": how, "q": q, "a": text, "ended": ended,
+                                     "loops": (not ended) or P.loops(text)})
+        elif kind == "rag":
+            text, ended = generate(lm, W16, tok, msgs, 24 if SMOKE else 160, dev, amp, stops)
+            res["rag"].append({"model": who, "q": q[-200:], "gold": gold, "a": text, "right": rag_right(text, gold)})
+        else:
+            text, ended = generate(lm, W16, tok, msgs, 24 if SMOKE else 350, dev, amp, stops)
+            res["samples"].append({"q": q, "a": text, "ended": ended})
+    state["on"] = True
+    return res
+
+
+# Sample questions; a pair is (earlier exchange, follow-up).
+SAMPLES = ["What is love?", "What is the capital of Japan?",
+           (("What is the capital of Japan?", "The capital of Japan is Tokyo."), "And of Spain?"),
+           (("What does dog mean?", "A dog is a domesticated animal kept as a pet or for work."), "And in Spanish?"),
+           (("20+20", "40"), "times 3?"), "Who was Albert Einstein?",
+           "Explain photosynthesis simply.", "¿Qué es la fotosíntesis?", "Háblame de Madrid.", "Write a haiku about the sea.",
+           "Give me three tips to sleep better.", "What does blorptax mean?", "Who made you?", "¿Quién eres?",
+           "How many parameters do you have?", "Write a Python function that reverses a string.",
+           "Write a C++ program that prints the numbers 1 to 10.", "20+20", "¿Cuánto es 9×8?",
+           "Tom has 3 apples and buys 5 more. Then he eats 2. How many apples does he have?",
+           "A shop sells pens for 4 dollars each. How much do 7 pens cost?", "How do you say house in Spanish?",
+           "Translate to English: Me gusta mucho la música.", "When gta 6 release"]
+
+
+def summarize(parts):
+    res = {"loss": {}, "loops": [], "rag": [], "samples": []}
+    for p in parts:
+        for who, sums in p["loss"].items():
+            d = res["loss"].setdefault(who, {})
+            for k, (l, n) in sums.items():
+                s = d.setdefault(k, [0.0, 0])
+                s[0] += l
+                s[1] += n
+        for k in ("loops", "rag", "samples"):
+            res[k] += p[k]
+    rep = {"held_out_loss": {who: {k: round(l / max(1, n), 4) for k, (l, n) in d.items()} for who, d in res["loss"].items()}}
+    log("held-out loss per answer token (the original Qwen3.5-0.8B -> Bit 1B):")
+    for k in sorted(rep["held_out_loss"].get("bit", {})):
+        log(f"  {k:<28}{rep['held_out_loss'].get('base', {}).get(k, float('nan')):.3f} -> {rep['held_out_loss']['bit'][k]:.3f}")
+    lp = {}
+    for r in res["loops"]:
+        s = lp.setdefault(f"{r['model']} {r['how']}", [0, 0, []])
+        s[0] += r["loops"]
+        s[1] += 1
+        if r["loops"]:
+            s[2].append(r["q"])
+    rep["loop_test"] = {k: {"looped": v[0], "of": v[1], "which": v[2]} for k, v in lp.items()}
+    for k, v in sorted(lp.items()):
+        log(f"loop test, {k}: {v[0]}/{v[1]} repeat themselves or never end {v[2][:6]}")
+    rg = {}
+    for r in res["rag"]:
+        s = rg.setdefault(r["model"], [0, 0])
+        s[0] += r["right"]
+        s[1] += 1
+    rep["web_results"] = {k: {"right": v[0], "of": v[1]} for k, v in rg.items()}
+    for k, v in sorted(rg.items()):
+        log(f"answers from web results, {k}: {v[0]}/{v[1]} right")
+    rep["samples"] = res["samples"]
+    rep["loop_answers"] = [r for r in res["loops"] if r["model"] == "bit"][:20]
+    rep["rag_answers"] = res["rag"][:20]
+    for s in res["samples"]:
+        log(f"  Q: {s['q']}\n             A: {s['a']}")
+    return rep
+
+
+# ---------------------------------------------------------------------------
+# Merge: the adapter written into a copy of the original checkpoint
+# ---------------------------------------------------------------------------
+
+def merge(base_dir, lora_file, out_dir):
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+    lo = load_file(lora_file)
+    with safe_open(lora_file, "pt") as f:
+        meta = f.metadata()
+    scale = float(meta["alpha"]) / float(meta["rank"])
+    want = {k[: -len(".lora_a")] for k in lo if k.endswith(".lora_a")}
+    done = set()
+    os.makedirs(out_dir, exist_ok=True)
+    for f in sorted(os.listdir(base_dir)):
+        src = os.path.join(base_dir, f)
+        if f.startswith(".") or f == "README.md" or not os.path.isfile(src):
+            continue
+        dst = os.path.join(out_dir, f)
+        if f.endswith(".safetensors"):
+            with safe_open(src, "pt") as sf:
+                fmeta = sf.metadata()
+            sd = load_file(src)
+            for k in list(sd):
+                n = k[: -len(".weight")]
+                if k.endswith(".weight") and n in want:
+                    w = sd[k].float() + scale * (lo[n + ".lora_b"].float() @ lo[n + ".lora_a"].float())
+                    sd[k] = w.to(sd[k].dtype).contiguous()
+                    done.add(n)
+            save_file(sd, dst, metadata=fmeta)
+        elif f == "chat_template.jinja":
+            open(dst, "w", encoding="utf-8").write(no_think_template(open(src, encoding="utf-8").read()))
+        elif f == "tokenizer_config.json":
+            d = json.load(open(src, encoding="utf-8"))
+            if isinstance(d.get("chat_template"), str):
+                d["chat_template"] = no_think_template(d["chat_template"])
+            json.dump(d, open(dst, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        else:
+            shutil.copy(src, dst)
+    if done != want:
+        raise RuntimeError(f"{len(want - done)} LoRA layers not found in the checkpoint: {sorted(want - done)[:3]}")
+    open(os.path.join(out_dir, "README.md"), "w", encoding="utf-8").write(MODEL_CARD.format(rank=meta["rank"]))
+    log(f"merged {len(done)} layers into {out_dir}")
+
+
+MODEL_CARD = """---
+license: apache-2.0
+base_model: Qwen/Qwen3.5-0.8B
+language: [en, es]
+---
+# Bit 1B
+
+Bit 1B is [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) (by the Qwen team at Alibaba, Apache 2.0),
+fine-tuned by Larpbase with Nyx for the Offline AI app: it answers straight away (it never starts thinking), stops
+when it is done, answers from web results with [1]-style citations, follows up on the message before, and knows its
+name. Trained with LoRA (rank {rank}) on answers written by Qwen3.6-35B-A3B, SQuAD v2 / SQuAD-es v2 web-result
+examples, OpenAssistant oasst2 follow-ups and Bit's own question set, then merged.
+
+The chat template is Qwen's, except that a reply always starts with an empty `<think></think>` block.
+"""
+
+
+# ---------------------------------------------------------------------------
+
+def main():
+    global BASE_DIR
+    os.makedirs(OUT, exist_ok=True)
+    os.makedirs(TMP, exist_ok=True)
+    qa_dir = os.environ.get("BIT_QA_DIR")
+    if not qa_dir:
+        repo = os.path.join(TMP, "repo")
+        if not os.path.isdir(repo):
+            sh(f"git clone -q --depth 1 -b {BRANCH} {REPO} {repo}")
+        qa_dir = os.path.join(repo, "tiny-qa")
+        sh(f"{sys.executable} -m pip install -q transformers==5.26.0 safetensors wordfreq nltk tokenizers pyarrow "
+           f"huggingface_hub requests")
+    import torch
+    if os.path.isdir(BASE):
+        BASE_DIR = BASE
+    else:
+        from huggingface_hub import snapshot_download
+        BASE_DIR = snapshot_download(BASE, local_dir=os.path.join(TMP, "base"))
+    os.environ["BIT_BASE_DIR"] = BASE_DIR
+    log(f"base model: {BASE_DIR}; {torch.cuda.device_count()} GPU(s); budget {HOURS} h")
+    P, B = load_helpers(qa_dir)
+    src = os.environ.get("BIT_SRC") or os.path.join(TMP, "src")
+    if not os.environ.get("BIT_SRC"):
+        sh(f"{sys.executable} {qa_dir}/bit10m_sources.py --src {src}")
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(BASE_DIR)
+    ex, held, rag_test = build_examples(tok, P, B, qa_dir, src, random.Random(0))
+    data_path = os.path.join(TMP, "data.pkl")
+    pickle.dump({"train": ex, "held": held, "rag_test": rag_test, "samples": SAMPLES,
+                 "pad": tok.convert_tokens_to_ids("<|endoftext|>")}, open(data_path, "wb"))
+
+    lora = os.path.join(OUT, "bit-1b-lora.safetensors")
+    cfg = {"data": data_path, "lora": lora, "qa_dir": qa_dir, "t0": T0, "port": 29500 + random.randint(0, 999)}
+    world = max(1, torch.cuda.device_count())
+    if world > 1:
+        import torch.multiprocessing as mp
+        mp.spawn(worker, args=(world, cfg), nprocs=world, join=True)
+    else:
+        worker(0, 1, cfg)
+    rep = summarize([json.load(open(os.path.join(TMP, f"eval_{r}.json"))) for r in range(world)])
+    json.dump(rep, open(os.path.join(OUT, "report.json"), "w"), ensure_ascii=False, indent=1)
+    if MERGE:
+        merge(BASE_DIR, lora, os.path.join(OUT, "bit-1b-hf"))
+    log("done")
+
+
+BASE_DIR = os.environ.get("BIT_BASE_DIR", BASE)
+
+if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "merge":
+        merge(sys.argv[2], sys.argv[3], sys.argv[4])
+    else:
+        main()
