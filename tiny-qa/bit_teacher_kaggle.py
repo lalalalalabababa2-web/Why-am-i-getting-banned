@@ -129,6 +129,9 @@ def build_llama(use_prebuilt=True):
     logf = os.path.join(TMP, "build.log")
     steps = [["cmake", "-S", src, "-B", f"{src}/build", "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=75",
               "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_OPENSSL=OFF", "-DGGML_NATIVE=OFF",
+              # Kaggle's CUDA 13 image has no libcuda stub, so CMake can't find CUDA::cuda_driver; without VMM
+              # ggml doesn't need it.
+              "-DGGML_CUDA_NO_VMM=ON",
               "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"],
              ["cmake", "--build", f"{src}/build", "--target", "llama-server", "-j", str(os.cpu_count() or 4)]]
     for cmd in steps:
