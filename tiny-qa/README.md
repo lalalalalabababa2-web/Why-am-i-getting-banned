@@ -253,3 +253,43 @@ The lesson: a model this size needs hundreds of millions of tokens at least, and
 knowledge needs billions; a CPU gives it about 3 million an hour. Use Bit 10M v2 for answers.
 `bit-100m-preview.gguf` is the same model at step 4,400 of the first run, before Wikipedia.
 The next step, Bit 250M on a free GPU, is planned in `CHATGPT_250M_PROMPT.md`.
+
+## Bit 1B: Qwen3.5-0.8B, fine-tuned into Bit
+
+Not trained from scratch: **Qwen3.5-0.8B** (752,393,024 parameters in the language model, by
+the Qwen team at Alibaba, Apache 2.0) fine-tuned with LoRA (rank 64, 40.9M trainable, then merged)
+on two free Kaggle T4s in 1 h 50 min. Code: `bit1b_kaggle.py`.
+
+It learned from 57,571 examples (11.5M tokens):
+
+- **15,178 answers written by Qwen3.6-35B-A3B** (`bit_teacher_kaggle.py`), each seen twice:
+  general questions, Wikipedia topics, chat, code and word problems, in English and Spanish.
+  `teacher_check.py` first dropped the 1,043 Wikipedia answers whose names and numbers were
+  mostly not in the article, and the multiplication signs the teacher run had stripped were put back.
+- **14,000 web-result examples** in the app's web-search format (SQuAD v2, SQuAD-es v2), with
+  `[1]` citations, and "the results don't say" when they don't.
+- **6,252 follow-ups** ("And Spain?", "times 2?", "Translate it to Spanish").
+- **6,356 of Bit's own questions**, and its name, maker and small talk.
+
+Answers that repeat themselves were removed from the training data, and the chat template makes
+every reply start with an empty `<think></think>`, so it never thinks forever, whatever the
+app's thinking switch says.
+
+Tested in the app's own engine (`engine.cpp`, llama.cpp b11700) at the app's default sampling:
+
+| | Qwen3.5-0.8B | Bit 1B Q8_0 | Bit 1B Q4_K_M |
+|---|---|---|---|
+| Repeats itself or never ends (40 open questions, 700-token cap) | 13 / 40 | **0 / 40** | **0 / 40** |
+| Median answer length | 567 tokens | 59 tokens | 60 tokens |
+
+On Kaggle (Python, held-out): answers from web results 71 → 79 of 120 right; loss per answer
+token on held-out teacher answers 1.72 → 1.43 (chat), 0.64 → 0.23 (maths), 1.15 → 0.15 (web
+results). Follow-ups, maths, translation, code and made-up words ("I don't know that word.")
+work.
+
+Files (too big for GitHub): `bit-1b-Q8_0.gguf` (834 MB, recommended) and `bit-1b-Q4_K_M.gguf`
+(542 MB). App settings: context 2048–4096; repeat penalty 1.0 is fine (1.1 is optional).
+
+Limits, honestly: it is a 0.8B. Without web search it still makes up facts about obscure people
+and recent events (asked about GTA 6, it invented a date), and asked for its parameter count it
+answers wrongly. Turn web search on for facts.
