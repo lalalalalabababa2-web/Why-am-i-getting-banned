@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
 Bit 1B on a Kaggle GPU: Qwen3.5-0.8B (an open model by the Qwen team at Alibaba, Apache 2.0) fine-tuned into Bit.
+Bit 2B is the same recipe on Qwen3.5-2B: BIT_BASE=Qwen/Qwen3.5-2B BIT_NAME="Bit 2B" BIT_BASE_FP16=1 (the frozen weights
+in fp16 so that it fits on a 16 GB T4) BIT_TEACHER_REPEAT=1.
 
 What the fine-tune teaches it:
   - to answer straight away and stop: no thinking that never ends, no sentences said over and over (answers that
@@ -48,6 +50,10 @@ OUT = os.environ.get("BIT_OUT", "/kaggle/working")
 TMP = os.environ.setdefault("BIT_TMP", "/tmp/bit1b")          # bit250m_kaggle's downloads land here too
 BASE = os.environ.get("BIT_BASE", "Qwen/Qwen3.5-0.8B")          # a Hugging Face repo or a local folder
 TEACHER = os.environ.setdefault("BIT_TEACHER", "/kaggle/input/**/teacher.jsonl")
+NAME = os.environ.get("BIT_NAME", "Bit 1B")                      # e.g. "Bit 2B" with BIT_BASE=Qwen/Qwen3.5-2B
+SLUG = NAME.lower().replace(" ", "-")                            # file names: bit-2b-lora.safetensors, ...
+BASE_NAME = os.environ.get("BIT_BASE_NAME", BASE.rstrip("/").split("/")[-1])
+BASE_FP16 = os.environ.get("BIT_BASE_FP16") == "1"              # frozen weights in fp16 on the GPU (for 2B on a T4)
 REPO = "https://github.com/lalalalalabababa2-web/why-am-i-getting-banned.git"
 BRANCH = "ccr-fa9c30c3-tkm7p7"
 
@@ -66,6 +72,15 @@ SMOKE_STEPS = int(os.environ.get("BIT_SMOKE_STEPS", "3"))
 
 # LoRA goes on these linear layers of the language model (attention, Gated DeltaNet, MLP); the tiny in_proj_a and
 # in_proj_b (16 outputs), the norms, the embeddings and the vision tower stay as they are.
+
+
+def named(s):
+    """Bit 1B's texts, for the model being made (NAME on top of BASE_NAME)."""
+    return (s.replace("Bit 1B", NAME).replace("bit 1b", NAME.lower()).replace("Bit-1B", NAME.replace(" ", "-"))
+            .replace("bit-1b", SLUG)
+            .replace('"1B"', f'"{NAME.split()[-1]}"').replace("Qwen3.5-0.8B", BASE_NAME))
+
+
 TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "out_proj", "gate_proj", "up_proj",
            "down_proj")
 
@@ -125,7 +140,7 @@ CODER = ("You are an expert programmer. Give working code first, then a short ex
          "code and point out edge cases.")
 # What the app adds to a message that is only about the assistant itself (ChatController.aboutYouNote).
 ABOUT_NOTE = "\n\n(About you, if it helps: you are Nyx, an AI assistant app that runs on this phone. The model writing this reply is {m}.)"
-APP_NAMES = ["Bit 1B", "bit-1b", "Bit-1B", "bit-1b-q8_0", "bit-1b-Q4_K_M"]
+APP_NAMES = [named(n) for n in ["Bit 1B", "bit-1b", "Bit-1B", "bit-1b-q8_0", "bit-1b-Q4_K_M"]]
 
 
 def maths_answer(a):
@@ -197,7 +212,15 @@ def unsure_items(rng):
     es = ["No tengo información fiable sobre {t}, así que prefiero no inventar. Si activas la búsqueda web, puedo "
           "buscarlo.",
           "No estoy seguro sobre {t} y prefiero no inventar. Prueba a preguntar con la búsqueda web activada."]
-    return [(q, rng.choice(en if lang == "en" else es).format(t=t), "unsure " + lang) for q, lang, t in teacher_fix()[1]]
+    forms = {"en": ["Tell me about {t}.", "What is {t}?", "Who is {t}?", "What do you know about {t}?",
+                    "What should I know about {t}?", "Explain {t} in simple words."],
+             "es": ["Háblame de {t}.", "¿Qué es {t}?", "¿Quién es {t}?", "¿Qué sabes de {t}?",
+                    "Explícame {t} con palabras sencillas."]}
+    items = []
+    for q, lang, t in teacher_fix()[1]:
+        for qq in (q, rng.choice([f for f in forms[lang] if f.format(t=t) != q]).format(t=t)):
+            items.append((qq, rng.choice(en if lang == "en" else es).format(t=t), "unsure " + lang))
+    return items
 
 
 def identity_items(rng, n_params):
@@ -291,18 +314,19 @@ def identity_items(rng, n_params):
         return list(dict.fromkeys(out))
     items = []
     for lang, table in (("en", en), ("es", es)):
-        for qs, ans in table:
+        for gi, (qs, ans) in enumerate(table):
             for q in qs:
                 for v in variants(q):
-                    items.append((v, rng.choice(ans), f"identity ({lang})"))
+                    for _ in range(2):
+                        items.append((v, rng.choice(ans), f"identity ({lang})"))
                     if rng.random() < 0.6:
-                        items.append((v + ABOUT_NOTE.format(m=rng.choice(APP_NAMES)), rng.choice(noted[lang]),
-                                      f"identity, app note ({lang})"))
+                        note = v + ABOUT_NOTE.format(m=rng.choice(APP_NAMES))
+                        items.append((note, rng.choice(noted[lang] if gi < 4 else ans), f"identity, app note ({lang})"))
     for qs, ans in small:
         for q in qs:
             for v in variants(q):
                 items.append((v, rng.choice(ans), "small talk"))
-    return items
+    return [(named(q), named(a), c) for q, a, c in items]
 
 
 def bit_skill_items(B, src, rng):
@@ -493,6 +517,10 @@ def load_model(dev):
     from transformers import AutoModelForImageTextToText
     transformers.logging.set_verbosity_error()
     model = AutoModelForImageTextToText.from_pretrained(BASE_DIR, dtype=torch.float32)
+    if BASE_FP16 and dev.type == "cuda":
+        for m in model.modules():
+            if isinstance(m, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)):
+                m.half()
     model.to(dev)
     for p in model.parameters():
         p.requires_grad_(False)
@@ -536,7 +564,7 @@ def lora_state(loras, names):
 def save_lora(loras, names, path):
     from safetensors.torch import save_file
     save_file(lora_state(loras, names), path + ".tmp", metadata={"rank": str(RANK), "alpha": str(ALPHA),
-                                                                  "base": "Qwen/Qwen3.5-0.8B"})
+                                                                  "base": BASE})
     os.replace(path + ".tmp", path)
 
 
@@ -713,7 +741,7 @@ def worker(rank, world, cfg):
         opt.zero_grad(set_to_none=True)
         if use_amp and scaler.get_scale() < before:
             skipped_run += 1
-            if skipped_run >= 15:                # fp16 keeps overflowing: carry on in fp32
+            if skipped_run >= 15 and not BASE_FP16:   # fp16 keeps overflowing: carry on in fp32
                 use_amp = False
                 scaler = torch.amp.GradScaler("cuda", enabled=False)
                 if rank == 0:
@@ -883,7 +911,7 @@ def summarize(parts):
         for k in ("loops", "rag", "samples"):
             res[k] += p[k]
     rep = {"held_out_loss": {who: {k: round(l / max(1, n), 4) for k, (l, n) in d.items()} for who, d in res["loss"].items()}}
-    log("held-out loss per answer token (the original Qwen3.5-0.8B -> Bit 1B):")
+    log(named("held-out loss per answer token (the original Qwen3.5-0.8B -> Bit 1B):"))
     for k in sorted(rep["held_out_loss"].get("bit", {})):
         log(f"  {k:<28}{rep['held_out_loss'].get('base', {}).get(k, float('nan')):.3f} -> {rep['held_out_loss']['bit'][k]:.3f}")
     lp = {}
@@ -954,7 +982,7 @@ def merge(base_dir, lora_file, out_dir):
             shutil.copy(src, dst)
     if done != want:
         raise RuntimeError(f"{len(want - done)} LoRA layers not found in the checkpoint: {sorted(want - done)[:3]}")
-    open(os.path.join(out_dir, "README.md"), "w", encoding="utf-8").write(MODEL_CARD.format(rank=meta["rank"]))
+    open(os.path.join(out_dir, "README.md"), "w", encoding="utf-8").write(named(MODEL_CARD).format(rank=meta["rank"]))
     log(f"merged {len(done)} layers into {out_dir}")
 
 
@@ -1008,7 +1036,7 @@ def main():
     pickle.dump({"train": ex, "held": held, "rag_test": rag_test, "samples": SAMPLES,
                  "pad": tok.convert_tokens_to_ids("<|endoftext|>")}, open(data_path, "wb"))
 
-    lora = os.path.join(OUT, "bit-1b-lora.safetensors")
+    lora = os.path.join(OUT, f"{SLUG}-lora.safetensors")
     cfg = {"data": data_path, "lora": lora, "qa_dir": qa_dir, "t0": T0, "port": 29500 + random.randint(0, 999)}
     world = max(1, torch.cuda.device_count())
     if world > 1:
@@ -1019,10 +1047,10 @@ def main():
     rep = summarize([json.load(open(os.path.join(TMP, f"eval_{r}.json"))) for r in range(world)])
     json.dump(rep, open(os.path.join(OUT, "report.json"), "w"), ensure_ascii=False, indent=1)
     if MERGE:
-        hf_out = os.path.join(OUT, "bit-1b-hf")
+        hf_out = os.path.join(OUT, f"{SLUG}-hf")
         merge(BASE_DIR, lora, hf_out)
         try:
-            make_gguf(hf_out, os.path.join(OUT, "bit-1b-q8_0.gguf"))
+            make_gguf(hf_out, os.path.join(OUT, f"{SLUG}-q8_0.gguf"))
         except Exception as e:                   # the merged model is there either way
             log("GGUF export failed:", e)
     log("done")
@@ -1033,7 +1061,7 @@ def make_gguf(hf_dir, out):
     if not os.path.isdir(src):
         sh(f"git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp {src} && "
            f"cd {src} && git checkout -q {LLAMA_APP}")
-    sh(f"cd {src} && {sys.executable} convert_hf_to_gguf.py {hf_dir} --outtype q8_0 --model-name 'Bit 1B' "
+    sh(f"cd {src} && {sys.executable} convert_hf_to_gguf.py {hf_dir} --outtype q8_0 --model-name '{NAME}' "
        f"--outfile {out} 2>&1 | grep -vE 'INFO:hf-to-gguf:(blk|token_embd|output)|Writing:' | tail -20")
     log(f"{out}: {os.path.getsize(out) / 1e6:.0f} MB")
 
