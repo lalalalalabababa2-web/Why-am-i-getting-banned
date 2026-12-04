@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds Bodytrack Studio 2.1 from the Handtrack Studio 1.2 APK: keeps its
+# Builds Bodytrack Studio 2.2 from the Handtrack Studio 1.2 APK: keeps its
 # Android shell (a WebView), swaps in the web app from web/, renames the app
 # and signs it with bodytrack.jks (made on first run, kept out of git).
 #
@@ -10,7 +10,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 [ $# -ge 1 ] || { sed -n '2,7p' "$0"; exit 2; }
 src_apk=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
-out=${2:-$here/out/BodytrackStudio-2.1.apk}
+out=${2:-$here/out/BodytrackStudio-2.2.apk}
 mkdir -p "$(dirname "$out")"
 out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
 cache=$here/.cache
@@ -89,7 +89,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 unzip -p "$src_apk" AndroidManifest.xml > "$work/manifest.in"
 python3 -I "$here/tools/patch_manifest.py" "$work/manifest.in" "$work/AndroidManifest.xml" \
-  --replace "Handtrack Studio=Bodytrack Studio" --replace "1.2=2.1" --version-code 5
+  --replace "Handtrack Studio=Bodytrack Studio" --replace "1.2=2.2" --version-code 6
 python3 -I "$here/tools/repack.py" "$src_apk" "$here/web/dist" "$work/AndroidManifest.xml" "$work/unsigned.apk"
 "$bt/zipalign" -f -p 4 "$work/unsigned.apk" "$work/aligned.apk"
 "$bt/apksigner" sign --ks "$keystore" --ks-key-alias bodytrack \

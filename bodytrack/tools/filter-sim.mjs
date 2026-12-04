@@ -1,13 +1,16 @@
 // Compares on-screen error of the original app's body filter and the new one.
-// usage: node filter-sim.mjs [model ms] [--search]
+// usage: [CAMERA_FPS=60] node filter-sim.mjs [model ms] [--search]
 // A body moves left-right (still, 1 Hz and 2 Hz sines, a mixed natural sway,
-// quick reaches that stop dead); a 30 fps
+// quick reaches that stop dead, a sprint back and forth at up to ~11 torso
+// lengths/s); then the wrist alone throws fast punches (jabs out and back in
+// a fifth of a second, the body still); a 30 fps
 // camera feeds a model that takes INFER ms per frame and adds Gaussian noise;
 // the overlay is drawn at 60 Hz. Error = drawn wrist x vs the true wrist x at
 // draw time, in pixels of a 1280-wide frame.
 import { PoseFilter, SMOOTHING, TUNING } from '../web/src/filter.js';
 
 const INFER = Number(process.argv.find((a) => /^\d+$/.test(a)) ?? 30);
+const CAMERA_FPS = Number(process.env.CAMERA_FPS ?? 30); // e.g. 60 for the Fast motion camera mode
 const NOISE = 0.0025;
 const W = 1280;
 const ASPECT = 16 / 9;
@@ -29,10 +32,17 @@ function offsetAt(t) {
     // reach out fast, hold, come back fast
     return 0.12 * (smooth((t - 19.5) / 0.3) - smooth((t - 21.5) / 0.3));
   }
+  if (t >= 25 && t < 28.6) return 0.35 * Math.sin((2 * Math.PI * (t - 25)) / 1.2); // sprint
   return 0;
 }
-const MOTION = [[2, 5, 'sine 1 Hz'], [7, 10, 'sine 2 Hz'], [12, 17, 'natural sway'], [19, 23, 'quick reach']];
-const END = 24.5;
+// The wrist on its own: jabs 0.15 frame widths out in 0.1 s, back in 0.12 s.
+function punchAt(t) {
+  if (t < 30 || t >= 33) return 0;
+  const u = (t - 30) % 0.6;
+  return 0.15 * (smooth(u / 0.1) - smooth((u - 0.2) / 0.12));
+}
+const MOTION = [[2, 5, 'sine 1 Hz'], [7, 10, 'sine 2 Hz'], [12, 17, 'natural sway'], [19, 23, 'quick reach'], [25, 28.6, 'sprint'], [30, 33, 'punches']];
+const END = 34.5;
 // Still periods count as jitter only once the body has been still for 0.8 s.
 function phase(t) {
   for (const [a, b, name] of MOTION) if (t >= a && t < b) return name;
@@ -49,7 +59,7 @@ const WRIST = 15;
 function observe(t) {
   const off = offsetAt(t);
   const raw = new Float32Array(33 * 5);
-  BODY.forEach((p, i) => raw.set([p.x + off + NOISE * gauss(), p.y + NOISE * gauss(), 0, 0.99, 0.99], i * 5));
+  BODY.forEach((p, i) => raw.set([p.x + off + (i === WRIST ? punchAt(t) : 0) + NOISE * gauss(), p.y + NOISE * gauss(), 0, 0.99, 0.99], i * 5));
   return raw;
 }
 
@@ -96,7 +106,7 @@ function run(method) {
   // camera frames every 33.3 ms; the worker takes the newest frame when free
   let free = 0;
   const frames = [];
-  for (let k = 0; k * (1000 / 30) < END * 1000; k++) frames.push(k * (1000 / 30));
+  for (let k = 0; k * (1000 / CAMERA_FPS) < END * 1000; k++) frames.push(k * (1000 / CAMERA_FPS));
   let next = 0;
   while (next < frames.length) {
     let k = next;
@@ -125,7 +135,7 @@ function run(method) {
     else x = filter.sample(T, method.predict)?.[WRIST * 4];
     const p = phase(T / 1000);
     if (x === undefined || !p) continue;
-    const truth = BODY[WRIST].x + offsetAt(T / 1000);
+    const truth = BODY[WRIST].x + offsetAt(T / 1000) + punchAt(T / 1000);
     errs[p].push((x - truth) * W);
   }
   const rms = (a) => Math.sqrt(a.reduce((s, v) => s + v * v, 0) / a.length);
@@ -141,7 +151,7 @@ function table(rows) {
   for (const [name, r] of rows) console.log(name.padEnd(32) + cols.map((c) => r[c].toFixed(1).padStart(15)).join(''));
 }
 
-console.log(`model time ${INFER} ms, 30 fps camera, landmark noise σ=${(NOISE * W).toFixed(1)} px, 60 Hz display`);
+console.log(`model time ${INFER} ms, ${CAMERA_FPS} fps camera, landmark noise σ=${(NOISE * W).toFixed(1)} px, 60 Hz display`);
 console.log('RMS error of the drawn wrist vs where the wrist really is, px of a 1280-wide frame\n');
 
 if (process.argv.includes('--search')) {
@@ -152,10 +162,11 @@ if (process.argv.includes('--search')) {
       for (const dCutoff of [2, 4, 6, 8])
         for (const velocityCutoff of [6, 8, 12, 16])
           for (const deadzone of [0.2, 0.4, 0.8])
-            for (const maxPredictMs of [60, 90, 130]) {
-              const tuning = { velocityCutoff, deadzone, deadzoneRamp: 0.6, maxPredictMs };
+            for (const maxPredictMs of [60, 90, 130])
+              for (const maxLimbShift of [0.3, 0.6, 1]) {
+              const tuning = { ...TUNING, velocityCutoff, deadzone, deadzoneRamp: 0.6, maxPredictMs, maxLimbShift };
               const r = run({ kind: 'new', predict: true, tuning, smoothingParams: { minCutoff, beta, dCutoff } });
-              found.push({ minCutoff, beta, dCutoff, velocityCutoff, deadzone, maxPredictMs, ...r });
+              found.push({ minCutoff, beta, dCutoff, velocityCutoff, deadzone, maxPredictMs, maxLimbShift, ...r });
             }
   const round = (f) => JSON.stringify(Object.fromEntries(Object.entries(f).map(([k, v]) => [k, Math.round(v * 100) / 100])));
   for (const budget of [1.0, 1.2, 1.5, 1.8, 2.2]) {

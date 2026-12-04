@@ -637,3 +637,41 @@ footer svg {
 .select-setting select {
   min-height: 30px;
 }
+
+/* Selected person: speed and joint angles, two columns. */
+.person-hint {
+  color: var(--muted);
+  padding: 0 16px 8px;
+  font-size: 12px;
+}
+.joints {
+  grid-template-columns: 1fr 1fr;
+  gap: 0 16px;
+  margin: 0;
+  padding: 0 16px 12px;
+  display: grid;
+}
+.joints div {
+  border-bottom: 1px solid var(--line);
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 7px 0;
+  display: flex;
+}
+.joints dt {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.joints dd {
+  font: 500 15px/1.2 var(--mono);
+  white-space: nowrap;
+  margin: 0;
+}
+.joints .wide {
+  grid-column: 1 / -1;
+}
+.button.expand[aria-pressed="true"] {
+  color: #fff;
+  background: var(--accent);
+}

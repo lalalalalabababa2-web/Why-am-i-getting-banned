@@ -1,4 +1,4 @@
-# Bodytrack Studio 2.1
+# Bodytrack Studio 2.2
 
 Handtrack Studio 1.2, rebuilt as a body-only tracker for one person, a few, or a crowd of 100+. It is a WebView app: the Android shell
 (`classes.dex`, manifest, icon) is kept from the 1.2 APK, and everything it shows comes from the
@@ -12,12 +12,137 @@ web app in `web/`. `build-apk.sh` swaps the new web app in, renames the app and 
 | Platform | Android 8+ (API 26), any WebView with WebAssembly SIMD (Chrome 91+) |
 | Language | JavaScript (Vite 7), Python and Bash for packaging |
 
+## What's new in 2.2: camera, low light, very fast people, more information
+
+### The camera
+
+2.0 and 2.1 always asked the camera for 60 fps. At 60 fps a camera can't expose a frame for longer
+than 1/60 s, so in an ordinary room the picture came out dark and grainy. That is most of why
+the camera looked bad. The new **Camera mode** setting chooses:
+
+- **Auto** (default). Starts at 30 fps and 1080p. It moves to 60 fps (720p) while the scene is
+  bright and the model takes 20 ms a frame or less. It goes back to 30 when the scene gets dim or
+  the model slows past 26 ms. If 60 fps keeps turning dark, it waits longer before trying again.
+- **Fast motion.** 60 fps, always.
+- **Low light.** 30 fps, exposure +1 EV where the camera allows it, and a stronger boost (below).
+
+In every mode the app asks for continuous autofocus, auto exposure and auto white balance where
+the camera lets a page choose them. Rear cameras with a flash get a **flashlight** button next to
+the expand button. To change the frame rate the app closes its direct copy of the camera stream,
+reconfigures the camera, then reopens it: a short pause, not a restart.
+
+A WebView gets the camera's raw stream. It doesn't get the phone camera app's HDR, night mode or
+sharpening, so the picture won't match the camera app in dim light. The flashlight and Low light
+mode are the fixes for that.
+
+### Low light
+
+Four times a second, the worker measures the scene's brightness on a 32×18 thumbnail. When the
+mean is below about 23%, the frame the models see is brightened: gain up to ×4, plus 10% contrast,
+applied on the GPU while the frame is drawn. A bright lamp in the picture limits the gain. The
+preview isn't changed. The **Light · model boost** stat shows the brightness and the gain.
+
+| Dark scene, mean brightness 5.6% | Boost on | Boost off |
+|---|---|---|
+| Detailed engine in the app, People 6, 12 people in view: people drawn on average (two runs each) | 3.3, 3.5 | 2.2, 2.4 |
+| Same: most people drawn at once | 5–6 | 3 |
+| Crowd engine, 40 people (`darkcrowd`): drawn on the right person | 75% | 62% |
+| Same: ghosts per frame | 5.1 | 10.9 |
+| Same: lasting swaps / point error (% of height) | 12 / 5.7 | 28 / 6.5 |
+| Crowd engine, 12 people (`dark`): drawn on the right person | 98.7% | 98.4% |
+
+The detailed engine ran on the CPU path (headless Chromium), which explains the low counts out of
+6 in both columns. The boost starts at about 23% brightness. A first version started at 32% and
+brightened an ordinarily lit scene ×1.35. That scene gained nothing and got more false detections
+(0.1 → 0.5 ghosts per frame), so the threshold went down.
+
+### Very fast people
+
+The biggest lever is the frame rate, as long as the model keeps up. `tools/filter-sim.mjs`
+measures the drawn wrist's error against the real wrist, in px of a 1280-wide frame:
+
+| Model time, camera | Sprint | Punches | All motion |
+|---|---|---|---|
+| 15 ms, 30 fps | 16.3 | 28.0 | 15.8 |
+| 15 ms, 60 fps | 10.3 | 16.3 | 9.6 |
+| 30 ms, 30 fps | 25.7 | 43.4 | 24.5 |
+| 30 ms, 60 fps | 33.8 | 55.9 | 32.0 |
+
+At 60 fps, a model slower than about 22 ms a frame falls behind. Each frame then waits for the one
+before it, so 60 fps becomes worse than 30. That's why Auto checks the model time before switching.
+On a phone GPU, Lite and Full with one person are usually under 20 ms.
+
+Latency compensation now splits each prediction in two:
+
+- **The whole body** (the mean of shoulders and hips) carries on at its own speed for the full
+  latency, up to 2 torso lengths.
+- **Each limb's motion relative to the body** is predicted at most 80 ms ahead and 0.3 torso
+  lengths, because a punch or a kick stops dead.
+
+With a 30 ms model, the sprint error drops from 33.8 px with 2.1's filter to 25.7 (−24%). Two
+velocity-filter tweaks that would have saved another ~5% made the tracker less stable, so they
+were left out. The three-person tracker check stays at 2.1's level: 8 ID switches, no lasting
+swaps, 6 ghost frames, 7.2 px.
+
+Crowd mode is not for a few very fast people. In the `fast` scene, six sprinters keep crossing in
+the middle of the frame, and only 48% of them are drawn. Even perfect detections reach only about
+50%, because the runners hide each other. For that, use People 1–6 with Fast motion.
+
+### More information
+
+- **Fastest person**: their speed in km/h, and their label when there are several people.
+- **People seen**: everyone tracked for at least a second since the camera started.
+- **Selected person** panel. Tap a person in the feed to follow them; their name tag gets an
+  outline. Tap empty space, or lose them for 5 s, and it follows the first person again. It shows:
+  - body speed
+  - hand speed (the peak of the last 2 s, to read a punch)
+  - trunk lean
+  - time tracked
+  - elbow, shoulder, hip and knee angles
+- **Name tags** show each moving person's speed.
+- **Motion trails** (a setting): fading 0.6 s trails behind hands and feet.
+
+Speed is how far the mid-hip moved over the last 0.3 s, in the person's own body heights, so
+near and far people compare. The body height is estimated from the torso: shoulder joints sit at
+about 0.82 of a person's height and hip joints at 0.53. km/h assumes a 1.7 m adult.
+Measuring over a window rather than frame to frame cancels tracking jitter. `tools/speed-sim.mjs`
+compares the shown speed with each scene's ground truth:
+
+- Walkers: within 0.1 km/h.
+- Sprinters at 13–22 km/h: within 0.4 km/h at 30 results/s.
+- The same holds with 1% jitter and at 8 results/s.
+
+The limits:
+
+- Angles are 2D, in the image plane. A limb pointing at the camera looks shorter, and so does the
+  angle.
+- Speed toward or away from the camera isn't counted.
+
+### Faster
+
+- **People defaults to 1.** With one person, MediaPipe skips its person detector on most frames.
+  Measured (headless CPU, one person in view): 14.3 results/s with People 1 against 11.4 with
+  People 3. Model time is 52 ms against 70.
+- **The crowd engine's GPU has a watchdog.** The GPU self-test now runs at the batch size real
+  frames use. A GPU pass that hangs (20 s for the self-test, 10 s for the first frame, 6 s after)
+  switches the crowd engine to the CPU instead of freezing at 0 FPS. Headless Chromium's software
+  WebGPU is such a case: it ran 2.1's one-image warm-up, then stalled on every real frame. Now
+  the self-test catches it after 20 s and the crowd runs on the CPU.
+
+### Unchanged
+
+The 2.1 crowd scenes give the same results as before, within run-to-run noise:
+
+| | few | half | blocking | sun | crowd100 | everything |
+|---|---|---|---|---|---|---|
+| Drawn on the right person | 95% | 95% | 88% | 85% | 49% | 45% |
+
 ## What's new in 2.1: many people
 
 The **People** setting picks how many people to track, and with it the engine:
 
 - **Detailed, 1–6 people.** MediaPipe, as in 2.0: 33 detected points plus 22 computed ones per
-  person, hands and feet included. Three people is the default.
+  person, hands and feet included. One person is the default since 2.2.
 - **Crowd, 25 / 50 / 100 / 200 people.** RTMO-t, a one-stage model that finds every person in
   one pass, so its cost doesn't grow with the number of people. It detects 17 points per person
   (head, shoulders, elbows, wrists, hips, knees, ankles); the app maps them onto the same
@@ -183,7 +308,7 @@ key needs the app uninstalled first.
 ## Build
 
 ```sh
-bodytrack/build-apk.sh path/to/Handtrack-Studio-1.2.apk   # → bodytrack/out/BodytrackStudio-2.1.apk
+bodytrack/build-apk.sh path/to/Handtrack-Studio-1.2.apk   # → bodytrack/out/BodytrackStudio-2.2.apk
 ```
 
 The script needs Node 20+, Python 3, Java (for apksigner), curl and unzip. It downloads the
@@ -192,8 +317,8 @@ to them. It also downloads the three pose models and RTMO-t (from `Xenova/RTMO-t
 all pinned by SHA-256.
 
 To work on the web app alone, run `cd web && npm ci && npx vite`. The URL parameters
-`?pipeline=video`, `?delegate=cpu|gpu` and `?cpuMaxSide=N` force the fallback path, the backend
-and the CPU frame size.
+`?pipeline=video`, `?delegate=cpu|gpu`, `?cpuMaxSide=N` and `?light=off` force the fallback path,
+the backend, the CPU frame size and no low-light boost.
 
 ## Testing
 
@@ -216,6 +341,20 @@ node tests/crowd-scene.cjs SCENES_DIR/crowd100.mjpeg http://127.0.0.1:8104/ 100 
 `crowd-sim.mjs` needs `npm i` in `web/` (it uses `onnxruntime-node`), and `scenes.py` needs numpy
 and Pillow.
 
+The 2.2 checks:
+
+```sh
+CAMERA_FPS=60 node tools/filter-sim.mjs 15                   # fast moves, 60 fps camera
+node tools/crowd-sim.mjs SCENES_DIR dark darkcrowd fast [--no-light]
+node tools/speed-sim.mjs SCENES_DIR/fast.json 30 0.01        # speed shown vs ground truth
+tests/fake-camera-range.sh SCENES_DIR/dark.mjpeg dark-cam.mjpeg
+node tests/info.cjs dark-cam.mjpeg "http://127.0.0.1:8104/?light=off" 6 20 shot.png
+node tests/camera-modes.cjs dark-cam.mjpeg http://127.0.0.1:8104/
+```
+
+Chromium's fake camera reads an MJPEG as limited-range video, so a rendered dark scene plays as
+pitch black unless it goes through `tests/fake-camera-range.sh` first.
+
 ## Files
 
 - `web/src/worker.js`: model loading, GPU→CPU fallback, the frame stream, timing, crowd passes
@@ -224,7 +363,9 @@ and Pillow.
 - `web/src/appearance.js`: clothing colour histograms
 - `web/src/filter.js`: One Euro filter and latency compensation (`TUNING`, `SMOOTHING`)
 - `web/src/skeleton.js`: the 33 + 22 points, connections, demo pose
-- `web/src/main.js`: camera, sessions, drawing, stats, settings
+- `web/src/main.js`: camera and camera modes, sessions, drawing, stats, the person panel, settings
+- `web/src/light.js`: light level and the low-light boost (shared with the simulations)
+- `web/src/insight.js`: speeds, joint angles and trails
 - `tools/patch_manifest.py`: renames the app and sets the version in the binary manifest
 - `tools/repack.py`: puts the shell and the new web app into an unsigned APK
 - `tools/filter-sim.mjs`: the filter comparison above, plus `--search` for tuning
@@ -232,5 +373,6 @@ and Pillow.
 - `tools/scenes.py`: renders the crowd scenes, with exact ground truth for every point
 - `tools/crowd-sim.mjs`: the crowd engine end to end on those scenes, real model (or `--oracle`)
 - `tools/tracker-replay.mjs`: replays detections recorded in the browser through the tracker
+- `tools/speed-sim.mjs`: the speed readout against a scene's ground truth
 - `tests/`: fake-camera videos, shell-like server, functional checks, benchmark, the
   three-person crossing check (`crowd.cjs`) and the crowd check in the app (`crowd-scene.cjs`)

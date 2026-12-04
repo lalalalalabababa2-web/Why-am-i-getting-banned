@@ -16,6 +16,11 @@ Scenes (1280x720, 30 fps, 6 s):
   sun        30 people facing into a low sun: glare, rays, flare, washout
   half       8 people cut by the frame: waist-up, heads cut, half out at the sides
   everything 100 people with blocking, sun and cut-off bodies together
+  fast       6 people sprinting (up to ~5 body heights/s, ~8 m/s) and jumping,
+             with the motion blur of a 1/60 s exposure
+  dark       12 people in a dim room as a phone sees it: about a fifth of
+             the light, shadows crushed, sensor noise, 8-bit
+  darkcrowd  40 people in rows, as dark as `dark`
 """
 import json
 import subprocess
@@ -91,12 +96,15 @@ class Person:
         self.bob = rng.uniform(0.006, 0.014) * height
 
     shuffle = (0, 1, 0)  # extra sway: amplitude, period, phase
+    jump = (0, 1, 0)  # hops: height, period, phase
 
     def place(self, t):
         x = self.x0 + self.amplitude * np.sin(2 * np.pi * t / self.period + self.phase)
         a, period, phase = self.shuffle
         x += a * np.sin(2 * np.pi * t / period + phase)
         y = self.foot + self.bob * np.sin(4 * np.pi * t / self.period + self.phase)
+        height, period, phase = self.jump
+        y -= height * abs(np.sin(np.pi * t / period + phase))
         return int(round(x - self.w / 2)), int(round(y - self.h))
 
 
@@ -164,6 +172,8 @@ def render(scene, seed=7):
     bg = background(rng)
     occluders = []  # (x0, y0, x1, y1, colour, kind) in front of everyone, t -> rect
     sun = 0.0
+    blur = 0.0  # exposure time (s) for motion blur
+    dark = 0.0  # light level of a dim scene (1 = normal)
     if scene == 'few':
         people = []
         for k, (x0, amp, foot, hgt) in enumerate([(380, 220, 640, 470), (380, -220, 660, 500), (900, 200, 650, 450), (900, -200, 670, 480), (640, 0, 560, 300)]):
@@ -191,6 +201,24 @@ def render(scene, seed=7):
         for k in range(4, 8):  # behind, half out of the frame at the sides
             side = -0.02 * W if k % 2 else 1.02 * W
             people.append(Person(rng, k, H * rng.uniform(0.55, 0.7), H * rng.uniform(0.78, 0.86), side, rng.uniform(40, 90), rng.uniform(4, 8), rng.uniform(0, 6)))
+    elif scene == 'fast':
+        people = []
+        for k in range(6):
+            height = H * rng.uniform(0.42, 0.62)
+            foot = H * rng.uniform(0.86, 0.98)
+            period = rng.uniform(1.1, 1.8)  # one run across and back
+            amp = rng.uniform(330, 480)
+            p = Person(rng, k, height, foot, W / 2 + rng.uniform(-80, 80), amp * (1 if k % 2 else -1), period, rng.uniform(0, 6))
+            if k % 3 == 0:
+                p.jump = (0.3 * height, rng.uniform(0.6, 0.9), rng.uniform(0, 3))
+            people.append(p)
+        blur = 1 / 60
+    elif scene == 'dark':
+        people = rows_of_people(rng, 12, far=1.5)
+        dark = 0.22
+    elif scene == 'darkcrowd':
+        people = rows_of_people(rng, 40, far=2.0)
+        dark = 0.22
     elif scene == 'everything':
         people = rows_of_people(rng, 100)
         people += [Person(rng, 100 + k, H * 1.3, H * 1.45, (k + 0.5) * W / 4, rng.uniform(-60, 60), 6, rng.uniform(0, 6)) for k in range(4)]
@@ -204,21 +232,27 @@ def render(scene, seed=7):
     people.sort(key=lambda p: p.foot)  # far first
 
     frames, truth = [], []
+    noise_rng = np.random.default_rng(seed + 1)
     for f in range(FPS * SECONDS):
         t = f / FPS
-        img = bg.copy()
         owner = np.full((H, W), -1, np.int32)
-        spots = []
-        for p in people:
-            px, py = p.place(t)
-            ax0, ay0, ax1, ay1 = max(px, 0), max(py, 0), min(px + p.w, W), min(py + p.h, H)
-            spots.append((px, py))
-            if ax1 <= ax0 or ay1 <= ay0:
-                continue
-            m = p.mask[ay0 - py:ay1 - py, ax0 - px:ax1 - px]
-            sl = (slice(ay0, ay1), slice(ax0, ax1))
-            img[sl] = img[sl] * (1 - m[..., None]) + p.tile[ay0 - py:ay1 - py, ax0 - px:ax1 - px] * m[..., None]
-            owner[sl][m > 0.5] = p.id
+        spots = [p.place(t) for p in people]
+        # Motion blur: the average of the scene over the exposure.
+        subs = [t + (k / 4 - 0.5) * blur for k in range(5)] if blur else [t]
+        img = np.zeros((H, W, 3), np.float32)
+        for ts in subs:
+            layer = bg.copy()
+            for p in people:
+                px, py = p.place(ts)
+                ax0, ay0, ax1, ay1 = max(px, 0), max(py, 0), min(px + p.w, W), min(py + p.h, H)
+                if ax1 <= ax0 or ay1 <= ay0:
+                    continue
+                m = p.mask[ay0 - py:ay1 - py, ax0 - px:ax1 - px]
+                sl = (slice(ay0, ay1), slice(ax0, ax1))
+                layer[sl] = layer[sl] * (1 - m[..., None]) + p.tile[ay0 - py:ay1 - py, ax0 - px:ax1 - px] * m[..., None]
+                if ts == subs[len(subs) // 2]:
+                    owner[sl][m > 0.5] = p.id
+            img += layer / len(subs)
         for occ in occluders:
             x0, y0, x1, y1, colour = occ(t)
             x0, x1 = max(0, x0), min(W, x1)
@@ -229,6 +263,12 @@ def render(scene, seed=7):
             light = sun_layer(t, sun)
             img = img * (1 + 0.35 * sun) + light  # exposure lifted by the sun, then the glare
             img = 255 * (1 - np.exp(-img / 255 * 1.1)) / (1 - np.exp(-1.1))  # soft highlight roll-off
+        if dark:
+            # A dim room through a phone camera: little light (shadows sink
+            # into black), then sensor noise, mostly shot noise, and 8 bits.
+            v = dark * (np.clip(img, 0, 255) / 255) ** 1.3
+            v += noise_rng.normal(0, 1, v.shape) * (0.008 + 0.03 * np.sqrt(v))
+            img = 255 * v
         frames.append(np.clip(img, 0, 255).astype(np.uint8))
         people_truth = []
         for p, (px, py) in zip(people, spots):

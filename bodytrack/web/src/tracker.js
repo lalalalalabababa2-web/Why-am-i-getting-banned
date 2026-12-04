@@ -200,9 +200,12 @@ function assignByGroups(cost, rows, cols) {
   return result;
 }
 
+let serial = 0; // every track gets its own id: labels are reused, ids are not
+
 class Track {
   constructor(label, t, tuning) {
     this.label = label;
+    this.id = ++serial;
     this.filter = new PoseFilter(tuning);
     this.hits = 0;
     this.misses = 0;
@@ -459,7 +462,7 @@ export class PoseTracker {
     }
   }
 
-  /** People to draw at time `now`: [{ label, pose }] (pose: BASE_COUNT * 4). */
+  /** People to draw at time `now`: [{ label, id, pose }] (pose: BASE_COUNT * 4). */
   sample(now, predict) {
     const out = [];
     for (const track of this.tracks) {
@@ -468,7 +471,7 @@ export class PoseTracker {
       // updates (crowd mode), the guess is getting worse.
       if (track.misses > 0 && now - track.filter.arrived > MISSED_HOLD_MS) continue;
       const pose = track.filter.sample(now, predict);
-      if (pose) out.push({ label: track.label, pose });
+      if (pose) out.push({ label: track.label, id: track.id, pose });
     }
     out.sort((a, b) => a.label - b.label);
     return out;

@@ -9,6 +9,7 @@
 //          [--model FILE] default web/public/models/rtmo-t.onnx
 //          [--oracle]     detections from the ground truth instead of the
 //                         model (tests the tracker alone, same tile coverage)
+//          [--no-light]   don't brighten dim frames (light.js) as the app does
 //
 // Per scene: how many visible people are drawn (recall), drawn skeletons
 // that are no one (ghosts), keypoint error as % of the person's height,
@@ -25,6 +26,7 @@ import { measureAppearance, APPEARANCE_SIZE } from '../web/src/appearance.js';
 import { PoseTracker } from '../web/src/tracker.js';
 import { SMOOTHING } from '../web/src/filter.js';
 import { STRIDE } from '../web/src/skeleton.js';
+import { LIGHT_W, applyBoost, lightBoost, measureLight } from '../web/src/light.js';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const require = createRequire(new URL('../web/package.json', import.meta.url));
@@ -42,6 +44,7 @@ const every = Number(option('--every', 2));
 const threads = Number(option('--threads', 4));
 const perFrame = Number(option('--tiles', 3));
 const oracle = args.includes('--oracle') && Boolean(args.splice(args.indexOf('--oracle'), 1));
+const noLight = args.includes('--no-light') && Boolean(args.splice(args.indexOf('--no-light'), 1));
 const modelFile = option('--model', `${here}../web/public/models/rtmo-t.onnx`);
 const [dir, ...picked] = args;
 const scenes = picked.length ? picked : ['few', 'crowd100', 'blocking', 'sun', 'half', 'everything'];
@@ -111,7 +114,7 @@ async function runScene(name) {
   const schedule = new CrowdSchedule(perFrame);
   const tracker = new PoseTracker();
   tracker.setMaxPeople(200);
-  const stats = { visible: 0, drawn: 0, matched: 0, ghosts: 0, detected: 0, err: 0, errN: 0, ms: 0, results: 0, passes: 0 };
+  const stats = { boost: 0, visible: 0, drawn: 0, matched: 0, ghosts: 0, detected: 0, err: 0, errN: 0, ms: 0, results: 0, passes: 0 };
   const labelOf = new Map(); // truth id -> { last, stable, candidate, run }
   const owner = new Map(); // label -> truth id it was first drawn on
   let switches = 0, swaps = 0, restarts = 0;
@@ -123,8 +126,10 @@ async function runScene(name) {
     const t = (f * 1000) / fps;
     const started = performance.now();
     const tiles = schedule.tiles(width, height);
+    const boost = noLight ? null : lightBoost(measureLight(resizeImage(rgba, width, height, LIGHT_W).data));
+    stats.boost += boost ? boost.gain : 1;
     const input = new Float32Array(tiles.length * 3 * CROWD_SIZE * CROWD_SIZE);
-    tiles.forEach((tile, slot) => writeInput(resizeRegion(rgba, width, height, tile, CROWD_SIZE), input, slot));
+    tiles.forEach((tile, slot) => writeInput(applyBoost(resizeRegion(rgba, width, height, tile, CROWD_SIZE), boost), input, slot));
     const people = oracle
       ? oracleDetect(truth.frames[f], tiles, width, height)
       : await (async () => {
@@ -133,6 +138,7 @@ async function runScene(name) {
         })();
     schedule.after(people);
     const small = resizeImage(rgba, width, height, 480);
+    applyBoost(small.data, boost);
     const looks = measureAppearance(small.data, small.width, small.height, people.map((p) => p.raw));
     tracker.update(
       people.map((p) => p.raw),
@@ -202,6 +208,7 @@ async function runScene(name) {
     tracked: labelOf.size,
     ms: stats.ms / n,
     passes: stats.passes / n,
+    boost: stats.boost / n,
   };
 }
 
@@ -212,7 +219,7 @@ function fps(e) {
 const cols = [
   ['people', 'people', 0], ['visible', 'visible', 0], ['detected', 'found raw %', 1], ['recall', 'drawn %', 1],
   ['ghosts', 'ghosts/frame', 2], ['err', 'kp err %h', 1], ['switches', 'ID chg/p/min', 2], ['swaps', 'swaps', 0], ['restarts', 'restarts', 0],
-  ['passes', 'passes', 1], ['ms', 'ms/result', 0],
+  ['passes', 'passes', 1], ['boost', 'brighten ×', 2], ['ms', 'ms/result', 0],
 ];
 console.log('scene'.padEnd(12) + cols.map(([, h]) => h.padStart(14)).join(''));
 for (const name of scenes) {

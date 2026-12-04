@@ -16,6 +16,7 @@ import wasmBinaryPath from '../node_modules/@mediapipe/tasks-vision/wasm/vision_
 import * as ort from 'onnxruntime-web/webgpu';
 import { APPEARANCE_SIZE, measureAppearance } from './appearance.js';
 import { CROWD_SIZE, CrowdSchedule, decode, scannedRegions, writeInput } from './crowd.js';
+import { LIGHT_H, LIGHT_W, boostFilter, lightBoost, measureLight } from './light.js';
 
 const BASE = 33;
 const origin = performance.timeOrigin;
@@ -46,8 +47,79 @@ function sampleFrame(source, width, height, sampleWidth) {
     sampler = new OffscreenCanvas(sampleWidth, h);
     samplerContext = sampler.getContext('2d', { willReadFrequently: true });
   }
+  // Clothes are compared in the same light the model saw.
+  samplerContext.filter = source === boostCanvas ? 'none' : boostFilter(boost);
   samplerContext.drawImage(source, 0, 0, sampleWidth, h);
   return { pixels: samplerContext.getImageData(0, 0, sampleWidth, h).data, w: sampleWidth, h };
+}
+
+// ---- Low light (light.js): measured a few times a second on a thumbnail;
+// when the scene is dim, the frame the models see is brightened while it is
+// drawn (a canvas filter, on the GPU). 'auto', 'low' (stronger, for the Low
+// light camera mode) or 'off'.
+let lightMode = 'auto';
+let light = null; // smoothed { mean, p95 }
+let boost = null;
+let lightAt = -Infinity;
+let lightCanvas = null;
+let lightContext = null;
+let boostCanvas = null;
+let boostContext = null;
+const LIGHT_EVERY_MS = 250;
+const BOOST_MAX_SIDE = 1280; // a brightened copy bigger than this gains nothing
+
+function updateLight(source, now) {
+  // Measured even when the boost is off: the page shows the light level and
+  // picks the camera frame rate from it.
+  if (now - lightAt < LIGHT_EVERY_MS) return;
+  lightAt = now;
+  if (!lightCanvas) {
+    lightCanvas = new OffscreenCanvas(LIGHT_W, LIGHT_H);
+    lightContext = lightCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  lightContext.drawImage(source, 0, 0, LIGHT_W, LIGHT_H);
+  const m = measureLight(lightContext.getImageData(0, 0, LIGHT_W, LIGHT_H).data);
+  light = light ? { mean: light.mean + 0.3 * (m.mean - light.mean), p95: light.p95 + 0.3 * (m.p95 - light.p95) } : m;
+  boost = lightMode === 'off' ? null : lightBoost(light, lightMode === 'low' ? 1.4 : 1);
+  self.postMessage({ type: 'light', mean: light.mean, gain: boost ? boost.gain : 1 });
+}
+
+/** `source` drawn at width × height with the low-light boost applied. */
+function boosted(source, width, height) {
+  if (!boostCanvas || boostCanvas.width !== width || boostCanvas.height !== height) {
+    boostCanvas = new OffscreenCanvas(width, height);
+    boostContext = boostCanvas.getContext('2d');
+  }
+  boostContext.filter = boostFilter(boost);
+  boostContext.drawImage(source, 0, 0, width, height);
+  return boostCanvas;
+}
+
+// One frame through the current engine: light check, then the frame as the
+// model should see it (brightened, or scaled down for the CPU), then infer.
+async function run(source, t, w, h) {
+  updateLight(source, performance.now());
+  if (crowd) return infer(source, t, w, h);
+  if (!landmarker || loading || configuring) return false;
+  const k = cpuMaxSide > 0 && delegate === 'CPU' ? Math.min(1, cpuMaxSide / Math.max(w, h)) : 1;
+  if (boost) {
+    const s = Math.min(k, BOOST_MAX_SIDE / Math.max(w, h));
+    const bw = Math.round(w * s), bh = Math.round(h * s);
+    return infer(boosted(source, bw, bh), t, bw, bh);
+  }
+  if (k < 1) {
+    const small = await createImageBitmap(source, {
+      resizeWidth: Math.round(w * k),
+      resizeHeight: Math.round(h * k),
+      resizeQuality: 'medium',
+    });
+    try {
+      return infer(small, t, small.width, small.height);
+    } finally {
+      small.close();
+    }
+  }
+  return infer(source, t, w, h);
 }
 
 // Arrival-time estimate for stream frames: VideoFrame.timestamp runs on its
@@ -135,6 +207,7 @@ function load(nextModel, cpu = forceCpu) {
       made = await make(delegate);
     } catch (error) {
       if (delegate === 'CPU') throw error;
+      console.warn('GPU unavailable, using the CPU:', error?.message ?? error);
       delegate = 'CPU';
       made = await make(delegate);
     }
@@ -145,6 +218,7 @@ function load(nextModel, cpu = forceCpu) {
     }
     if (crowd) {
       session = made;
+      gpuRuns = 0;
       schedule.reset();
       schedule.tilesPerFrame = MIN_TILES;
       passMs = 0;
@@ -244,6 +318,21 @@ let passMs = 0; // smoothed time per pass, tile preparation included
 let tileCanvas = null;
 let tileContext = null;
 
+// A GPU that stalls instead of failing (some drivers, software WebGPU) must
+// not freeze the app: a GPU run that takes this long falls back to the CPU.
+const GPU_TEST_LIMIT_MS = 20000; // the self-test compiles the shaders
+const GPU_FIRST_LIMIT_MS = 10000;
+const GPU_PASS_LIMIT_MS = 6000; // a pass takes well under 0.1 s; a new batch size recompiles
+let gpuRuns = 0;
+
+function withTimeout(promise, ms, what) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} took over ${ms / 1000} s`)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 // The runtime's .wasm (WASM CPU + WebGPU) is emitted by Vite into /assets.
 ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
 ort.env.wasm.proxy = false;
@@ -259,10 +348,14 @@ async function createCrowd(wantDelegate) {
   }
   const made = await ort.InferenceSession.create('/models/rtmo-t.onnx', options);
   // First run compiles the GPU shaders; do it now, not on the first frame.
-  // On the GPU it is also a self-test: the demo photo has one person, and a
-  // driver that computes this model wrong finds several (or none).
-  const input = new Float32Array(3 * CROWD_SIZE * CROWD_SIZE);
-  if (wantDelegate === 'GPU') {
+  // On the GPU it is also a self-test, at the batch size frames use (whole
+  // frame + MIN_TILES tiles): the demo photo, with one person, then blank
+  // tiles. A driver that computes this model wrong finds several (or none);
+  // one that stalls times out.
+  const gpu = wantDelegate === 'GPU';
+  const batch = gpu ? 1 + MIN_TILES : 1;
+  const input = new Float32Array(batch * 3 * CROWD_SIZE * CROWD_SIZE);
+  if (gpu) {
     const photo = await createImageBitmap(await (await fetch('/demo-body.webp')).blob());
     const canvas = new OffscreenCanvas(CROWD_SIZE, CROWD_SIZE);
     const context = canvas.getContext('2d', { willReadFrequently: true });
@@ -270,8 +363,15 @@ async function createCrowd(wantDelegate) {
     photo.close();
     writeInput(context.getImageData(0, 0, CROWD_SIZE, CROWD_SIZE).data, input, 0);
   }
-  const out = await made.run({ input: new ort.Tensor('float32', input, [1, 3, CROWD_SIZE, CROWD_SIZE]) });
-  if (wantDelegate === 'GPU') {
+  let out;
+  try {
+    const run = made.run({ input: new ort.Tensor('float32', input, [batch, 3, CROWD_SIZE, CROWD_SIZE]) });
+    out = gpu ? await withTimeout(run, GPU_TEST_LIMIT_MS, 'WebGPU self-test') : await run;
+  } catch (error) {
+    if (gpu) made.release?.().catch?.(() => {});
+    throw error;
+  }
+  if (gpu) {
     const dets = out.dets.data;
     let found = 0;
     for (let i = 4; i < dets.length; i += 5) if (dets[i] > 0.5) found++;
@@ -299,15 +399,18 @@ async function inferCrowd(source, frameTime, width, height) {
   }
   const input = new Float32Array(tiles.length * 3 * CROWD_SIZE * CROWD_SIZE);
   tiles.forEach((tile, slot) => {
+    tileContext.filter = boostFilter(boost);
     tileContext.drawImage(source, tile.x, tile.y, tile.w, tile.h, 0, 0, CROWD_SIZE, CROWD_SIZE);
     writeInput(tileContext.getImageData(0, 0, CROWD_SIZE, CROWD_SIZE).data, input, slot);
   });
   let out;
   try {
-    out = await session.run({ input: new ort.Tensor('float32', input, [tiles.length, 3, CROWD_SIZE, CROWD_SIZE]) });
+    const run = session.run({ input: new ort.Tensor('float32', input, [tiles.length, 3, CROWD_SIZE, CROWD_SIZE]) });
+    out = delegate === 'CPU' ? await run : await withTimeout(run, gpuRuns++ ? GPU_PASS_LIMIT_MS : GPU_FIRST_LIMIT_MS, 'WebGPU pass');
   } catch (error) {
     if (delegate === 'CPU') throw error;
-    load(model, true); // GPU failed at run time: continue on the CPU
+    console.warn('Crowd engine: GPU failed, continuing on the CPU.', error?.message ?? error);
+    load(model, true); // GPU failed or stalled at run time: continue on the CPU
     return false;
   }
   const done = performance.now();
@@ -331,11 +434,15 @@ async function inferCrowd(source, frameTime, width, height) {
 }
 
 async function pump(readable) {
-  reader = readable.getReader();
+  // A local reader: the page can stop this stream and start another (camera
+  // reconfigured) while this loop is still finishing a frame.
+  const own = readable.getReader();
+  reader = own;
+  offsets.fill(Infinity); // a reopened camera may count its timestamps afresh
   for (;;) {
     let chunk;
     try {
-      chunk = await reader.read();
+      chunk = await own.read();
     } catch {
       break;
     }
@@ -346,36 +453,18 @@ async function pump(readable) {
       // Pixels are not in display orientation; the page's video path is.
       frame.close();
       self.postMessage({ type: 'rotated' });
-      reader.cancel().catch(() => {});
+      own.cancel().catch(() => {});
       break;
     }
     try {
-      const t = arrivalTime(frame, readAt);
-      const w = frame.displayWidth, h = frame.displayHeight;
-      const k = cpuMaxSide > 0 && delegate === 'CPU' && !crowd ? cpuMaxSide / Math.max(w, h) : 1;
-      if (crowd) {
-        await infer(frame, t, w, h);
-      } else if (k < 1 && landmarker && !loading) {
-        const small = await createImageBitmap(frame, {
-          resizeWidth: Math.round(w * k),
-          resizeHeight: Math.round(h * k),
-          resizeQuality: 'medium',
-        });
-        try {
-          infer(small, t, small.width, small.height);
-        } finally {
-          small.close();
-        }
-      } else {
-        infer(frame, t, w, h);
-      }
+      await run(frame, arrivalTime(frame, readAt), frame.displayWidth, frame.displayHeight);
     } catch (error) {
       self.postMessage({ type: 'error', fatal: true, message: String(error?.message ?? error) });
     } finally {
       frame.close();
     }
   }
-  reader = null;
+  if (reader === own) reader = null;
 }
 
 self.onmessage = ({ data: msg }) => {
@@ -387,8 +476,13 @@ self.onmessage = ({ data: msg }) => {
       if (Number.isFinite(msg.cpuMaxSide)) cpuMaxSide = msg.cpuMaxSide;
       if (Number.isFinite(msg.people)) numPoses = msg.people;
       forceGpu = Boolean(msg.forceGpu);
+      if (msg.light) lightMode = msg.light;
       // Once the GPU has failed at run time, later loads stay on the CPU.
       load(msg.model, forceCpu || Boolean(msg.forceCpu));
+      break;
+    case 'light':
+      lightMode = msg.mode;
+      lightAt = -Infinity;
       break;
     case 'stream':
       pump(msg.readable);
@@ -398,7 +492,7 @@ self.onmessage = ({ data: msg }) => {
       (async () => {
         try {
           const t = msg.frameTime - origin;
-          if (!(await infer(frame, t, frame.width, frame.height))) {
+          if (!(await run(frame, t, frame.width, frame.height))) {
             self.postMessage({ type: 'skipped' });
           }
         } catch (error) {

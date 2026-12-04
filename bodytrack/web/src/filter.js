@@ -26,13 +26,14 @@ export const SMOOTHING = {
 // error in motion at a given jitter at rest), backed off from the most
 // aggressive values because real landmarks have outliers white noise lacks.
 const BODY = [11, 12, 23, 24]; // shoulders and hips: where the body is going
-const MAX_DRIFT = 1.5; // torsos the whole body may be carried on between results
+const MAX_DRIFT = 2; // torsos the whole body may be carried on past its last result
 
 export const TUNING = {
   velocityCutoff: 12, // Hz, low-pass on the velocity used for prediction
-  deadzone: 0.4, // torso/s below which nothing is predicted
+  deadzone: 0.8, // torso/s below which nothing is predicted
   deadzoneRamp: 0.6, // torso/s over which prediction fades in
-  maxPredictMs: 80,
+  maxPredictMs: 80, // limbs (motion relative to the body) are predicted this far at most
+  maxLimbShift: 0.3, // torsos: and moved this far at most
   // Glitch rejection: a point that lands further from where it was heading
   // than a body part can move (glitchSpeed torso/s, at least glitchMin
   // torsos) while the rest of the body agrees with its prediction is a
@@ -215,51 +216,67 @@ export class PoseFilter {
     if (!this.has || now - this.arrived > this.hold()) return null;
     const { n, pos, vel, vis, out, aspect } = this;
     const scale = Math.max(this.scale, 0.04);
-    const { deadzone, deadzoneRamp, maxPredictMs } = this.tuning;
+    const { deadzone, deadzoneRamp, maxPredictMs, maxLimbShift } = this.tuning;
     const ahead = predict ? Math.max(0, now - this.t) / 1000 : 0;
     const h = Math.min(ahead, maxPredictMs / 1000);
-    const maxShift = 0.3 * scale;
-    // Beyond that (crowd mode refreshes each person a few times a second),
-    // carry on with the whole body's motion only: walking is predictable,
-    // limbs aren't.
-    let bx = 0, by = 0;
-    const drift = ahead - h;
-    if (drift > 0) {
-      for (const i of BODY) {
-        bx += vel[i * 3] / BODY.length;
-        by += vel[i * 3 + 1] / BODY.length;
-      }
-      const speed = Math.hypot(bx * aspect, by) / scale;
-      const gain = clamp((speed - deadzone) / deadzoneRamp, 0, 1) * drift;
-      bx *= gain;
-      by *= gain;
+    // Two parts. The whole body (mean of shoulders and hips) is carried on at
+    // its own speed for the whole time since the result: a runner covers a
+    // torso length or more in the latency, and a body's path is predictable.
+    // Each point's motion relative to the body (limbs) is predicted only a
+    // short way and capped: a punch or a kick stops dead.
+    let bvx = 0, bvy = 0, bvz = 0, used = 0;
+    for (const i of BODY) {
+      if (vis[i] < VISIBLE) continue;
+      bvx += vel[i * 3];
+      bvy += vel[i * 3 + 1];
+      bvz += vel[i * 3 + 2];
+      used++;
+    }
+    if (used >= 2) {
+      bvx /= used;
+      bvy /= used;
+      bvz /= used;
+    } else {
+      bvx = bvy = bvz = 0;
+    }
+    let bx = 0, by = 0, bz = 0;
+    if (ahead > 0 && used >= 2) {
+      const speed = Math.hypot(bvx * aspect, bvy) / scale;
+      // Dead zone: a still body stays perfectly still.
+      const gain = clamp((speed - deadzone) / deadzoneRamp, 0, 1) * ahead;
+      bx = bvx * gain;
+      by = bvy * gain;
+      bz = bvz * gain;
       const shift = Math.hypot(bx * aspect, by);
       if (shift > MAX_DRIFT * scale) {
-        bx *= (MAX_DRIFT * scale) / shift;
-        by *= (MAX_DRIFT * scale) / shift;
+        const k = (MAX_DRIFT * scale) / shift;
+        bx *= k;
+        by *= k;
+        bz *= k;
       }
     }
+    const maxShift = maxLimbShift * scale;
     for (let i = 0; i < n; i++) {
       const o = i * 3, w = i * STRIDE;
       let dx = 0, dy = 0, dz = 0;
       if (h > 0) {
-        const speed = Math.hypot(vel[o] * aspect, vel[o + 1]) / scale;
-        // Dead zone: a still body stays perfectly still.
+        const rx = vel[o] - bvx, ry = vel[o + 1] - bvy, rz = vel[o + 2] - bvz;
+        const speed = Math.hypot(rx * aspect, ry) / scale;
         const gain = clamp((speed - deadzone) / deadzoneRamp, 0, 1) * h;
-        dx = vel[o] * gain;
-        dy = vel[o + 1] * gain;
-        dz = vel[o + 2] * gain;
+        dx = rx * gain;
+        dy = ry * gain;
+        dz = rz * gain;
         const shift = Math.hypot(dx * aspect, dy);
         if (shift > maxShift) {
-          const s = maxShift / shift;
-          dx *= s;
-          dy *= s;
-          dz *= s;
+          const k = maxShift / shift;
+          dx *= k;
+          dy *= k;
+          dz *= k;
         }
       }
       out[w] = pos[o] + dx + bx;
       out[w + 1] = pos[o + 1] + dy + by;
-      out[w + 2] = pos[o + 2] + dz;
+      out[w + 2] = pos[o + 2] + dz + bz;
       out[w + 3] = vis[i];
     }
     return out;

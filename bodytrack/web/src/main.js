@@ -3,21 +3,22 @@ import '@fontsource/ibm-plex-mono/latin-400.css';
 import '@fontsource/ibm-plex-mono/latin-500.css';
 import './style.css';
 import {
-  Activity, Cpu, Crosshair, Image, Info, LockKeyhole, Maximize, PersonStanding,
-  ScanLine, ShieldCheck, SlidersHorizontal, Timer, Users, Video, X, createIcons,
+  Activity, Cpu, Crosshair, Flashlight, Gauge, Image, Info, LockKeyhole, Maximize, PersonStanding,
+  ScanLine, ShieldCheck, SlidersHorizontal, Sun, Timer, UserCheck, Users, Video, X, createIcons,
 } from 'lucide';
 import {
   BASE_CONNECTIONS, BASE_COUNT, DEMO_POSE, FULL_CONNECTIONS, SIDE, STRIDE,
   TOTAL_COUNT, expandPose,
 } from './skeleton.js';
 import { SMOOTHING } from './filter.js';
+import { Motion, TRAIL_MS, TRAIL_POINTS, jointAngles, toKmh } from './insight.js';
 import { PoseTracker } from './tracker.js';
 import TrackingWorker from './worker.js?worker';
 
 createIcons({
   icons: {
-    Activity, Cpu, Crosshair, Image, Info, LockKeyhole, Maximize, PersonStanding,
-    ScanLine, ShieldCheck, SlidersHorizontal, Timer, Users, Video, X,
+    Activity, Cpu, Crosshair, Flashlight, Gauge, Image, Info, LockKeyhole, Maximize, PersonStanding,
+    ScanLine, ShieldCheck, SlidersHorizontal, Sun, Timer, UserCheck, Users, Video, X,
   },
 });
 
@@ -50,6 +51,15 @@ const statFps = $('fps');
 const statLatency = $('latency');
 const statInfer = $('infer');
 const statCamera = $('camera-fps');
+const statLight = $('light');
+const statTopSpeed = $('top-speed');
+const statSeen = $('people-seen');
+const torchButton = $('torch-button');
+const cameraModeSelect = $('camera-mode');
+const trailsToggle = $('trails');
+const personName = $('person-name');
+const JOINTS = ['leftElbow', 'rightElbow', 'leftShoulder', 'rightShoulder', 'leftHip', 'rightHip', 'leftKnee', 'rightKnee'];
+const cells = Object.fromEntries(['speed', 'hands', 'lean', 'time', ...JOINTS].map((k) => [k, $(`joint-${k}`)]));
 
 const params = new URLSearchParams(location.search);
 const FORCE_VIDEO_PIPELINE = params.get('pipeline') === 'video';
@@ -59,6 +69,7 @@ const FORCE_CPU = params.get('delegate') === 'cpu';
 const FORCE_GPU = params.get('delegate') === 'gpu'; // testing: GPU even on software GL
 const FALLBACK_MAX_SIDE = 960; // frames sent through the fallback path are scaled to this
 const CPU_MAX_SIDE = Number(params.get('cpuMaxSide') ?? 960);
+const LIGHT_OFF = params.get('light') === 'off'; // testing: no low-light boost
 
 let mode = 'demo';
 let cameraAbort;
@@ -68,8 +79,8 @@ let session;
 // ---------- settings ----------
 
 const SETTINGS_KEY = 'bodytrack.settings.v1';
-const switches = { showPoints, showLines, extraPoints, predictToggle, mirrorToggle };
-const selects = { facingSelect, modelSelect, smoothingSelect, peopleSelect };
+const switches = { showPoints, showLines, extraPoints, predictToggle, mirrorToggle, trailsToggle };
+const selects = { facingSelect, modelSelect, smoothingSelect, peopleSelect, cameraModeSelect };
 const maxPeople = () => Number(peopleSelect.value) || 1;
 // More than 6 people: the crowd engine (one pass for everyone) replaces the
 // detailed model, which runs once per person.
@@ -156,12 +167,15 @@ const expanded = new Float32Array(TOTAL_COUNT * STRIDE);
 const screenX = new Float32Array(TOTAL_COUNT);
 const screenY = new Float32Array(TOTAL_COUNT);
 const level = new Uint8Array(TOTAL_COUNT); // 0 hidden, 1 uncertain, 2 confident
+let lastPlace = null; // where the frame was last drawn, for taps
+let followed = null; // track id the person panel follows (null: the first person in view)
 
 /**
- * Draws people ([{ label, pose }], pose: BASE_COUNT points) and returns how
- * many points are visible in total.
+ * Draws people ([{ label, id, pose }], pose: BASE_COUNT points) and returns
+ * how many points are visible in total. With `motion` (insight.js), trails
+ * and speeds are drawn too.
  */
-function draw(people, labelled = false) {
+function draw(people, labelled = false, motion = null, now = 0) {
   const width = viewfinder.clientWidth;
   const height = viewfinder.clientHeight;
   const dpr = window.devicePixelRatio || 1;
@@ -186,9 +200,11 @@ function draw(people, labelled = false) {
   const drawHeight = sourceHeight * k;
   const left = (width - drawWidth) / 2;
   const top = (height - drawHeight) * (contain ? 0.5 : 0.31);
-  const place = { left, top, drawWidth, drawHeight, r: Math.min(4.4, Math.max(2.4, width / 170)) };
+  const place = { left, top, drawWidth, drawHeight, r: Math.min(4.4, Math.max(2.4, width / 170)), motion };
+  lastPlace = place;
   let visible = 0;
   if (people.length > CROWD_DRAW) return drawCrowd(people, place);
+  if (motion && trailsToggle.checked) drawTrails(people, place, labelled, now);
   for (const person of people) visible += drawPerson(person, place, labelled);
   ctx.globalAlpha = 1;
   return visible;
@@ -290,7 +306,44 @@ function drawCrowd(people, { left, top, drawWidth, drawHeight, r }) {
   return visible;
 }
 
-function drawPerson({ label, pose: base }, { left, top, drawWidth, drawHeight, r }, labelled) {
+// Trails behind hands and feet: each trail's segments go into one of a few
+// age bands, one stroke per band, fading with age.
+const TRAIL_BANDS = 4;
+
+function drawTrails(people, { left, top, drawWidth, drawHeight, r, motion }, labelled, now) {
+  const mirror = mirrorToggle.checked;
+  const sx = (x) => left + (mirror ? 1 - x : x) * drawWidth;
+  const sy = (y) => top + y * drawHeight;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = r * 0.85;
+  for (const { label, pose } of people) {
+    const m = motion.people.get(label);
+    if (!m) continue;
+    const bands = Array.from({ length: TRAIL_BANDS }, () => new Path2D());
+    m.trails.forEach((trail, n) => {
+      if (!trail.length) return;
+      const i = TRAIL_POINTS[n];
+      for (let k = 1; k <= trail.length; k++) {
+        const a = trail[k - 1];
+        // The last segment runs to where the point is drawn now.
+        const b = k < trail.length ? trail[k] : pose[i * STRIDE + 3] >= 0.5 ? [pose[i * STRIDE], pose[i * STRIDE + 1]] : null;
+        if (!b) break;
+        const band = Math.min(TRAIL_BANDS - 1, Math.floor(((now - a[2]) / TRAIL_MS) * TRAIL_BANDS));
+        bands[band].moveTo(sx(a[0]), sy(a[1]));
+        bands[band].lineTo(sx(b[0]), sy(b[1]));
+      }
+    });
+    ctx.strokeStyle = paletteFor(labelled ? label : 1)[1].line;
+    bands.forEach((path, band) => {
+      ctx.globalAlpha = 0.8 * (1 - band / TRAIL_BANDS);
+      ctx.stroke(path);
+    });
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPerson({ label, id, pose: base }, { left, top, drawWidth, drawHeight, r, motion }, labelled) {
   const palette = paletteFor(labelled ? label : 1);
   const extra = extraPoints.checked;
   const pose = extra ? expandPose(base, expanded) : base;
@@ -363,8 +416,10 @@ function drawPerson({ label, pose: base }, { left, top, drawWidth, drawHeight, r
   }
   ctx.globalAlpha = 1;
   if (labelled && visible && Number.isFinite(headY)) {
-    // Name tag above the highest visible point.
-    const text = `P${label}`;
+    // Name tag above the highest visible point, with the person's speed
+    // when they're moving; the followed person's tag is outlined.
+    const speed = motion ? motion.speedOf(label) : 0;
+    const text = speed >= 0.25 ? `P${label} · ${Math.round(toKmh(speed))} km/h` : `P${label}`;
     ctx.font = '500 11px "IBM Plex Mono", monospace';
     const w = ctx.measureText(text).width + 10;
     const x = headX - w / 2, y = headY - 26;
@@ -372,6 +427,11 @@ function drawPerson({ label, pose: base }, { left, top, drawWidth, drawHeight, r
     ctx.beginPath();
     ctx.roundRect(x, y, w, 17, 4);
     ctx.fill();
+    if (id !== undefined && id === followed) {
+      ctx.strokeStyle = '#fffaf2';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
     ctx.fillStyle = '#fffaf2';
     ctx.textBaseline = 'middle';
     ctx.fillText(text, x + 5, y + 9);
@@ -386,7 +446,72 @@ function pointTotal() {
 function drawDemo() {
   const visible = draw([{ label: 1, pose: DEMO_POSE }]);
   setText(statPoints, demoImage.naturalWidth ? `${visible} / ${pointTotal()}` : '—');
+  const aspect = demoImage.naturalWidth ? demoImage.naturalWidth / demoImage.naturalHeight : 1;
+  updatePanel([{ label: 1, pose: DEMO_POSE }], null, aspect, 0);
 }
+
+// ---------- the person panel ----------
+
+const fmtAngle = (a) => (a === null ? '—' : `${Math.round(a)}°`);
+function fmtSpeed(bodyHeights) {
+  const kmh = toKmh(bodyHeights);
+  return kmh < 0.5 ? 'still' : `≈ ${kmh < 10 ? kmh.toFixed(1) : Math.round(kmh)} km/h`;
+}
+function fmtDuration(ms) {
+  const sec = Math.floor(ms / 1000);
+  return sec < 60 ? `${sec} s` : `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+}
+
+/** Joint angles, speeds and time tracked for the followed (or first) person. */
+function updatePanel(people, motion, aspect, now) {
+  const person = followed === null ? people[0] : people.find((p) => p.id === followed);
+  if (!person) {
+    setText(personName, followed === null ? 'Selected person' : 'Selected person · out of view');
+    for (const cell of Object.values(cells)) setText(cell, '—');
+    return;
+  }
+  const name = person.id === undefined ? 'Demo pose' : `${followed === null ? 'Following' : 'Selected'} · P${person.label}`;
+  setText(personName, name);
+  const angles = jointAngles(person.pose, aspect);
+  for (const k of JOINTS) setText(cells[k], fmtAngle(angles[k]));
+  setText(cells.lean, fmtAngle(angles.lean));
+  setText(cells.speed, motion ? fmtSpeed(motion.speedOf(person.label)) : '—');
+  setText(cells.hands, motion ? fmtSpeed(motion.handPeakOf(person.label)) : '—');
+  setText(cells.time, motion ? fmtDuration(motion.trackedFor(person.label, now)) : '—');
+}
+
+// Tap a person in the feed to follow them; tap empty space to go back to
+// following whoever is first.
+let shownPeople = [];
+viewfinder.addEventListener('click', (event) => {
+  if (mode !== 'live' || !lastPlace || event.target.closest('button, select, a')) return;
+  const rect = viewfinder.getBoundingClientRect();
+  const { left, top, drawWidth, drawHeight } = lastPlace;
+  const tx = event.clientX - rect.left, ty = event.clientY - rect.top;
+  // The person with a point or bone nearest the tap, if it's close enough
+  // (a finger's width, or more for a big person).
+  let best = null, bestDistance = Infinity;
+  const sx = (pose, i) => left + (mirrorToggle.checked ? 1 - pose[i * STRIDE] : pose[i * STRIDE]) * drawWidth;
+  const sy = (pose, i) => top + pose[i * STRIDE + 1] * drawHeight;
+  for (const person of shownPeople) {
+    const { pose } = person;
+    let near = Infinity, y0 = Infinity, y1 = -Infinity;
+    for (const [a, b] of BASE_CONNECTIONS) {
+      if (pose[a * STRIDE + 3] < 0.5 || pose[b * STRIDE + 3] < 0.5) continue;
+      const ax = sx(pose, a), ay = sy(pose, a), bx = sx(pose, b), by = sy(pose, b);
+      const dx = bx - ax, dy = by - ay;
+      const u = Math.max(0, Math.min(1, ((tx - ax) * dx + (ty - ay) * dy) / (dx * dx + dy * dy || 1)));
+      near = Math.min(near, Math.hypot(tx - ax - u * dx, ty - ay - u * dy));
+      y0 = Math.min(y0, ay, by);
+      y1 = Math.max(y1, ay, by);
+    }
+    if (near <= Math.max(24, 0.12 * (y1 - y0)) && near < bestDistance) {
+      best = person;
+      bestDistance = near;
+    }
+  }
+  followed = best ? best.id : null;
+});
 
 // ---------- mode and labels ----------
 
@@ -424,7 +549,7 @@ function setMode(next) {
 }
 
 function resetStats() {
-  for (const el of [statFps, statLatency, statInfer, statCamera, statPeople]) setText(el, '—');
+  for (const el of [statFps, statLatency, statInfer, statCamera, statPeople, statLight, statTopSpeed, statSeen]) setText(el, '—');
   setText(engineLabel, '');
 }
 
@@ -436,6 +561,11 @@ function stopAll() {
   media?.getTracks().forEach((track) => track.stop());
   media = undefined;
   video.srcObject = null;
+  torchOn = false;
+  torchButton.hidden = true;
+  torchButton.setAttribute('aria-pressed', 'false');
+  followed = null;
+  shownPeople = [];
   resetStats();
   setMode('demo');
 }
@@ -456,6 +586,100 @@ function cameraError(error, facing) {
 
 // ---------- camera ----------
 
+// Frame rate is the main trade. 60 fps cuts the tracking error on very fast
+// moves by about 40%, but only while the model keeps up (under ~22 ms a
+// frame; slower, frames wait and it's worse than 30, tools/filter-sim.mjs),
+// and it caps each exposure at 1/60 s: in a dim room, a dark, noisy picture.
+// Fast motion holds 60, Low light holds 30 (the camera can then expose 1/30 s
+// or longer) and brightens a stop; Auto starts at 30 and moves to 60 while
+// the scene is bright and the model fast enough.
+const BRIGHT = 0.36; // mean luma (worker 'light' messages) to try 60 fps
+const DIM = 0.24; // at 60 fps, below this: back to 30
+const FAST_MODEL_MS = 20; // model time per frame to try 60 fps
+const SLOW_MODEL_MS = 26; // at 60 fps, above this: back to 30
+let modelMs = Infinity; // mean model time over the last second
+const camera = { fps: 30, changedAt: 0, brightSince: 0, dimSince: 0, retryAt: 0, backoff: 20000 };
+let torchOn = false;
+if (DEBUG) window.bodytrackCamera = camera;
+
+const startFps = () => (cameraModeSelect.value === 'fast' ? 60 : 30);
+const lightMode = () => (LIGHT_OFF ? 'off' : cameraModeSelect.value === 'low' ? 'low' : 'auto');
+
+function videoConstraints(fps) {
+  // Phones offer 60 fps at 720p at most; at 30, 1080p gives a sharper
+  // preview and the crowd engine more pixels on far-away people.
+  const hd = fps <= 30;
+  return { width: { ideal: hd ? 1920 : 1280 }, height: { ideal: hd ? 1080 : 720 }, frameRate: { ideal: fps } };
+}
+
+/**
+ * Applies the camera's settings: size and frame rate, continuous focus,
+ * exposure and white balance where the camera lets the page choose, the
+ * exposure compensation of the mode, and the flashlight.
+ */
+async function tuneCamera() {
+  const track = media?.getVideoTracks()[0];
+  if (!track) return;
+  const caps = track.getCapabilities?.() ?? {};
+  const advanced = [];
+  for (const key of ['focusMode', 'exposureMode', 'whiteBalanceMode']) {
+    if (caps[key]?.includes?.('continuous')) advanced.push({ [key]: 'continuous' });
+  }
+  const ev = caps.exposureCompensation;
+  if (ev && Number.isFinite(ev.min) && Number.isFinite(ev.max)) {
+    const want = cameraModeSelect.value === 'low' ? 1 : 0;
+    const step = ev.step > 0 ? ev.step : 1 / 3;
+    advanced.push({ exposureCompensation: Math.min(ev.max, Math.max(ev.min, Math.round(want / step) * step)) });
+  }
+  if (caps.torch) advanced.push({ torch: torchOn });
+  torchButton.hidden = !caps.torch;
+  try {
+    // Every setting each time: applyConstraints replaces the whole set.
+    await track.applyConstraints({ ...videoConstraints(camera.fps), advanced });
+  } catch (error) {
+    console.warn('Camera settings not applied', error);
+  }
+}
+
+async function setCameraFps(fps) {
+  if (camera.fps === fps || !media) return;
+  camera.fps = fps;
+  camera.changedAt = performance.now();
+  camera.brightSince = camera.dimSince = 0;
+  // The camera can only change its frame rate with no other copy of the
+  // track open, so the direct frame stream pauses while it does.
+  if (session) await session.whileStreamStopped(tuneCamera);
+  else await tuneCamera();
+}
+
+/** A light level from the worker: the stat, and Auto's frame rate. */
+function onLight({ mean, gain }) {
+  const pct = Math.round(mean * 100);
+  setText(statLight, gain > 1 ? `${pct}% · ×${gain.toFixed(1)}` : `${pct}% · none`);
+  if (cameraModeSelect.value !== 'auto' || mode !== 'live') return;
+  const now = performance.now();
+  if (now - camera.changedAt < 1500) return; // exposure still settling
+  if (camera.fps === 30) {
+    camera.brightSince = mean > BRIGHT && modelMs <= FAST_MODEL_MS ? camera.brightSince || now : 0;
+    if (camera.brightSince && now - camera.brightSince > 2000 && now >= camera.retryAt) setCameraFps(60);
+  } else {
+    camera.dimSince = mean < DIM || modelMs > SLOW_MODEL_MS ? camera.dimSince || now : 0;
+    if (camera.dimSince && now - camera.dimSince > 1500) {
+      // Dark (or slow) again soon after going to 60: it only works at 30, so
+      // wait longer before trying again (no flip-flopping).
+      if (now - camera.changedAt < 8000) camera.backoff = Math.min(camera.backoff * 2, 300000);
+      camera.retryAt = now + camera.backoff;
+      setCameraFps(30);
+    }
+  }
+}
+
+torchButton.addEventListener('click', () => {
+  torchOn = !torchOn;
+  torchButton.setAttribute('aria-pressed', String(torchOn));
+  tuneCamera();
+});
+
 async function startCamera() {
   notice.hidden = true;
   if (!navigator.mediaDevices?.getUserMedia) {
@@ -466,16 +690,14 @@ async function startCamera() {
   const { signal } = cameraAbort;
   const facing = facingSelect.value;
   setMode('loading');
+  modelMs = Infinity;
+  Object.assign(camera, { fps: startFps(), changedAt: performance.now(), brightSince: 0, dimSince: 0, retryAt: 0, backoff: 20000 });
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
         facingMode: facing === 'environment' ? { exact: facing } : { ideal: facing },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        // 60 is the sweet spot: higher rates force short exposures (dark,
-        // noisy frames that track worse) and the model can't use them anyway.
-        frameRate: { ideal: 60 },
+        ...videoConstraints(startFps()),
       },
     });
     if (signal.aborted) {
@@ -496,6 +718,7 @@ async function startCamera() {
     }
     video.srcObject = media;
     await video.play();
+    await tuneCamera();
   } catch (error) {
     if (signal.aborted) return;
     stopAll();
@@ -510,6 +733,7 @@ async function startCamera() {
 function createSession() {
   const worker = new TrackingWorker({ name: 'pose-tracking' });
   const tracker = new PoseTracker();
+  const motion = new Motion();
   tracker.setMaxPeople(maxPeople());
   const hasRvfc = typeof video.requestVideoFrameCallback === 'function';
   let ended = false;
@@ -637,6 +861,9 @@ function createSession() {
         inflight = false;
         sendNewestFrame();
         break;
+      case 'light':
+        onLight(msg);
+        break;
       case 'pose':
         inflight = false;
         // Video path: hand the worker the newest frame right away instead of
@@ -684,6 +911,7 @@ function createSession() {
         forceCpu: FORCE_CPU,
         forceGpu: FORCE_GPU,
         cpuMaxSide: CPU_MAX_SIDE,
+        light: lightMode(),
       });
     });
 
@@ -735,15 +963,22 @@ function createSession() {
     sendNewestFrame();
   }
 
+  let followedGone = 0;
+
   function render(now) {
     if (ended) return;
     animation = requestAnimationFrame(render);
     const people = tracker.sample(now, predictToggle.checked);
-    if (people.length || drewPose) stats.visible = draw(people, maxPeople() > 1);
+    const aspect = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+    motion.update(people, now, aspect, trailsToggle.checked && people.length <= CROWD_DRAW);
+    shownPeople = people;
+    if (people.length || drewPose) stats.visible = draw(people, maxPeople() > 1, motion, now);
     drewPose = people.length > 0;
     if (DEBUG) {
-      window.bodytrackPeople = people.map(({ label, pose }) => ({
+      window.bodytrackFollowed = followed;
+      window.bodytrackPeople = people.map(({ label, id, pose }) => ({
         label,
+        id,
         x: (pose[23 * STRIDE] + pose[24 * STRIDE]) / 2,
         y: (pose[23 * STRIDE + 1] + pose[24 * STRIDE + 1]) / 2,
       }));
@@ -754,6 +989,19 @@ function createSession() {
       const total = pointTotal() * Math.max(1, people.length);
       setText(statPoints, `${people.length ? stats.visible : 0} / ${total}`);
       setText(statPeople, people.length);
+      let top = 0, who = 0;
+      for (const { label } of people) {
+        const v = motion.speedOf(label);
+        if (v > top) [top, who] = [v, label];
+      }
+      setText(statTopSpeed, people.length ? `${fmtSpeed(top)}${who && people.length > 1 ? ` · P${who}` : ''}` : '—');
+      setText(statSeen, motion.seen.size);
+      // A followed person out of view for 5 s: follow whoever is first again.
+      if (followed !== null && !people.some((p) => p.id === followed)) {
+        followedGone ||= now;
+        if (now - followedGone > 5000) followed = null;
+      } else followedGone = 0;
+      updatePanel(people, motion, aspect, now);
     }
     const elapsed = now - stats.since;
     if (elapsed >= 1000) {
@@ -763,6 +1011,7 @@ function createSession() {
         setText(statLatency, `${Math.round(stats.latency / stats.results)} ms`);
         setText(statInfer, `${(stats.infer / stats.results).toFixed(1)} ms`);
       }
+      modelMs = stats.results ? stats.infer / stats.results : Infinity;
       stats.since = now;
       stats.results = 0;
       stats.latency = 0;
@@ -771,22 +1020,26 @@ function createSession() {
     }
   }
 
-  s.run = () => {
+  // Camera frames straight to the worker, from a copy of the camera track.
+  function startStream() {
     const track = media?.getVideoTracks()[0];
-    s.pipeline = 'video';
-    if (track && !FORCE_VIDEO_PIPELINE && canStreamFrames()) {
-      try {
-        streamTrack = track.clone();
-        // eslint-disable-next-line no-undef
-        const processor = new MediaStreamTrackProcessor({ track: streamTrack, maxBufferSize: 1 });
-        worker.postMessage({ type: 'stream', readable: processor.readable }, [processor.readable]);
-        s.pipeline = 'stream';
-      } catch (error) {
-        console.warn('Direct frame stream unavailable, using the video element', error);
-        streamTrack?.stop();
-        streamTrack = null;
-      }
+    if (!track || FORCE_VIDEO_PIPELINE || !canStreamFrames()) return false;
+    try {
+      streamTrack = track.clone();
+      // eslint-disable-next-line no-undef
+      const processor = new MediaStreamTrackProcessor({ track: streamTrack, maxBufferSize: 1 });
+      worker.postMessage({ type: 'stream', readable: processor.readable }, [processor.readable]);
+      return true;
+    } catch (error) {
+      console.warn('Direct frame stream unavailable, using the video element', error);
+      streamTrack?.stop();
+      streamTrack = null;
+      return false;
     }
+  }
+
+  s.run = () => {
+    s.pipeline = startStream() ? 'stream' : 'video';
     updateEngine();
     scheduleVideoFrame();
     animation = requestAnimationFrame(render);
@@ -800,6 +1053,22 @@ function createSession() {
   };
 
   s.resetFilter = () => tracker.reset();
+
+  s.setLight = (lightMode) => worker.postMessage({ type: 'light', mode: lightMode });
+
+  // Runs `change` (a camera reconfiguration) with the direct stream's copy
+  // of the track closed, then reopens it.
+  s.whileStreamStopped = async (change) => {
+    if (s.pipeline !== 'stream') return change();
+    worker.postMessage({ type: 'stop' });
+    streamTrack?.stop();
+    streamTrack = null;
+    try {
+      await change();
+    } finally {
+      if (!ended && s.pipeline === 'stream' && !startStream()) useVideoPipeline();
+    }
+  };
 
   s.setPeople = (count) => {
     tracker.setMaxPeople(count);
@@ -884,6 +1153,19 @@ peopleSelect.addEventListener('change', () => {
 smoothingSelect.addEventListener('change', () => {
   saveSettings();
   session?.resetFilter();
+});
+
+cameraModeSelect.addEventListener('change', () => {
+  saveSettings();
+  session?.setLight(lightMode());
+  if (mode !== 'live') return;
+  camera.retryAt = 0;
+  camera.backoff = 20000;
+  // Fast motion: 60; Low light: 30; Auto keeps the current rate and lets the
+  // light level decide.
+  const fps = cameraModeSelect.value === 'auto' ? camera.fps : startFps();
+  if (fps !== camera.fps) setCameraFps(fps);
+  else tuneCamera(); // exposure compensation differs between modes
 });
 
 for (const input of Object.values(switches)) {

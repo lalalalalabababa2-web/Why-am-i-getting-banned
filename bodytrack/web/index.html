@@ -60,9 +60,9 @@
               <span>People</span>
               <select id="people" class="view-select">
                 <optgroup label="Detailed · 55 points each">
-                  <option value="1">1 · fastest</option>
+                  <option value="1" selected>1 · fastest</option>
                   <option value="2">2</option>
-                  <option value="3" selected>3</option>
+                  <option value="3">3</option>
                   <option value="4">4</option>
                   <option value="6">6</option>
                 </optgroup>
@@ -83,6 +83,9 @@
                 <option value="crowd">Crowd · RTMO, 100+ people</option>
               </select>
             </label>
+            <button class="button expand" type="button" id="torch-button" aria-label="Flashlight" aria-pressed="false" title="Flashlight" hidden>
+              <i data-lucide="flashlight" aria-hidden="true"></i>
+            </button>
             <button class="button expand" type="button" id="fullscreen-button" aria-label="Expand camera feed" title="Expand camera feed">
               <i data-lucide="maximize" aria-hidden="true"></i>
             </button>
@@ -120,7 +123,40 @@
                 <span class="stat-icon"><i data-lucide="video" aria-hidden="true"></i></span>
                 <div><div class="stat-label">Camera FPS</div><div class="stat-value" id="camera-fps">—</div></div>
               </div>
+              <div class="stat">
+                <span class="stat-icon"><i data-lucide="sun" aria-hidden="true"></i></span>
+                <div><div class="stat-label">Light · model boost</div><div class="stat-value" id="light">—</div></div>
+              </div>
+              <div class="stat">
+                <span class="stat-icon"><i data-lucide="gauge" aria-hidden="true"></i></span>
+                <div><div class="stat-label">Fastest person</div><div class="stat-value" id="top-speed">—</div></div>
+              </div>
+              <div class="stat">
+                <span class="stat-icon"><i data-lucide="user-check" aria-hidden="true"></i></span>
+                <div><div class="stat-label">People seen</div><div class="stat-value" id="people-seen">—</div></div>
+              </div>
             </div>
+          </section>
+
+          <section class="panel person" aria-labelledby="person-title">
+            <header class="panel-header">
+              <h2 id="person-title"><i data-lucide="person-standing" aria-hidden="true"></i> <span id="person-name">Selected person</span></h2>
+            </header>
+            <p class="person-hint" id="person-hint">Tap a person in the feed to follow them. Speeds assume a 1.7 m adult.</p>
+            <dl class="joints" id="joints">
+              <div class="wide"><dt>Body speed</dt><dd id="joint-speed">—</dd></div>
+              <div class="wide"><dt>Hand speed · 2 s peak</dt><dd id="joint-hands">—</dd></div>
+              <div><dt>Trunk lean</dt><dd id="joint-lean">—</dd></div>
+              <div><dt>Tracked for</dt><dd id="joint-time">—</dd></div>
+              <div><dt>Left elbow</dt><dd id="joint-leftElbow">—</dd></div>
+              <div><dt>Right elbow</dt><dd id="joint-rightElbow">—</dd></div>
+              <div><dt>Left shoulder</dt><dd id="joint-leftShoulder">—</dd></div>
+              <div><dt>Right shoulder</dt><dd id="joint-rightShoulder">—</dd></div>
+              <div><dt>Left hip</dt><dd id="joint-leftHip">—</dd></div>
+              <div><dt>Right hip</dt><dd id="joint-rightHip">—</dd></div>
+              <div><dt>Left knee</dt><dd id="joint-leftKnee">—</dd></div>
+              <div><dt>Right knee</dt><dd id="joint-rightKnee">—</dd></div>
+            </dl>
           </section>
 
           <section class="panel settings" aria-labelledby="settings-title">
@@ -133,6 +169,14 @@
               <label class="setting"><span>Spine, neck &amp; limb points</span><input id="extra-points" type="checkbox" role="switch" checked /><span class="switch" aria-hidden="true"></span></label>
               <label class="setting"><span>Latency compensation</span><input id="predict" type="checkbox" role="switch" checked /><span class="switch" aria-hidden="true"></span></label>
               <label class="setting"><span>Mirror view</span><input id="mirror" type="checkbox" role="switch" /><span class="switch" aria-hidden="true"></span></label>
+              <label class="setting"><span>Motion trails (hands &amp; feet)</span><input id="trails" type="checkbox" role="switch" /><span class="switch" aria-hidden="true"></span></label>
+              <label class="setting select-setting"><span>Camera mode</span>
+                <select id="camera-mode" class="view-select">
+                  <option value="auto" selected>Auto · 60 fps in good light</option>
+                  <option value="fast">Fast motion · 60 fps</option>
+                  <option value="low">Low light · 30 fps, extra boost</option>
+                </select>
+              </label>
               <label class="setting select-setting"><span>Smoothing</span>
                 <select id="smoothing" class="view-select">
                   <option value="off">Off · raw</option>
@@ -142,7 +186,7 @@
               </label>
             </div>
           </section>
-          <div class="tip"><i data-lucide="info" aria-hidden="true"></i><p>Step back until your head and feet are in the frame. Even, bright light keeps the points steady and lets the camera run at full speed. In detailed mode each extra person costs one more model run per frame: set People to 1 for the highest frame rate. Crowd mode (25 and up) finds everyone in one pass, so its cost doesn't grow with the crowd.</p></div>
+          <div class="tip"><i data-lucide="info" aria-hidden="true"></i><p>Step back until your head and feet are in the frame. In a dim room the app brightens what the model sees and keeps the camera at 30 fps so it can expose longer. In good light, when the model takes under 20 ms a frame, it runs the camera at 60 fps, which cuts the error on very fast moves by about 40%; Fast motion mode holds 60 fps, best with People set to 1. Use the rear camera when you can: it is sharper and focuses. In detailed mode each extra person costs one more model run per frame: set People to 1 for the highest frame rate. Crowd mode (25 and up) finds everyone in one pass, so its cost doesn't grow with the crowd.</p></div>
         </aside>
       </div>
 
