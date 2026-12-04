@@ -257,6 +257,194 @@ def teacher_data(rng, test):
     return items
 
 
+# What the Offline AI app sends when web search is on (WebSearch.prompt): the results, this instruction, the message.
+WEB_INSTR = ("Using these web results, answer the message below in your own words, the way you would reply without "
+             "them: the answer itself first, then the details that matter in a few short sentences or bullet points, "
+             "with no headings or labels. If it is just a name or a topic, explain what it is. Do not copy or list the "
+             "results; put [1]-style citations after the facts they support. They are from today and newer than your "
+             "training: where they differ from what you remember, they are right. Give only links that appear in "
+             "them, and if they do not cover it, say so in a few words.")
+WEB_DOMAINS = {"en": ["en.wikipedia.org", "britannica.com", "bbc.com", "history.com", "nationalgeographic.com",
+                      "reuters.com", "theguardian.com", "nytimes.com", "sciencedaily.com", "simple.wikipedia.org"],
+               "es": ["es.wikipedia.org", "elpais.com", "bbc.com", "infobae.com", "elmundo.es", "muyinteresante.es",
+                      "nationalgeographic.com.es", "lavanguardia.com"]}
+NO_ANSWER = {"en": "The results don't say.", "es": "Los resultados no lo dicen."}
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+def _window(text, s, e, width, rng):
+    """About `width` characters of text that contain [s, e), cut at spaces, with "…" where it was cut."""
+    text = " ".join(text.split())
+    if len(text) <= width:
+        return text
+    lo = max(0, s - rng.randint(0, max(0, width - (e - s))))
+    hi = min(len(text), max(e, lo + width))
+    if lo > 0:
+        sp = text.find(" ", lo, max(lo, s))
+        lo = sp + 1 if sp != -1 else lo
+    if hi < len(text):
+        sp = text.rfind(" ", e, hi)
+        hi = sp if sp != -1 else hi
+    return ("… " if lo > 0 else "") + text[lo:hi].strip() + (" …" if hi < len(text) else "")
+
+
+def web_prompt(passages, question, rng):
+    date = f"{rng.choice(MONTHS)} {rng.randint(1, 28)}, {rng.randint(2024, 2027)}"
+    lines = "\n".join(f"[{i + 1}] {d}: {t}" for i, (d, t) in enumerate(passages))
+    return f"Web results (searched today, {date}):\n{lines}\n\n{WEB_INSTR}\n\n{question}"
+
+
+def rag_data(rng):
+    """Answering from web results, in the app's format: SQuAD v2 (English) and SQuAD-es v2 (Spanish) paragraphs as
+    the results, with other paragraphs as distractors; the answer cites the result it is in, or says the results
+    don't say (unanswerable questions). Returns (train, test) of (prompt, answer, category)."""
+    import pyarrow.parquet as pq
+
+    def rows_en(split):
+        for d in pq.read_table(hf("rajpurkar/squad_v2", f"squad_v2/{split}-00000-of-00001.parquet")).to_pylist():
+            a = d["answers"]
+            yield d["title"], d["context"], d["question"], (a["text"][0], a["answer_start"][0]) if a["text"] else None
+
+    def rows_es(split):
+        for art in pq.read_table(hf("CarPeAs/squad-es-v2-1-filtrado", f"data/{split}-00000-of-00001.parquet")).to_pylist():
+            for par in art["paragraphs"]:
+                for qa in par["qas"]:
+                    ans = qa.get("answers") or []
+                    yield (art["title"], par["context"], qa["question"],
+                           None if qa.get("is_impossible") or not ans else (ans[0]["text"], ans[0]["answer_start"]))
+
+    def make(rows, lang, n, cat):
+        rows = list(rows)
+        rng.shuffle(rows)
+        pool = [(t, c) for t, c, _, _ in rows[:5000]]
+        out = []
+        for title, ctx, q, ans in rows[:n]:
+            if ans:
+                txt, st = ans
+                if ctx[st:st + len(txt)] != txt:
+                    continue
+                gold = _window(ctx, st, st + len(txt), 600, rng)
+                if txt not in gold:
+                    continue
+            else:
+                m = rng.randint(0, max(0, len(ctx) - 1))
+                gold = _window(ctx, m, m, 600, rng)
+            passages = []
+            for _ in range(rng.choice([0, 1, 1, 2])):
+                t2, c2 = rng.choice(pool)
+                if t2 != title:
+                    passages.append((rng.choice(WEB_DOMAINS[lang]), _window(c2, 0, 0, 350, rng)))
+            gi = rng.randint(0, len(passages))
+            passages.insert(gi, (rng.choice(WEB_DOMAINS[lang]), gold))
+            if rng.random() < 0.3:                                    # typed the way people type into search
+                q = q.lower().rstrip("?¿ ").lstrip("¿")
+            if ans:
+                a = ans[0].strip().rstrip(".")
+                a = a[:1].upper() + a[1:] + f" [{gi + 1}]."
+            else:
+                a = NO_ANSWER[lang]
+            out.append((web_prompt(passages, q, rng), a, cat))
+        return out
+
+    n_en, n_es = (300, 300) if SMOKE else (16000, 10000)
+    train = make(rows_en("train"), "en", n_en, "web results (en)") + make(rows_es("train"), "es", n_es, "web results (es)")
+    test = (make(rows_en("validation"), "en", 200, "web results (en)")
+            + make(rows_es("validation"), "es", 200, "web results (es)"))
+    rng.shuffle(train)
+    return train, test
+
+
+def _strip_think(a):
+    return re.sub(r"<think>.*?</think>", "", a, flags=re.S).strip()
+
+
+def followup_data(rng, bit_train, Bm):
+    """Questions that only make sense after the one before: (question, answer, category, (previous q, previous a)).
+    Real ones from oasst2 (second turns), and Bit's own: capitals ("And Spain?"), sums ("times 3?"), words
+    ("And in Spanish?", "Spell it")."""
+    out = []
+    p = hf("OpenAssistant/oasst2", "2023-11-05_oasst2_ready.messages.jsonl.gz") if not SMOKE else None
+    if p:
+        msgs = [json.loads(l) for l in gzip.open(p, "rt", encoding="utf-8")]
+        kids = {}
+        for m in msgs:
+            kids.setdefault(m.get("parent_id"), []).append(m)
+        best = lambda ms: min((m for m in ms if m["role"] == "assistant" and m.get("rank") is not None),
+                              key=lambda m: m["rank"], default=None)
+        for root in kids.get(None, []):
+            if root.get("lang") not in ("en", "es"):
+                continue
+            a1 = best(kids.get(root["message_id"], []))
+            if not a1:
+                continue
+            for q2 in kids.get(a1["message_id"], []):
+                a2 = best(kids.get(q2["message_id"], []))
+                if a2 and len(a2["text"]) < 2500 and not NOT_BIT.search(root["text"] + a1["text"] + q2["text"] + a2["text"]):
+                    out.append((q2["text"].strip(), a2["text"].strip(), f"follow-up chat ({root['lang']})",
+                                (root["text"], a1["text"])))
+                    break
+    # Bit's own facts, linked
+    def pick(cat, pat):
+        rx = re.compile(pat, re.I)
+        found = {}
+        for q, a, c in bit_train:
+            if c == cat:
+                m = rx.search(q.strip().rstrip("?.! "))
+                if m:
+                    found.setdefault(m.group(1).strip().lower(), (q, a, m.group(1).strip()))
+        return found
+    caps_en = pick("capitals", r"capital (?:city )?of (.+)$")
+    caps_es = pick("spanish capitals", r"capital de (.+)$")
+    for caps, forms in ((caps_en, ["And {c}?", "and {c}", "What about {c}?", "And for {c}?"]),
+                        (caps_es, ["¿Y {c}?", "y {c}", "¿Y la de {c}?", "¿Y de {c}?"])):
+        keys = list(caps)
+        for k in keys:
+            for _ in range(2):
+                k2 = rng.choice(keys)
+                if k2 != k:
+                    q1, a1, _ = caps[k]
+                    _, a2, c2 = caps[k2]
+                    out.append((rng.choice(forms).format(c=c2), a2, "follow-up capitals", (q1, a1)))
+    ops = [("times {k}?", "×", lambda x, k: x * k), ("plus {k}?", "+", lambda x, k: x + k),
+           ("minus {k}?", "-", lambda x, k: x - k), ("and times {k}", "×", lambda x, k: x * k),
+           ("¿y por {k}?", "×", lambda x, k: x * k), ("¿más {k}?", "+", lambda x, k: x + k),
+           ("now add {k}", "+", lambda x, k: x + k), ("double it", None, lambda x, k: x * 2)]
+    for _ in range(300 if SMOKE else 6000):
+        a, b = rng.randint(1, 60), rng.randint(1, 60)
+        f, _, fn = rng.choice(ops)
+        k = rng.randint(2, 12)
+        q1 = rng.choice(["{a}+{b}", "{a} + {b}", "What is {a}+{b}?", "{a} más {b}"]).format(a=a, b=b)
+        out.append((f.format(k=k), str(fn(a + b, k)), "follow-up maths", (q1, str(a + b))))
+    def tmpl_rx(ts):
+        return re.compile("^(?:" + "|".join(re.escape(t.rstrip("?.!")).replace(re.escape("{w}"), "(?P<w%d>.+)" % i)
+                                            for i, t in enumerate(ts)) + ")$", re.I)
+    def words(ts, cat):
+        rx, got = tmpl_rx(ts), {}
+        for q, a, c in bit_train:
+            if c == cat:
+                m = rx.match(q.strip().rstrip("?.! "))
+                if m:
+                    w = next(v for v in m.groupdict().values() if v)
+                    got.setdefault(w.lower(), (q, a))
+        return got
+    defs, en2es = words(Bm.EN_DEF, "meaning (en)"), words(Bm.EN2ES, "english to spanish")
+    both = [w for w in defs if w in en2es and w.isalpha()]
+    rng.shuffle(both)
+    for w in both[: (200 if SMOKE else 6000)]:
+        r = rng.random()
+        if r < 0.4:
+            out.append((rng.choice(["And in Spanish?", "How do you say it in Spanish?", "in spanish?", "What is it in Spanish?"]),
+                        en2es[w][1], "follow-up words", defs[w]))
+        elif r < 0.7:
+            out.append((rng.choice(["Spell it", "How do you spell that?", "spell it please", "And how is it spelled?"]),
+                        "-".join(w), "follow-up words", defs[w]))
+        else:
+            out.append((rng.choice(["What does it mean?", "And what does it mean?", "what does that mean"]),
+                        defs[w][1], "follow-up words", en2es[w]))
+    rng.shuffle(out)
+    return out
+
+
 def code_data(rng):
     """Coding questions with answers: Magicoder OSS-Instruct (many languages), CodeAlpaca, code_instructions_120k."""
     items = []
@@ -607,6 +795,10 @@ def main():
     think, think_test = think_data(rng)
     bit_test += think_test
     teacher = teacher_data(rng, bit_test)
+    rag, rag_test = rag_data(rng)
+    bit_test += rag_test
+    follow = followup_data(rng, bit_train, B)
+    log(f"answers from web results: {len(rag):,} ({len(rag_test):,} held out); follow-up questions: {len(follow):,}")
     if teacher:
         log(f"teacher answers: {len(teacher):,} (each seen {TEACHER_REPEAT}x per epoch)")
     log(f"Bit questions: {len(bit_train):,} train, {len(bit_test):,} held out; chat: {len(chat):,}; code: {len(code):,}; "
@@ -663,14 +855,29 @@ def main():
         log("pretraining done")
 
     # 2. Instruction tuning on Bit's questions and chat data, each answer graded, each example on its own.
+    # Each example is what the app's chat template sends: the question, often after the exchange before it. A
+    # third of the plain questions get an unrelated earlier exchange, so Bit learns to use it only when it matters.
+    def prompt_ids(q, prev):
+        x = []
+        for kind, text in B.chat_prompt(q, prev):
+            ids = tok.encode(text).ids
+            x += [B.Q_ID] + ids if kind == "q" else [B.A_ID] + ids + [B.END_ID]
+        return x + [B.A_ID]
+
+    hist = [(q, _strip_think(a)) for q, a, _ in teacher + bit_train[:60000] + chat[:20000] + think[:3000]
+            if len(q) < 300 and 0 < len(_strip_think(a)) < 400]
+    plain = (bit_train + chat[: (3000 if SMOKE else N_SFT_CHAT)] + code[: (3000 if SMOKE else N_SFT_CODE)]
+             + think[: (300 if SMOKE else N_SFT_THINK)] + teacher * TEACHER_REPEAT + rag
+             + [t for t in bit_train if t[2] == "small talk"] * (4 if teacher else 0))
+    hrng = random.Random(3)
     ex = []
-    for q, a, _ in (bit_train + chat[: (3000 if SMOKE else N_SFT_CHAT)] + code[: (3000 if SMOKE else N_SFT_CODE)]
-                    + think[: (300 if SMOKE else N_SFT_THINK)] + teacher * TEACHER_REPEAT
-                    + [t for t in bit_train if t[2] == "small talk"] * (4 if teacher else 0)):
-        qi, ai = tok.encode(q).ids, tok.encode(a).ids
-        if len(qi) > 384 or len(ai) > 512:      # skip rather than cut: a cut answer teaches stopping mid-code
+    for q, a, c, prev in [(q, a, c, None) for q, a, c in plain] + follow:
+        if prev is None and hist and hrng.random() < (0.15 if c.startswith("web") else 0.33):
+            prev = hrng.choice(hist)
+        x, ai = prompt_ids(q, prev), tok.encode(a).ids
+        if len(x) > 900 or len(ai) > 512:       # skip rather than cut: a cut answer teaches stopping mid-code
             continue
-        x, y = [B.Q_ID] + qi + [B.A_ID], ai + [B.END_ID]
+        y = ai + [B.END_ID]
         if len(x) + len(y) <= SEQ_SFT:
             ex.append((x, y))
     B.SEQ = SEQ_SFT

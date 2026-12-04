@@ -821,14 +821,35 @@ def cmd_count(args):
 # GGUF: llama architecture, byte-level BPE ("gpt2") tokenizer, chat template
 # ---------------------------------------------------------------------------
 
+# The latest question, and the exchange before it so follow-ups ("and in Spanish?") make sense. The question is read
+# from its end: the app puts web search results in front of it. m.content is tested before the role: llama.cpp
+# checks whether a template reads the system message, and pastes it into the question if it does not.
+HIST_Q, HIST_A, MAX_Q = 300, 400, 4000
 CHAT_TEMPLATE = (
-    "{%- set ns = namespace(q='') -%}"
-    "{%- for m in messages -%}"
-    "{%- if m.content is string and m.role == 'user' -%}{%- set ns.q = m.content -%}{%- endif -%}"
-    "{%- endfor -%}"
-    "{{- '<|q|>' -}}{{- (ns.q | trim)[:1500] | trim -}}"
+    "{%- set ns = namespace(q='', a='', pq='', pa='') -%}"
+    "{%- for m in messages -%}{%- if m.content is string -%}"
+    "{%- if m.role == 'user' -%}"
+    "{%- if ns.q and ns.a -%}{%- set ns.pq = ns.q -%}{%- set ns.pa = ns.a -%}{%- endif -%}"
+    "{%- set ns.q = m.content | trim -%}{%- set ns.a = '' -%}"
+    "{%- elif m.role == 'assistant' -%}{%- set ns.a = m.content | trim -%}"
+    "{%- endif -%}"
+    "{%- endif -%}{%- endfor -%}"
+    "{%- if ns.pq -%}"
+    "{{- '<|q|>' -}}{{- ns.pq[-" + str(HIST_Q) + ":] | trim -}}"
+    "{{- '<|a|>' -}}{{- ns.pa[:" + str(HIST_A) + "] | trim -}}{{- '<|end|>' -}}"
+    "{%- endif -%}"
+    "{{- '<|q|>' -}}{{- ns.q[-" + str(MAX_Q) + ":] | trim -}}"
     "{%- if add_generation_prompt -%}{{- '<|a|>' -}}{%- endif -%}"
 )
+
+
+def chat_prompt(q, prev=None):
+    """The text pieces the template above renders: [(kind, text)], kind "q" or "a"; exactly what the app sends."""
+    out = []
+    if prev and prev[0].strip() and prev[1].strip():
+        out += [("q", prev[0].strip()[-HIST_Q:].strip()), ("a", prev[1].strip()[:HIST_A].strip())]
+    out.append(("q", q.strip()[-MAX_Q:].strip()))
+    return out
 
 
 def cmd_gguf(args):
