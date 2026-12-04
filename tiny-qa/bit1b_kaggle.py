@@ -19,8 +19,9 @@ only. Then it tests the result against the original model (held-out loss, loop t
 Outputs in BIT_OUT (default /kaggle/working):
   bit-1b-lora.safetensors   the adapter alone (small); `python3 bit1b_kaggle.py merge BASE LORA OUT` merges it
   bit-1b-hf/                the merged model in Hugging Face format: the original files with the changed weights,
-                            and a chat template that never starts thinking (convert with llama.cpp's
-                            convert_hf_to_gguf.py)
+                            and a chat template that never starts thinking
+  bit-1b-q8_0.gguf          for the app, made with the converter of the llama.cpp the app runs (newer converters
+                            write Qwen3.5 in a layout the app's llama.cpp cannot load)
   report.json, and the log on stdout
 
     BIT_SMOKE=1 BIT_BASE=/path/to/Qwen3.5-0.8B BIT_SRC=... python3 bit1b_kaggle.py   # the whole run on a CPU
@@ -59,6 +60,7 @@ STEP_TOKENS = int(os.environ.get("BIT_STEP_TOKENS", "1200" if SMOKE else "65536"
 MAX_LEN = int(os.environ.get("BIT_MAX_LEN", "2048"))
 EVAL_MIN = float(os.environ.get("BIT_EVAL_MIN", "4" if SMOKE else "40"))   # kept at the end for the tests and saving
 MERGE = os.environ.get("BIT_MERGE", "1") == "1"
+LLAMA_APP = "23f7aabc16c72f6f707dba227251c35d7bd1ed96"     # third_party/llama.cpp in the app: its converter
 SMOKE_STEPS = int(os.environ.get("BIT_SMOKE_STEPS", "3"))
 
 # LoRA goes on these linear layers of the language model (attention, Gated DeltaNet, MLP); the tiny in_proj_a and
@@ -959,8 +961,23 @@ def main():
     rep = summarize([json.load(open(os.path.join(TMP, f"eval_{r}.json"))) for r in range(world)])
     json.dump(rep, open(os.path.join(OUT, "report.json"), "w"), ensure_ascii=False, indent=1)
     if MERGE:
-        merge(BASE_DIR, lora, os.path.join(OUT, "bit-1b-hf"))
+        hf_out = os.path.join(OUT, "bit-1b-hf")
+        merge(BASE_DIR, lora, hf_out)
+        try:
+            make_gguf(hf_out, os.path.join(OUT, "bit-1b-q8_0.gguf"))
+        except Exception as e:                   # the merged model is there either way
+            log("GGUF export failed:", e)
     log("done")
+
+
+def make_gguf(hf_dir, out):
+    src = os.path.join(TMP, "llama.cpp")
+    if not os.path.isdir(src):
+        sh(f"git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp {src} && "
+           f"cd {src} && git checkout -q {LLAMA_APP}")
+    sh(f"cd {src} && {sys.executable} convert_hf_to_gguf.py {hf_dir} --outtype q8_0 --model-name 'Bit 1B' "
+       f"--outfile {out} 2>&1 | grep -vE 'INFO:hf-to-gguf:(blk|token_embd|output)|Writing:' | tail -20")
+    log(f"{out}: {os.path.getsize(out) / 1e6:.0f} MB")
 
 
 BASE_DIR = os.environ.get("BIT_BASE_DIR", BASE)
