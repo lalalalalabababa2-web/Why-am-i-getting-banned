@@ -306,3 +306,34 @@ penalty 1.0 is fine (1.1 is optional).
 Limits, honestly: it is a 0.8B. Without web search it still makes up facts about obscure people
 and recent events (asked about GTA 6, it invented a date), and asked for its parameter count it
 often answers wrongly. Turn web search on for facts, or use Bit 2B.
+
+## Bit 2B: Qwen3.5-2B, fine-tuned into Bit
+
+The same recipe on **Qwen3.5-2B** (1,881,825,088 parameters in the language model, by the Qwen
+team at Alibaba, Apache 2.0): LoRA rank 64 (62.5M trainable, then merged) on two Kaggle T4s in
+1 h 53 min, with the frozen weights in fp16 so it fits. Same code, run with
+`BIT_BASE=Qwen/Qwen3.5-2B BIT_NAME="Bit 2B" BIT_BASE_FP16=1 BIT_TEACHER_REPEAT=1` (the teacher's
+answers seen once instead of twice: 43,323 examples, 9.7M tokens).
+
+Tested in the app's own engine (llama.cpp b11700) at the app's default sampling:
+
+| | Bit 2B Q8_0 | Bit 2B Q4_K_M |
+|---|---|---|
+| Repeats itself or never ends (40 open questions, 700-token cap) | **0 / 40** | **0 / 40** |
+| Median answer length | 62 tokens | 59 tokens |
+| Questions about itself that mention Qwen (55 answers, sampled) | 3 / 55 | 2 / 55 |
+
+On Kaggle (Python, held-out): Qwen3.5-2B repeated itself or never ended on 15 of 20 sampled
+questions, Bit 2B on 0 of 40; answers from web results 66 → 85 of 120 right; loss per answer token
+1.47 → 1.10 (chat), 0.61 → 0.18 (maths), 1.17 → 0.13 (web results). It knows its size ("About
+1.88 billion parameters."), says "I'd rather not guess" about people it doesn't know, and didn't
+invent a GTA 6 release date.
+
+```
+https://huggingface.co/Jaydonpalmer/Bit-2B-GGUF/resolve/main/bit-2b-Q8_0.gguf
+https://huggingface.co/Jaydonpalmer/Bit-2B-GGUF/resolve/main/bit-2b-Q4_K_M.gguf
+```
+
+Q8_0 (2.08 GB) is recommended; Q4_K_M (1.31 GB) is smaller. About twice as slow as Bit 1B on a
+phone. Without web search it can still make up facts about obscure people, and it doesn't know
+recent news.
