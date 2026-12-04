@@ -24,6 +24,7 @@ import json
 import math
 import os
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -659,7 +660,7 @@ def main():
     json.dump(report, open(os.path.join(OUT, "report.json"), "w"), ensure_ascii=False, indent=1)
     work = os.path.join(TMP, "export")
     os.makedirs(work, exist_ok=True)
-    os.replace(sft_ckpt, os.path.join(work, "ckpt.pt"))
+    shutil.copy(sft_ckpt, os.path.join(work, "ckpt.pt"))     # /kaggle/working and /tmp are different disks
     tok.save(os.path.join(work, "tokenizer.json"))
     gguf_out = os.path.join(OUT, f"bit-{SIZE}.gguf")
     sh(f"cd {qa_dir} && {sys.executable} bit10m.py gguf --size {SIZE} --work {work} --quant q8q5 --out {gguf_out} "
