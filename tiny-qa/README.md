@@ -260,7 +260,12 @@ Not trained from scratch: **Qwen3.5-0.8B** (752,393,024 parameters in the langua
 the Qwen team at Alibaba, Apache 2.0) fine-tuned with LoRA (rank 64, 40.9M trainable, then merged)
 on two free Kaggle T4s in 1 h 50 min. Code: `bit1b_kaggle.py`.
 
-It learned from 57,571 examples (11.5M tokens):
+Version 2 (December 4, 2026) answers its name, maker and model as **Bit 1B, made by Larpbase**.
+Version 1 often answered them as Qwen. Questions about itself, 55 answers in all, sampled: answers
+that mention Qwen went from 34 / 55 to 1 / 55 (Q8_0) and 3 / 55 (Q4_K_M). It names its base model
+only when asked what it is built on. Same links; download again to get it.
+
+It learned from 58,473 examples (11.6M tokens):
 
 - **15,178 answers written by Qwen3.6-35B-A3B** (`bit_teacher_kaggle.py`), each seen twice:
   general questions, Wikipedia topics, chat, code and word problems, in English and Spanish.
@@ -280,9 +285,9 @@ Tested in the app's own engine (`engine.cpp`, llama.cpp b11700) at the app's def
 | | Qwen3.5-0.8B | Bit 1B Q8_0 | Bit 1B Q4_K_M |
 |---|---|---|---|
 | Repeats itself or never ends (40 open questions, 700-token cap) | 13 / 40 | **0 / 40** | **0 / 40** |
-| Median answer length | 567 tokens | 59 tokens | 60 tokens |
+| Median answer length | 567 tokens | 57 tokens | 57 tokens |
 
-On Kaggle (Python, held-out): answers from web results 71 → 79 of 120 right; loss per answer
+On Kaggle (Python, held-out): answers from web results 72 → 79 of 120 right; loss per answer
 token on held-out teacher answers 1.72 → 1.43 (chat), 0.64 → 0.23 (maths), 1.15 → 0.15 (web
 results). Follow-ups, maths, translation, code and made-up words ("I don't know that word.")
 work.
@@ -300,4 +305,4 @@ penalty 1.0 is fine (1.1 is optional).
 
 Limits, honestly: it is a 0.8B. Without web search it still makes up facts about obscure people
 and recent events (asked about GTA 6, it invented a date), and asked for its parameter count it
-answers wrongly. Turn web search on for facts.
+often answers wrongly. Turn web search on for facts, or use Bit 2B.
