@@ -111,12 +111,12 @@ def hf(repo, path, kind="dataset"):
 # Setup: llama.cpp with CUDA, and the teacher weights (both run at the same time as the prompt building)
 # ---------------------------------------------------------------------------
 
-def build_llama():
+def build_llama(use_prebuilt=True):
     """llama-server with CUDA: a prebuilt one from an attached Kaggle input (bit-llama-build), else built here."""
     import glob
     import shutil
     pre = sorted(glob.glob("/kaggle/input/**/llama-bin/llama-server", recursive=True))
-    if pre:
+    if pre and use_prebuilt:
         dst = os.path.join(TMP, "llama-server")
         shutil.copy(pre[0], dst)
         os.chmod(dst, 0o755)
@@ -128,7 +128,7 @@ def build_llama():
     env = dict(os.environ, PATH="/usr/local/cuda/bin:" + os.environ.get("PATH", ""))
     logf = os.path.join(TMP, "build.log")
     steps = [["cmake", "-S", src, "-B", f"{src}/build", "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=75",
-              "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_OPENSSL=OFF",
+              "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_OPENSSL=OFF", "-DGGML_NATIVE=OFF",
               "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"],
              ["cmake", "--build", f"{src}/build", "--target", "llama-server", "-j", str(os.cpu_count() or 4)]]
     for cmd in steps:
@@ -356,7 +356,13 @@ def main():
 
     binary, model = bin_f.result(), model_f.result()
     log(f"llama-server built; teacher at {model} ({os.path.getsize(model) / 1e9:.1f} GB)")
-    server = start_server(binary, model)
+    try:
+        server = start_server(binary, model)
+    except RuntimeError:
+        if SMOKE or not binary.startswith(TMP + "/llama-server"):
+            raise
+        log("prebuilt llama-server would not start here; building it")
+        server = start_server(build_llama(use_prebuilt=False), model)
     log("teacher loaded")
 
     w = Writer(os.path.join(OUT, "teacher.jsonl"))
@@ -423,4 +429,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        sys.stdout.flush()
+        os._exit(1)        # don't wait for the background download: a failed GPU session should end now
