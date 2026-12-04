@@ -600,6 +600,7 @@ def worker(rank, world, cfg):
                     p.grad = None
         except torch.cuda.OutOfMemoryError:
             ok.zero_()
+        x = y = am = loss = None
         for p in params:
             p.grad = None
         torch.cuda.empty_cache()
@@ -618,7 +619,7 @@ def worker(rank, world, cfg):
     warm = max(1, min(20, steps // 10))
     opt = torch.optim.AdamW(params, lr=LR, betas=(0.9, 0.999), weight_decay=0.0)
     use_amp = cuda
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", init_scale=4096.0, enabled=use_amp)
     deadline = cfg["t0"] + HOURS * 3600 - EVAL_MIN * 60
     skipped_run, run, t_start, t_mark, last_save = 0, None, time.time(), None, time.time()
 
@@ -655,11 +656,11 @@ def worker(rank, world, cfg):
         opt.zero_grad(set_to_none=True)
         if use_amp and scaler.get_scale() < before:
             skipped_run += 1
-            if skipped_run >= 8:                 # fp16 keeps overflowing: carry on in fp32
+            if skipped_run >= 15:                # fp16 keeps overflowing: carry on in fp32
                 use_amp = False
                 scaler = torch.amp.GradScaler("cuda", enabled=False)
                 if rank == 0:
-                    log("fp16 overflowed 8 steps in a row: switching to fp32")
+                    log("fp16 overflowed 15 steps in a row: switching to fp32")
         else:
             skipped_run = 0
         if math.isfinite(tl):
@@ -678,7 +679,7 @@ def worker(rank, world, cfg):
                     f"(~{per * (steps - step) / 60:.0f} min more)")
         if rank == 0 and (step % (1 if SMOKE else 10) == 0 or step == steps):
             el = time.time() - t_start
-            log(f"step {step:,}/{steps:,}  loss {run:.3f}  lr {lr_at(step - 1):.2e}  {el / 60:.0f} min  "
+            log(f"step {step:,}/{steps:,}  loss {float('nan') if run is None else run:.3f}  lr {lr_at(step - 1):.2e}  {el / 60:.0f} min  "
                 f"{'fp16' if use_amp else 'fp32'}")
         if step % 10 == 0 and step < steps:     # out of time (later batches can be slower): stop everywhere
             late = torch.tensor([float(time.time() > deadline)], device=dev)
