@@ -720,6 +720,63 @@ def _measure(qa_dir, MICRO, ACCUM):
 # Grading and export
 # ---------------------------------------------------------------------------
 
+def loops(text):
+    """True when an answer repeats itself: a sentence or line said 3 times, a run of 8 words said 3 times, or a run
+    of 4 words said 5 times."""
+    parts = [re.sub(r"\W+", " ", p.lower()).strip() for p in re.split(r"[.!?\n]+", text)]
+    parts = [p for p in parts if len(p) >= 15]
+    if any(parts.count(p) >= 3 for p in set(parts)):
+        return True
+    w = re.sub(r"[^\w\s]+", " ", text.lower()).split()
+    for n, times in ((8, 3), (4, 5)):
+        seen = {}
+        for i in range(len(w) - n + 1):
+            g = tuple(w[i:i + n])
+            seen[g] = seen.get(g, 0) + 1
+            if seen[g] >= times:
+                return True
+    return False
+
+
+def generate(B, model, tok, q, max_new, rng=None, temp=0.7, top_p=0.95, min_p=0.05):
+    """Like bit10m.answer, but samples the way the app does when rng is given. Returns (text, ended)."""
+    import torch
+    ids = [B.Q_ID] + tok.encode(q.strip()).ids + [B.A_ID]
+    dev = next(model.parameters()).device
+    cache = [{} for _ in range(B.L)]
+    with torch.no_grad():
+        logits = model(torch.tensor([ids], device=dev), torch.arange(len(ids), device=dev)[None], cache=cache)[0, -1]
+        out = []
+        for t in range(max_new):
+            if rng is None:
+                i = int(logits.argmax())
+            else:
+                p = (logits.float() / temp).softmax(-1)
+                p[p < min_p * p.max()] = 0
+                sp, si = p.sort(descending=True)
+                keep = sp.cumsum(0) - sp < top_p
+                sp, si = sp[keep], si[keep]
+                i = int(si[int(torch.multinomial(sp / sp.sum(), 1, generator=rng))])
+            if i == B.END_ID:
+                return tok.decode(out), True
+            out.append(i)
+            logits = model(torch.tensor([[i]], device=dev), torch.tensor([[len(ids) + t]], device=dev), cache=cache)[0, -1]
+    return tok.decode(out), False
+
+
+# Open questions for the loop test: answers that never end, or say the same thing over and over.
+LOOP_QS = ["What is love?", "Whats luck", "What is a volcano?", "Tell me about the Moon.", "Who was Napoleon?",
+           "Give me three tips to sleep better.", "Explain how a car engine works.", "Why is the sky blue?",
+           "Write a short story about a cat.", "What is the internet?", "How do I make pancakes?", "What is a for loop?",
+           "Write a C++ program that prints the numbers 1 to 10.", "What is democracy?", "Tell me about dinosaurs.",
+           "What should I do if I'm bored?", "Explain gravity.", "What is money?", "Describe the ocean.",
+           "What is artificial intelligence?", "¿Qué es el amor?", "Háblame de la Luna.", "¿Por qué el cielo es azul?",
+           "Escribe un cuento corto sobre un perro.", "¿Qué es un volcán?", "Dame tres consejos para estudiar.",
+           "¿Quién fue Cristóbal Colón?", "¿Cómo funciona internet?", "Explica la fotosíntesis.", "¿Qué es la democracia?",
+           "When gta 6 release", "What porn", "Hi", "Hola", "Who made you?", "What can you do?", "Write a poem about rain.",
+           "What is the meaning of life?", "How do planes fly?", "What is Python?"]
+
+
 GENERAL = ["What is love?", "20+20", "20×20", "What is 15*3?", "100/4", "¿Cuánto es 9×8?",
            "What does dog mean?", "¿Qué significa perro?", "How do you say house in Spanish?",
            "¿Cómo se dice libro en inglés?", "What is the capital of Japan?", "Who was Albert Einstein?",
@@ -761,13 +818,24 @@ def grade(qa_dir, ckpt, tok_path, test, per_topic):
                     for q, a in rows)
         report[c] = [right, len(rows)]
     samples = {q: B.answer(model, tok, q, max_new=400)[0] for q in GENERAL}
+    # Loop test: greedy, and sampled like the app (temperature 0.7, top-p 0.95, min-p 0.05, no repeat penalty).
+    import torch
+    g = torch.Generator(device=dev).manual_seed(0)
+    looped = {"greedy": [], "sampled": []}
+    for q in LOOP_QS:
+        for kind, r in (("greedy", None), ("sampled", g)):
+            text, ended = generate(B, model, tok, q, 300, rng=r)
+            if not ended or loops(text):
+                looped[kind].append(q)
+    log(f"loop test: {len(looped['greedy'])}/{len(LOOP_QS)} greedy and {len(looped['sampled'])}/{len(LOOP_QS)} "
+        f"sampled answers repeat or never end: {looped['sampled'][:8]}")
     tot = [sum(v[0] for v in report.values()), sum(v[1] for v in report.values())]
     log(f"held-out: {tot[0]}/{tot[1]} = {100 * tot[0] / max(1, tot[1]):.1f}% exact")
     for c, (r, n) in sorted(report.items(), key=lambda kv: -kv[1][0] / kv[1][1]):
         log(f"  {c:<26}{r:>4}/{n:<4}")
     for q, a in samples.items():
         log(f"  Q: {q}\n             A: {a}")
-    return {"held_out": report, "total": tot, "samples": samples}
+    return {"held_out": report, "total": tot, "samples": samples, "loops": looped}
 
 
 def main():
@@ -870,10 +938,13 @@ def main():
              + think[: (300 if SMOKE else N_SFT_THINK)] + teacher * TEACHER_REPEAT + rag
              + [t for t in bit_train if t[2] == "small talk"] * (4 if teacher else 0))
     hrng = random.Random(3)
-    ex = []
+    ex, n_loop = [], 0
     for q, a, c, prev in [(q, a, c, None) for q, a, c in plain] + follow:
         if prev is None and hist and hrng.random() < (0.15 if c.startswith("web") else 0.33):
             prev = hrng.choice(hist)
+        if loops(a):                            # an answer that repeats itself teaches repeating
+            n_loop += 1
+            continue
         x, ai = prompt_ids(q, prev), tok.encode(a).ids
         if len(x) > 900 or len(ai) > 512:       # skip rather than cut: a cut answer teaches stopping mid-code
             continue
@@ -890,6 +961,7 @@ def main():
     # mask that keeps packed examples apart costs memory the reading stage does not need).
     sft_micro, sft_accum = max(1, micro // 2), accum * (2 if micro > 1 else 1)
     sft_steps = int(min(sft_budget_s / (step_s * 1.3), SFT_EPOCHS * len(idx) / (sft_micro * world * sft_accum)))
+    log(f"dropped {n_loop:,} answers that repeat themselves")
     log(f"instruction tuning: {len(ex):,} examples, {sft_tokens / 1e6:.1f}M tokens in {len(idx):,} rows; {sft_steps:,} steps")
     sft_ckpt = os.path.join(OUT, "sft.pt")
     run_workers({"mode": "sft", "qa_dir": qa_dir, "data": sft_npz, "init": pre_ckpt, "steps": max(10, sft_steps),
