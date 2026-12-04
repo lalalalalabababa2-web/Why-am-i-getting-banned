@@ -287,8 +287,16 @@ token on held-out teacher answers 1.72 → 1.43 (chat), 0.64 → 0.23 (maths), 1
 results). Follow-ups, maths, translation, code and made-up words ("I don't know that word.")
 work.
 
-Files (too big for GitHub): `bit-1b-Q8_0.gguf` (834 MB, recommended) and `bit-1b-Q4_K_M.gguf`
-(542 MB). App settings: context 2048–4096; repeat penalty 1.0 is fine (1.1 is optional).
+Files are on Hugging Face (too big for GitHub): https://huggingface.co/Jaydonpalmer/Bit-1B-GGUF.
+Paste one of these links in the app's Models screen:
+
+```
+https://huggingface.co/Jaydonpalmer/Bit-1B-GGUF/resolve/main/bit-1b-Q8_0.gguf
+https://huggingface.co/Jaydonpalmer/Bit-1B-GGUF/resolve/main/bit-1b-Q4_K_M.gguf
+```
+
+Q8_0 (834 MB) is recommended; Q4_K_M (542 MB) is smaller. App settings: context 2048–4096; repeat
+penalty 1.0 is fine (1.1 is optional).
 
 Limits, honestly: it is a 0.8B. Without web search it still makes up facts about obscure people
 and recent events (asked about GTA 6, it invented a date), and asked for its parameter count it
