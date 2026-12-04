@@ -24,6 +24,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -46,12 +47,17 @@ ACCUM = int(os.environ.get("BIT_ACCUM", "2" if SMOKE else "8"))
 N_WEB_EN = int(os.environ.get("BIT_WEB_EN_FILES", "2"))     # FineWeb-Edu, ~0.7B tokens each
 N_WEB_ES = int(os.environ.get("BIT_WEB_ES_FILES", "1"))     # FineWeb-2 Spanish, ~1.5B tokens each
 N_CODE = int(os.environ.get("BIT_CODE_FILES", "2"))         # codeparrot-clean, ~0.15B tokens each
+N_COSMO = int(os.environ.get("BIT_COSMO_FILES", "1"))       # Cosmopedia v2 textbooks (written by Mixtral), ~0.27B each
+# Answers written by a much bigger teacher model (bit_teacher_kaggle.py): a teacher.jsonl path or glob.
+TEACHER = os.environ.get("BIT_TEACHER")
+TEACHER_REPEAT = int(os.environ.get("BIT_TEACHER_REPEAT", "2"))
 N_SFT_CHAT = int(os.environ.get("BIT_SFT_CHAT", "50000"))
 N_SFT_CODE = int(os.environ.get("BIT_SFT_CODE", "50000"))
 N_SFT_THINK = int(os.environ.get("BIT_SFT_THINK", "40000"))
 # Continue from a previous run: the folder holding its bit-250m-fp16.pt and tokenizer.json (on Kaggle, the
 # earlier notebook added as an input). BIT_SHARD picks the next slice of the web data so it reads new text.
 INIT_DIR = os.environ.get("BIT_INIT_DIR")
+INIT_FILE = os.environ.get("BIT_INIT_FILE")                 # e.g. sft.pt; default pretrain.pt, then bit-250m-fp16.pt
 # With BIT_SKIP_PRETRAIN=1 and BIT_INIT_DIR holding a pretrain.pt, it goes straight to instruction tuning.
 SKIP_PRETRAIN = os.environ.get("BIT_SKIP_PRETRAIN") == "1"
 SFT_EPOCHS = float(os.environ.get("BIT_SFT_EPOCHS", "2.5"))
@@ -123,10 +129,15 @@ def corpus_files(src):
         files["web_en"] = [hf("HuggingFaceFW/fineweb-edu", f"sample/10BT/{i:03d}_00000.parquet") for i in range(en0, en0 + N_WEB_EN)]
         files["web_es"] = [hf("HuggingFaceFW/fineweb-2", f"data/spa_Latn/train/000_{i:05d}.parquet") for i in range(es0, es0 + N_WEB_ES)]
         files["code"] = [hf("codeparrot/codeparrot-clean", f"file-{i:012d}.json.gz") for i in range(c0, c0 + N_CODE)]
+        if N_COSMO:
+            files["cosmo"] = [hf("HuggingFaceTB/smollm-corpus", f"cosmopedia-v2/train-{i:05d}-of-00104.parquet")
+                              for i in range(SHARD * N_COSMO, SHARD * N_COSMO + N_COSMO)]
     return files
 
 
-SHARE = {"web_en": 0.45, "web_es": 0.22, "wiki_en": 0.05, "wiki_es": 0.10, "code": 0.18}
+SHARE = {"web_en": 0.27, "cosmo": 0.25, "web_es": 0.20, "wiki_en": 0.04, "wiki_es": 0.08, "code": 0.12}
+# Chat answers that claim to be another assistant (oasst2 says "I am Open Assistant") teach Bit the wrong name.
+NOT_BIT = re.compile(r"open ?assistant|laion|chatgpt|openai|language model|modelo de lenguaje|as an ai\b", re.I)
 
 
 def tokenizer_sample(files, qa_texts, chars):
@@ -221,7 +232,27 @@ def chat_data(rng):
         for d in t:
             q = d["instruction"] + (f"\n\n{d['input']}" if d.get("input") else "")
             items.append((q, d["output"], "chat (es)"))
-    items = [(q.strip(), a.strip(), c) for q, a, c in items if q and a and len(q) < 2000 and len(a) < 2500]
+    items = [(q.strip(), a.strip(), c) for q, a, c in items if q and a and len(q) < 2000 and len(a) < 2500
+             and not NOT_BIT.search(q + a)]
+    rng.shuffle(items)
+    return items
+
+
+def teacher_data(rng, test):
+    """Answers from the teacher run, minus any question that is in the held-out set."""
+    import glob
+    paths = sorted(glob.glob(TEACHER, recursive=True)) if TEACHER else []
+    held = {re.sub(r"\W+", " ", q.lower()).strip() for q, _, _ in test}
+    items = []
+    for p in paths:
+        for line in open(p, encoding="utf-8"):
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            q, a = d.get("q", "").strip(), d.get("a", "").strip()
+            if q and a and re.sub(r"\W+", " ", q.lower()).strip() not in held and not NOT_BIT.search(a):
+                items.append((q, a, f"teacher {d.get('kind', '')}"))
     rng.shuffle(items)
     return items
 
@@ -575,6 +606,9 @@ def main():
     code = code_data(rng)
     think, think_test = think_data(rng)
     bit_test += think_test
+    teacher = teacher_data(rng, bit_test)
+    if teacher:
+        log(f"teacher answers: {len(teacher):,} (each seen {TEACHER_REPEAT}x per epoch)")
     log(f"Bit questions: {len(bit_train):,} train, {len(bit_test):,} held out; chat: {len(chat):,}; code: {len(code):,}; "
         f"thinking: {len(think):,}")
     files = {} if SKIP_PRETRAIN else corpus_files(src)
@@ -587,7 +621,7 @@ def main():
         # Continue: the same tokenizer, and the weights the last run ended with (fp16 there, fp32 here).
         from tokenizers import Tokenizer
         tok = Tokenizer.from_file(os.path.join(INIT_DIR, "tokenizer.json"))
-        src_ckpt = os.path.join(INIT_DIR, "pretrain.pt")
+        src_ckpt = os.path.join(INIT_DIR, INIT_FILE or "pretrain.pt")
         if not os.path.exists(src_ckpt):
             src_ckpt = os.path.join(INIT_DIR, f"bit-{SIZE}-fp16.pt")
         sd = torch.load(src_ckpt, map_location="cpu", weights_only=False)["model"]
@@ -631,7 +665,8 @@ def main():
     # 2. Instruction tuning on Bit's questions and chat data, each answer graded, each example on its own.
     ex = []
     for q, a, _ in (bit_train + chat[: (3000 if SMOKE else N_SFT_CHAT)] + code[: (3000 if SMOKE else N_SFT_CODE)]
-                    + think[: (300 if SMOKE else N_SFT_THINK)]):
+                    + think[: (300 if SMOKE else N_SFT_THINK)] + teacher * TEACHER_REPEAT
+                    + [t for t in bit_train if t[2] == "small talk"] * (4 if teacher else 0)):
         qi, ai = tok.encode(q).ids, tok.encode(a).ids
         if len(qi) > 384 or len(ai) > 512:      # skip rather than cut: a cut answer teaches stopping mid-code
             continue

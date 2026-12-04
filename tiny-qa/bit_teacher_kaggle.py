@@ -112,17 +112,31 @@ def hf(repo, path, kind="dataset"):
 # ---------------------------------------------------------------------------
 
 def build_llama():
+    """llama-server with CUDA: a prebuilt one from an attached Kaggle input (bit-llama-build), else built here."""
+    import glob
+    import shutil
+    pre = sorted(glob.glob("/kaggle/input/**/llama-bin/llama-server", recursive=True))
+    if pre:
+        dst = os.path.join(TMP, "llama-server")
+        shutil.copy(pre[0], dst)
+        os.chmod(dst, 0o755)
+        log(f"using prebuilt {pre[0]}")
+        return dst
     src = os.path.join(TMP, "llama.cpp")
     if not os.path.isdir(src):
         sh(["git", "clone", "-q", "--depth", "1", "-b", LLAMA_TAG, "https://github.com/ggml-org/llama.cpp.git", src])
     env = dict(os.environ, PATH="/usr/local/cuda/bin:" + os.environ.get("PATH", ""))
-    nvcc = ["-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc"] if os.path.exists("/usr/local/cuda/bin/nvcc") else []
-    with open(os.path.join(TMP, "build.log"), "w") as f:
-        subprocess.run(["cmake", "-S", src, "-B", f"{src}/build", "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=75",
-                        "-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF",
-                        "-DLLAMA_BUILD_EXAMPLES=OFF"] + nvcc, check=True, stdout=f, stderr=subprocess.STDOUT, env=env)
-        subprocess.run(["cmake", "--build", f"{src}/build", "--target", "llama-server", "-j", str(os.cpu_count() or 4)],
-                       check=True, stdout=f, stderr=subprocess.STDOUT, env=env)
+    logf = os.path.join(TMP, "build.log")
+    steps = [["cmake", "-S", src, "-B", f"{src}/build", "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=75",
+              "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_OPENSSL=OFF",
+              "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"],
+             ["cmake", "--build", f"{src}/build", "--target", "llama-server", "-j", str(os.cpu_count() or 4)]]
+    for cmd in steps:
+        with open(logf, "w") as f:
+            rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+        if rc:
+            print(open(logf).read()[-6000:], flush=True)
+            raise RuntimeError(f"llama.cpp build failed: {' '.join(cmd[:3])}")
     return f"{src}/build/bin/llama-server"
 
 
