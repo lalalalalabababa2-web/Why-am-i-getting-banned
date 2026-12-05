@@ -696,25 +696,57 @@ def collate_kd(ex, ids, dev, pad, kd):
     return x, y, am, ki.to(dev), kp.to(dev), kw.to(dev)
 
 
-def kd_loss(lm, W16, x, y, am, ki, kp, kw, chunk=1024):
-    """Summed answer cross-entropy and summed distillation loss (cross-entropy against the teacher's renormalised
-    top-k), with the output layer applied a chunk at a time and recomputed in the backward pass."""
+_KD_FN = None
+
+
+def kd_fn():
+    """Answer cross-entropy and distillation loss (cross-entropy against the teacher's renormalised top-k) for a
+    chunk of positions, from the hidden states and the output layer, with the gradient worked out by hand: the
+    248k-wide logits exist once per chunk (forward and backward), not the several copies autograd would keep."""
+    global _KD_FN
+    if _KD_FN is not None:
+        return _KD_FN
     import torch
-    from torch.utils.checkpoint import checkpoint
+
+    class KD(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, h, W, y, ki, kp, kw):
+            with torch.autocast(h.device.type, enabled=False):
+                lg = (h.to(W.dtype) @ W.T).float()
+                lse = lg.logsumexp(-1)
+                ce_m = (y != -100).float()
+                ce = ((lse - lg.gather(1, y.clamp(min=0)[:, None])[:, 0]) * ce_m).sum()
+                kd = (((lse[:, None] - lg.gather(1, ki)) * kp).sum(-1) * kw).sum()
+            ctx.save_for_backward(h, W, y, ki, kp, kw, lse)
+            return torch.stack([ce, kd])
+
+        @staticmethod
+        def backward(ctx, g):
+            h, W, y, ki, kp, kw, lse = ctx.saved_tensors
+            with torch.autocast(h.device.type, enabled=False):
+                ce_m = (y != -100).float()
+                p = (h.to(W.dtype) @ W.T).float()
+                p.sub_(lse[:, None]).exp_()                                   # softmax, in place
+                p.mul_((g[0] * ce_m + g[1] * kw * kp.sum(-1)).to(p.dtype)[:, None])
+                p.scatter_add_(1, y.clamp(min=0)[:, None], -(g[0] * ce_m).to(p.dtype)[:, None])
+                p.scatter_add_(1, ki, -(g[1] * kw[:, None] * kp).to(p.dtype))
+                dh = (p.to(W.dtype) @ W).to(h.dtype)
+            return dh, None, None, None, None, None
+    _KD_FN = KD
+    return KD
+
+
+def kd_loss(lm, W16, x, y, am, ki, kp, kw, chunk=1024):
+    """Summed answer cross-entropy and summed distillation loss over a micro-batch."""
+    import torch
     h = lm(input_ids=x, attention_mask=am, use_cache=False).last_hidden_state
     sel = (y != -100) | (kw > 0)
     hs, ys, kis, kps, kws = h[sel], y[sel], ki[sel], kp[sel], kw[sel]
-
-    def part(hc, yc, kic, kpc, kwc):
-        lg = (hc.to(W16.dtype) @ W16.T).float()
-        lse = lg.logsumexp(-1)
-        ce = ((lse - lg.gather(1, yc.clamp(min=0)[:, None])[:, 0]) * (yc != -100)).sum()
-        kdl = (((lse[:, None] - lg.gather(1, kic)) * kpc).sum(-1) * kwc).sum()
-        return torch.stack([ce, kdl])
+    KD = kd_fn()
     total = torch.zeros(2, device=h.device)
     for i in range(0, len(ys), chunk):
         s = slice(i, i + chunk)
-        total = total + checkpoint(part, hs[s], ys[s], kis[s], kps[s], kws[s], use_reentrant=False)
+        total = total + KD.apply(hs[s], W16, ys[s], kis[s], kps[s], kws[s])
     return total[0], total[1]
 
 
@@ -1161,6 +1193,16 @@ def main():
         if not hits:
             raise RuntimeError(f"no kd_index.npy under {PREP}")
         prep = os.path.dirname(hits[0])
+        local = os.path.join(TMP, "prep")
+        if os.path.realpath(prep) != os.path.realpath(local) and not os.path.isfile(os.path.join(local, "kd_index.npy")):
+            # Kaggle's input folder reads slowly (and both GPU processes would read it at once): one copy to local disk
+            t = time.time()
+            shutil.copytree(os.path.join(prep, "bit-3b-base"), os.path.join(local, "bit-3b-base"), dirs_exist_ok=True)
+            for f in sorted(glob.glob(os.path.join(prep, "kd_*.npy"))) + [os.path.join(prep, "data.pkl")]:
+                shutil.copy(f, local + ".part")
+                os.replace(local + ".part", os.path.join(local, os.path.basename(f)))
+            log(f"copied {prep} to {local} in {(time.time() - t) / 60:.1f} min")
+        prep = local
         BASE_DIR = os.path.join(prep, "bit-3b-base")
     elif os.path.isdir(BASE):
         BASE_DIR = BASE
