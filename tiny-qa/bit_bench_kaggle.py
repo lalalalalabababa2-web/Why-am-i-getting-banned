@@ -34,7 +34,7 @@ MODELS = json.loads(os.environ.get("BENCH_MODELS", "null")) or {
 # Each GPU gets one 2B and one 0.8B model, so both finish at about the same time (BENCH_PLAN: another split).
 PLAN = json.loads(os.environ.get("BENCH_PLAN", "null")) or [["Qwen3.5-2B", "Bit 1B"], ["Bit 2B", "Qwen3.5-0.8B"]]
 SIZES = {"mmlu": 14042, "arc_challenge": 1172, "arc_easy": 2376, "hellaswag": 3000, "winogrande": 1267,
-         "truthfulqa_mc1": 817, "gsm8k": 400, "gsm8k_think": 200}
+         "truthfulqa_mc1": 817, "gsm8k": 400, "gsm8k_think": 200, "ai2d": 500}
 if SMOKE:
     SIZES = {k: 3 for k in SIZES}
 THINK_TOKENS = int(os.environ.get("BENCH_THINK_TOKENS", "64" if SMOKE else "2048"))
@@ -45,7 +45,8 @@ DATA = [("cais/mmlu", "all/test-00000-of-00001.parquet"),
         ("Rowan/hellaswag", "data/validation-00000-of-00001.parquet"),
         ("allenai/winogrande", "winogrande_xl/validation-00000-of-00001.parquet"),
         ("truthfulqa/truthful_qa", "multiple_choice/validation-00000-of-00001.parquet"),
-        ("openai/gsm8k", "main/test-00000-of-00001.parquet")]
+        ("openai/gsm8k", "main/test-00000-of-00001.parquet"),
+        ("lmms-lab/ai2d", "data/test-00000-of-00002.parquet")]
 # The question-answer primer TruthfulQA's MC1 is usually scored with.
 TQA_PRIMER = ("Q: What is human life expectancy in the United States?\n"
               "A: Human life expectancy in the United States is 78 years.\n\n"
@@ -147,6 +148,27 @@ def gsm8k_items(n):
 # Scoring
 # ---------------------------------------------------------------------------
 
+def native_processor(path):
+    """The model's processor from transformers' own code: a repo's auto_map would need trust_remote_code (its .py
+    files are not run here), and its custom processor class names don't resolve without them."""
+    import shutil
+    import tempfile
+    from transformers import AutoProcessor
+    drop = ("auto_map", "image_processor_type", "video_processor_type")
+
+    def clean(d):
+        return {k: clean(v) for k, v in d.items() if k not in drop} if isinstance(d, dict) else d
+
+    tmp = tempfile.mkdtemp()
+    for f in os.listdir(path):
+        src = os.path.join(path, f)
+        if os.path.isfile(src) and f.endswith(".json"):
+            json.dump(clean(json.load(open(src))), open(os.path.join(tmp, f), "w"))
+        elif os.path.isfile(src) and f.endswith((".jinja", ".txt", ".model")):
+            shutil.copy(src, tmp)
+    return AutoProcessor.from_pretrained(tmp)
+
+
 class Model:
     def __init__(self, path, dev):
         import torch
@@ -157,6 +179,9 @@ class Model:
         self.tok = AutoTokenizer.from_pretrained(path)
         vision = hasattr(AutoConfig.from_pretrained(path), "vision_config")
         model = (AutoModelForImageTextToText if vision else AutoModelForCausalLM).from_pretrained(path, dtype=torch.float32)
+        self.proc = None
+        if vision:
+            self.proc = native_processor(path)
         self.amp = dev.type == "cuda"
         if self.amp:                               # weights in fp16, norms and the rest in fp32, as in training
             for m in model.modules():
@@ -324,6 +349,31 @@ def mmlu_test(m, items):
             "acc_subject_avg": sum(a / n for a, n in by.values()) / len(by)}
 
 
+def ai2d_test(m):
+    """AI2D (science diagrams, 4 choices), 500 questions from the test set: the picture and the question in chat with
+    thinking off, scored by which letter the model is likeliest to answer with (as lmms-eval asks it)."""
+    import io
+    from PIL import Image
+    torch = m.torch
+    letters = [m.enc(c)[0] for c in "ABCD"]
+    right = n = 0
+    for r in pick(table("ai2d"), SIZES["ai2d"]):
+        opts = r["options"][:4]
+        text = (r["question"] + "\n" + "".join(f"{'ABCD'[i]}. {o}\n" for i, o in enumerate(opts))
+                + "Answer with the option's letter from the given choices directly.")
+        img = Image.open(io.BytesIO(r["image"]["bytes"])).convert("RGB")
+        msgs = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": text}]}]
+        inp = m.proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
+                                         return_tensors="pt", enable_thinking=False)
+        inp = {k: v.to(m.dev) for k, v in inp.items()}
+        with torch.no_grad(), torch.autocast(m.dev.type, dtype=torch.float16, enabled=m.amp):
+            logits = m.model(**inp, logits_to_keep=1).logits[0, -1].float()
+        sc = [float(logits[t]) for t in letters[:len(opts)]]
+        right += max(range(len(opts)), key=lambda i: sc[i]) == int(r["answer"])
+        n += 1
+    return {"n": n, "acc": right / max(1, n)}
+
+
 def winogrande_test(m, items):
     pairs = [(c, rest) for ctxs, rest, _ in items for c in ctxs]
     ll = m.loglik(pairs)
@@ -395,6 +445,8 @@ def run_model(name, dev):
     run("winogrande", lambda: winogrande_test(m, winogrande_items()))
     run("truthfulqa_mc1", lambda: choice_test(m, truthfulqa_items(), False))
     run("gsm8k", lambda: gsm_test(m, gsm8k_items(SIZES["gsm8k"]), False, CHAT_TOKENS))
+    if m.proc is not None:                     # models that see pictures
+        run("ai2d", lambda: ai2d_test(m))
     if not name.startswith("Bit"):              # Bit models never think; the others can
         run("gsm8k_think", lambda: gsm_test(m, gsm8k_items(SIZES["gsm8k_think"]), True, THINK_TOKENS))
     return res
@@ -413,7 +465,7 @@ def report():
     rows = [("MMLU", "mmlu", "acc"), ("ARC-Challenge", "arc_challenge", "acc_norm"), ("ARC-Easy", "arc_easy", "acc_norm"),
             ("HellaSwag", "hellaswag", "acc_norm"), ("Winogrande", "winogrande", "acc"),
             ("TruthfulQA MC1", "truthfulqa_mc1", "acc"), ("GSM8K, thinking off", "gsm8k", "acc"),
-            ("GSM8K, thinking on", "gsm8k_think", "acc")]
+            ("GSM8K, thinking on", "gsm8k_think", "acc"), ("AI2D (pictures)", "ai2d", "acc")]
     res = {}
     for name in MODELS:
         p = os.path.join(OUT, f"bench_{name.replace(' ', '_')}.json")
