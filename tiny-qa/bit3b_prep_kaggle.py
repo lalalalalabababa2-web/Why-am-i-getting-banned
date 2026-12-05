@@ -149,6 +149,19 @@ def batches(lens, budget):
         i += b
 
 
+def oom_split(torch, fn, b):
+    """fn(b), or, if the GPU runs out of memory, fn on each half of b (fn must not change anything before it fails)."""
+    try:
+        fn(b)
+        return
+    except torch.cuda.OutOfMemoryError:
+        if len(b) == 1:
+            raise
+    torch.cuda.empty_cache()
+    oom_split(torch, fn, b[:len(b) // 2])
+    oom_split(torch, fn, b[len(b) // 2:])
+
+
 def run(torch, lm, dev, seqs, pad):
     L = max(len(s) for s in seqs)
     x = torch.full((len(seqs), L), pad, dtype=torch.long)
@@ -247,20 +260,26 @@ def measure(rank, world, cfg):
         c["params"] = params(c["dropped"], c["ffn"])
 
     def nll(pairs, skip_prompt):
-        tot_l, tot_n = 0.0, 0
-        lens = [len(x) + len(y) for x, y in pairs]
-        for b in batches(lens, 8192):
+        tot = [0.0, 0]
+
+        def one(b):
             h = run(torch, lm, dev, [list(pairs[j][0]) + list(pairs[j][1]) for j in b], pad)
+            got = [0.0, 0]
             for r, j in enumerate(b):
                 x, y = pairs[j]
                 s = list(x) + list(y)
                 a = len(x) - 1 if skip_prompt else 0
-                hs = h[r, a:len(s) - 1]
-                tgt = torch.as_tensor(s[a + 1:], device=dev)
-                lp = torch.log_softmax((hs.to(W.dtype) @ W.T).float(), -1)
-                tot_l -= float(lp.gather(1, tgt[:, None]).sum())
-                tot_n += len(tgt)
-        return tot_l / max(1, tot_n)
+                for c in range(a, len(s) - 1, 512):
+                    e = min(len(s) - 1, c + 512)
+                    tgt = torch.as_tensor(s[c + 1:e + 1], device=dev)
+                    lp = torch.log_softmax((h[r, c:e].to(W.dtype) @ W.T).float(), -1)
+                    got[0] -= float(lp.gather(1, tgt[:, None]).sum())
+                    got[1] += len(tgt)
+            tot[0] += got[0]
+            tot[1] += got[1]
+        for b in batches([len(x) + len(y) for x, y in pairs], 4096):
+            oom_split(torch, one, b)
+        return tot[0] / max(1, tot[1])
 
     letters = [d["letters"][c] for c in "ABCD"]
     res = []
@@ -272,14 +291,16 @@ def measure(rank, world, cfg):
                 mk = torch.zeros(FF, device=dev)
                 mk[torch.topk(imp[i], c["ffn"]).indices.to(dev)] = 1
                 st["mask"][i] = mk
-        right = 0
+        right = [0]
         mm = d["mmlu"]
-        for b in batches([len(q) for q, _ in mm], 16384):
+
+        def quiz(b):
             h = run(torch, lm, dev, [mm[j][0] for j in b], pad)
-            for r, j in enumerate(b):
-                lg = (h[r, len(mm[j][0]) - 1].to(W.dtype) @ W[letters].T).float()
-                right += int(lg.argmax()) == mm[j][1]
-        c["mmlu_val"] = right / len(mm)
+            right[0] += sum(int((h[r, len(mm[j][0]) - 1].to(W.dtype) @ W[letters].T).float().argmax()) == mm[j][1]
+                            for r, j in enumerate(b))
+        for b in batches([len(q) for q, _ in mm], 6144):
+            oom_split(torch, quiz, b)
+        c["mmlu_val"] = right[0] / len(mm)
         c["bit_loss"] = nll(d["bit_eval"], True)
         c["web_loss"] = nll(d["web_eval"], False)
         log(f"[GPU {rank}] {c['name']}: {c['params'] / 1e9:.2f}B, MLP {c['ffn']}, dropped {c['dropped']}: "
@@ -307,34 +328,32 @@ def teacher(rank, world, cfg):
     off, done, t0, deadline = 0, 0, time.time(), cfg["deadline"]
 
     def do(b):
+        """The whole micro-batch on the GPU first, then written out, so running out of memory changes nothing."""
         nonlocal off, done
         h = run(torch, lm, dev, [np.concatenate([ex[mine[j]][0], ex[mine[j]][1]]) for j in b], pad)
+        res = []
         for r, j in enumerate(b):
-            n = n_pos[j]
-            for c in range(0, n, 1024):
-                hs = h[r, c:min(n, c + 1024)]
+            ks, vs = [], []
+            for c in range(0, n_pos[j], 512):
+                hs = h[r, c:min(n_pos[j], c + 512)]
                 v, k = torch.log_softmax((hs.to(W.dtype) @ W.T).float(), -1).topk(TOPK, dim=-1)
-                I[off + c:off + c + len(hs)] = k.int().cpu().numpy()
-                P[off + c:off + c + len(hs)] = v.half().cpu().numpy()
+                ks.append(k.int().cpu().numpy())
+                vs.append(v.half().cpu().numpy())
+            res.append((j, np.concatenate(ks), np.concatenate(vs)))
+        del h
+        for j, k, v in res:
+            n = n_pos[j]
+            I[off:off + n] = k
+            P[off:off + n] = v
             index[mine[j]] = (off, n)
             off += n
             done += n
-
-    def safe(b):
-        try:
-            do(b)
-        except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-            if len(b) == 1:
-                raise
-            safe(b[:len(b) // 2])
-            safe(b[len(b) // 2:])
     last = time.time()
-    for b in batches([n + 1 for n in n_pos], 16384 if dev.type == "cuda" else 2048):
+    for b in batches([n + 1 for n in n_pos], 8192 if dev.type == "cuda" else 2048):
         if time.time() > deadline:
             log(f"[GPU {rank}] out of time: {done:,} of {total:,} positions have the teacher's predictions")
             break
-        safe(b)
+        oom_split(torch, do, b)
         if rank == 0 and time.time() - last > 300:
             last = time.time()
             rate = done / (last - t0)
