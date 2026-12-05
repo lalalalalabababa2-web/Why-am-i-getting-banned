@@ -6,8 +6,8 @@ Bit 3B, step 1 of 2 (Kaggle, 2 x T4): cut Qwen3.5-4B down to a 3B, and record wh
 1. Measure Qwen3.5-4B on Bit's kind of text and on general web text: how much each layer changes the hidden state
    (block influence: 1 - cosine(input, output)), and how much each MLP neuron contributes (mean |activation| times
    the size of the output weights it feeds).
-2. Try several cuts that all come to at most 3.10B parameters in the language model: dropping 0 to 8 of the least
-   important layers (or one whole 4-layer block) and narrowing every MLP to fit. Each is scored on the MMLU
+2. Try several cuts that all come to at most PREP_LIMIT (3.10B) parameters in the language model: dropping
+   PREP_DROPS (0 to 8) of the least important layers (or one whole 4-layer block) and narrowing every MLP to fit. Each is scored on the MMLU
    *validation* questions (the benchmark uses the separate test set) and on the loss on held-out Bit answers and web
    text, with nothing retrained yet.
 3. Write the best cut as bit-3b-base (Hugging Face format; vision tower and MTP head kept).
@@ -44,6 +44,11 @@ LIMIT = float(os.environ.get("PREP_LIMIT", "3.10e9"))          # language-model 
 GENERAL = int(float(os.environ.get("PREP_GENERAL_TOKENS", "1e5" if SMOKE else "8e6")))
 HOURS = float(os.environ.get("PREP_HOURS", "1" if SMOKE else "6.2"))
 TOPK = 16
+DROPS = [int(n) for n in os.environ.get("PREP_DROPS", "0,2,4,6,8").split(",")]   # candidate cuts: layers dropped
+# PREP_CUT_ONLY=1: measure, try the candidates and write the best cut (as PREP_CUT_DIR), nothing else; training then
+# reuses an earlier prep run's data and teacher predictions (BIT_CUT in bit1b_kaggle.py).
+CUT_ONLY = os.environ.get("PREP_CUT_ONLY") == "1"
+CUT_DIR = os.environ.get("PREP_CUT_DIR", "bit-3b-base")
 STEP = 256                                                    # MLP widths are multiples of this (k-quants need 256)
 
 
@@ -249,7 +254,7 @@ def measure(rank, world, cfg):
         return other + sum(per_layer[i] for i in kept) + 3 * H * ffn * len(kept)
     order = sorted(range(2, L - 1), key=lambda i: float(bi_c[i]))
     cands = [{"name": "uncut", "dropped": [], "ffn": FF}]
-    for n_drop in (0, 2, 4, 6, 8):
+    for n_drop in DROPS:
         dr = sorted(order[:n_drop])
         cands.append({"name": f"drop {n_drop} layers", "dropped": dr, "ffn": fit(dr)})
     if L % 4 == 0 and L >= 12:
@@ -423,10 +428,13 @@ def main():
     best = min([c for c in cut if c["mmlu_val"] >= top - 0.01], key=lambda c: c["bit_loss"] + c["web_loss"])
     log("chosen: " + best["name"])
     st = torch.load(stats_path)
-    cut_dir = os.path.join(OUT, "bit-3b-base")
+    cut_dir = os.path.join(OUT, CUT_DIR)
     n_params = bp.write_cut(base, cut_dir, best["dropped"], st["act"] * st["down_norm"], best["ffn"])
     json.dump({"candidates": cands, "chosen": best["name"], "language_model_parameters": n_params,
                "limit": LIMIT}, open(os.path.join(OUT, "prep.json"), "w"), indent=1)
+    if CUT_ONLY:
+        log("done (cut only)")
+        return
 
     # Bit 3B's training data, the same builder as Bit 1B/2B/4B (its size answers use the cut model's count).
     P, B = bk.load_helpers(QA)

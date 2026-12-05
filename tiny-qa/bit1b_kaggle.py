@@ -78,6 +78,10 @@ KD_W = float(os.environ.get("BIT_KD", "1.0"))
 # An adapter a run already trained (a path or a glob, e.g. /kaggle/input/**/bit-3b-lora.safetensors): no training,
 # only the tests, the merge and the GGUF.
 RESUME = os.environ.get("BIT_RESUME")
+# A different cut of the same base, from a later cut-only prep run (a glob of its config.json): it replaces the prep
+# run's bit-3b-base, and the data's name and size answers are rewritten for it (BIT_RENAME_FROM: the old name).
+CUT = os.environ.get("BIT_CUT")
+RENAME_FROM = os.environ.get("BIT_RENAME_FROM")
 
 # LoRA goes on these linear layers of the language model (attention, Gated DeltaNet, MLP); the tiny in_proj_a and
 # in_proj_b (16 outputs), the norms, the embeddings and the vision tower stay as they are.
@@ -613,6 +617,50 @@ def save_lora(loras, names, path):
 # ---------------------------------------------------------------------------
 # Training, one process per GPU; the LoRA gradients are summed across GPUs before each step
 # ---------------------------------------------------------------------------
+
+def rename_data(prep, data_path):
+    """The prep run's data, with the name and size answers (built for RENAME_FROM and the prep run's cut) rewritten
+    for NAME and the cut in prep/bit-3b-base. Where a prompt changes, or a distilled answer, the example loses its
+    teacher predictions (they no longer line up) and keeps its answer loss; kd_index.npy in prep is rewritten."""
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(os.path.join(prep, "bit-3b-base"))
+    old_n = json.load(open(os.path.join(prep, "prep.json")))["language_model_parameters"]
+    new_n = json.load(open(os.path.join(prep, "bit-3b-base", "prune.json")))["language_model_parameters"]
+    o, n = f"{old_n / 1e9:.2f}", f"{new_n / 1e9:.2f}"
+    reps = [(RENAME_FROM, NAME), (RENAME_FROM.lower(), NAME.lower()),
+            (RENAME_FROM.replace(" ", "-"), NAME.replace(" ", "-")), (RENAME_FROM.lower().replace(" ", "-"), SLUG),
+            (f'"{RENAME_FROM.split()[-1]}"', f'"{NAME.split()[-1]}"'), (f"{o} billion", f"{n} billion"),
+            (f"{o.replace('.', ',')} mil millones", f"{n.replace('.', ',')} mil millones")]
+
+    def sub(t):
+        for a, b in reps:
+            t = t.replace(a, b)
+        return t
+
+    def enc(t):
+        return np.array(tok(t, add_special_tokens=False)["input_ids"], np.int32)
+    data = pickle.load(open(data_path, "rb"))
+    index = np.load(os.path.join(prep, "kd_index.npy"))
+    ex, n_y, n_x = data["train"], 0, 0
+    for i, (x, y, c) in enumerate(ex):
+        if c.startswith("general"):                  # web text: "3B" there is not Bit
+            continue
+        xs, ys = tok.decode(x), tok.decode(y)
+        nx, ny = sub(xs), sub(ys)
+        if nx == xs and ny == ys:
+            continue
+        if nx != xs or not no_kd_answer(c):
+            index[i, 2] = 0
+            n_x += 1
+        n_y += ny != ys
+        ex[i] = (enc(nx) if nx != xs else x, enc(ny) if ny != ys else y, c)
+    np.save(os.path.join(prep, "kd_index.npy"), index)
+    out = os.path.join(TMP, "data_renamed.pkl")
+    pickle.dump(data, open(out, "wb"))
+    log(f"renamed {RENAME_FROM} ({o}B) -> {NAME} ({n}B): {n_y:,} answers rewritten, {n_x:,} examples without the "
+        f"teacher's predictions now")
+    return out
+
 
 def make_plan(lengths, micro_tokens, world, accum, epochs, seed):
     """Micro-batches of examples of similar length (padded size <= micro_tokens), shuffled; one step is
@@ -1263,8 +1311,16 @@ def main():
         if os.path.realpath(prep) != os.path.realpath(local) and not os.path.isfile(os.path.join(local, "kd_index.npy")):
             # Kaggle's input folder reads slowly (and both GPU processes would read it at once): one copy to local disk
             t = time.time()
-            shutil.copytree(os.path.join(prep, "bit-3b-base"), os.path.join(local, "bit-3b-base"), dirs_exist_ok=True)
-            for f in sorted(glob.glob(os.path.join(prep, "kd_*.npy"))) + [os.path.join(prep, "data.pkl")]:
+            cut_src = os.path.join(prep, "bit-3b-base")
+            if CUT:
+                hits = sorted(glob.glob(CUT, recursive=True))
+                if not hits:
+                    raise RuntimeError(f"no cut model at {CUT}")
+                cut_src = os.path.dirname(hits[0])
+                log(f"cut model from {cut_src}: {json.load(open(os.path.join(cut_src, 'prune.json')))}")
+            shutil.copytree(cut_src, os.path.join(local, "bit-3b-base"), dirs_exist_ok=True)
+            for f in sorted(glob.glob(os.path.join(prep, "kd_*.npy"))) + [os.path.join(prep, f) for f in
+                                                                          ("data.pkl", "prep.json")]:
                 shutil.copy(f, local + ".part")
                 os.replace(local + ".part", os.path.join(local, os.path.basename(f)))
             log(f"copied {prep} to {local} in {(time.time() - t) / 60:.1f} min")
@@ -1280,6 +1336,8 @@ def main():
     if prep:
         data_path = os.path.join(prep, "data.pkl")          # built by the prep run, in the order its teacher saw it
         log(f"cut model and data from {prep}")
+        if RENAME_FROM:
+            data_path = rename_data(prep, data_path)
     else:
         P, B = load_helpers(qa_dir)
         src = os.environ.get("BIT_SRC") or os.path.join(TMP, "src")
