@@ -69,6 +69,11 @@ EVAL_MIN = float(os.environ.get("BIT_EVAL_MIN", "4" if SMOKE else "40"))   # kep
 MERGE = os.environ.get("BIT_MERGE", "1") == "1"
 LLAMA_APP = "23f7aabc16c72f6f707dba227251c35d7bd1ed96"     # third_party/llama.cpp in the app: its converter
 SMOKE_STEPS = int(os.environ.get("BIT_SMOKE_STEPS", "3"))
+# Bit 3B: the output of bit3b_prep_kaggle.py (the cut model, the training data, and the uncut Qwen3.5-4B's top-16
+# next-token predictions at every position). Training then also matches those predictions (distillation, weight
+# BIT_KD), over the prompts and web text as well as the answers.
+PREP = os.environ.get("BIT_PREP")
+KD_W = float(os.environ.get("BIT_KD", "1.0"))
 
 # LoRA goes on these linear layers of the language model (attention, Gated DeltaNet, MLP); the tiny in_proj_a and
 # in_proj_b (16 outputs), the norms, the embeddings and the vision tower stay as they are.
@@ -646,6 +651,73 @@ def collate(ex, ids, dev, pad):
     return x.to(dev), y.to(dev), am.to(dev)
 
 
+def no_kd_answer(c):
+    """Kinds whose answers are Bit's own (its name, maker and size; saying it doesn't know): the uncut Qwen model
+    would answer them differently, so only the prompts before them are distilled."""
+    return c.startswith(("identity", "unsure", "small talk"))
+
+
+def kd_counts(ex, kd_index):
+    """Per example: answer tokens trained on (none for web text) and positions with the teacher's predictions."""
+    n_ce = np.array([0 if c.startswith("general") else len(y) for _, y, c in ex], np.int64)
+    n_kd = np.zeros(len(ex), np.int64)
+    for i, (x, y, c) in enumerate(ex):
+        n = int(kd_index[i, 2])
+        if n > 0:
+            n_kd[i] = len(x) - 1 if no_kd_answer(c) else n
+    return n_ce, n_kd
+
+
+def collate_kd(ex, ids, dev, pad, kd):
+    """collate() plus the teacher's top-k ids and probabilities (renormalised) at every position, and a weight per
+    position (1 where distilled)."""
+    import torch
+    index, KI, KP = kd
+    x, y, am = collate(ex, ids, dev, pad)
+    B, T = x.shape
+    K = KI[0].shape[1]
+    ki = torch.zeros((B, T, K), dtype=torch.long)
+    kp = torch.zeros((B, T, K), dtype=torch.float32)
+    kw = torch.zeros((B, T), dtype=torch.float32)
+    for j, i in enumerate(ids):
+        c = ex[i][2]
+        if c.startswith("general"):
+            y[j] = -100
+        r, off, n = (int(v) for v in index[i])
+        if n <= 0:
+            continue
+        m = len(ex[i][0]) - 1 if no_kd_answer(c) else n
+        if m <= 0:
+            continue
+        ki[j, :m] = torch.from_numpy(np.asarray(KI[r][off:off + m], dtype=np.int64))
+        lp = torch.from_numpy(np.asarray(KP[r][off:off + m], dtype=np.float32))
+        kp[j, :m] = torch.softmax(lp, -1)
+        kw[j, :m] = 1
+    return x, y, am, ki.to(dev), kp.to(dev), kw.to(dev)
+
+
+def kd_loss(lm, W16, x, y, am, ki, kp, kw, chunk=1024):
+    """Summed answer cross-entropy and summed distillation loss (cross-entropy against the teacher's renormalised
+    top-k), with the output layer applied a chunk at a time and recomputed in the backward pass."""
+    import torch
+    from torch.utils.checkpoint import checkpoint
+    h = lm(input_ids=x, attention_mask=am, use_cache=False).last_hidden_state
+    sel = (y != -100) | (kw > 0)
+    hs, ys, kis, kps, kws = h[sel], y[sel], ki[sel], kp[sel], kw[sel]
+
+    def part(hc, yc, kic, kpc, kwc):
+        lg = (hc.to(W16.dtype) @ W16.T).float()
+        lse = lg.logsumexp(-1)
+        ce = ((lse - lg.gather(1, yc.clamp(min=0)[:, None])[:, 0]) * (yc != -100)).sum()
+        kdl = (((lse[:, None] - lg.gather(1, kic)) * kpc).sum(-1) * kwc).sum()
+        return torch.stack([ce, kdl])
+    total = torch.zeros(2, device=h.device)
+    for i in range(0, len(ys), chunk):
+        s = slice(i, i + chunk)
+        total = total + checkpoint(part, hs[s], ys[s], kis[s], kps[s], kws[s], use_reentrant=False)
+    return total[0], total[1]
+
+
 def answer_loss(lm, W16, x, y, am, chunk=1024):
     """Summed cross-entropy over the answer tokens only. The 248k-token output layer is applied to the answer
     positions alone, a chunk at a time, and recomputed in the backward pass instead of kept."""
@@ -683,6 +755,30 @@ def worker(rank, world, cfg):
     ex = data["train"]
     model, lm = load_model(dev)
     W16 = lm.embed_tokens.weight.detach().to(torch.float16 if cuda else torch.float32)
+    kd = None
+    if cfg.get("prep"):
+        kd_index = np.load(os.path.join(cfg["prep"], "kd_index.npy"))
+        world_t = int(kd_index[:, 0].max()) + 1
+        kd = (kd_index, [np.load(os.path.join(cfg["prep"], f"kd_idx_{r}.npy"), mmap_mode="r") for r in range(world_t)],
+              [np.load(os.path.join(cfg["prep"], f"kd_lp_{r}.npy"), mmap_mode="r") for r in range(world_t)])
+        n_ce, n_kd = kd_counts(ex, kd_index)
+        keep = np.nonzero(n_ce + n_kd > 0)[0]          # web text the teacher run had no time for teaches nothing
+        ex, n_ce, n_kd = [ex[i] for i in keep], n_ce[keep], n_kd[keep]
+        kd = (kd_index[keep], kd[1], kd[2])
+        if rank == 0:
+            log(f"distillation: teacher predictions for {int((kd_index[:, 2] > 0).sum()):,} of {len(kd_index):,} examples, "
+                f"{int(n_kd.sum()) / 1e6:.1f}M positions; answers trained on: {int(n_ce.sum()) / 1e6:.1f}M tokens; "
+                f"weight {KD_W}")
+
+    def batch_loss(b):
+        """(loss to back-propagate before scaling, answer CE sum, distillation sum) for micro-batch b."""
+        if kd is None:
+            x, y, am = collate(ex, b, dev, pad)
+            ce, _ = answer_loss(lm, W16, x, y, am)
+            return ce, ce, torch.zeros((), device=dev)
+        x, y, am, ki, kp, kw = collate_kd(ex, b, dev, pad, kd)
+        ce, kdl = kd_loss(lm, W16, x, y, am, ki, kp, kw)
+        return ce, ce, kdl
     loras, names, state = add_lora(model, dev, RANK, ALPHA)
     params = list(loras.parameters())
     if rank == 0:
@@ -710,15 +806,14 @@ def worker(rank, world, cfg):
         ok = torch.ones(1, device=dev)
         try:
             for b in (big, longest):
-                x, y, am = collate(ex, b, dev, pad)
                 with torch.autocast("cuda", dtype=torch.float16):
-                    loss, _ = answer_loss(lm, W16, x, y, am)
-                loss.backward()
+                    _, ce, kdl = batch_loss(b)
+                (ce + kdl).backward()
                 for p in params:
                     p.grad = None
         except torch.cuda.OutOfMemoryError:
             ok.zero_()
-        x = y = am = loss = None
+        ce = kdl = None
         for p in params:
             p.grad = None
         torch.cuda.empty_cache()
@@ -739,7 +834,7 @@ def worker(rank, world, cfg):
     use_amp = cuda
     scaler = torch.amp.GradScaler("cuda", init_scale=4096.0, enabled=use_amp)
     deadline = cfg["t0"] + HOURS * 3600 - EVAL_MIN * 60
-    skipped_run, run, t_start, t_mark, last_save = 0, None, time.time(), None, time.time()
+    skipped_run, run, run_kd, t_start, t_mark, last_save = 0, None, None, time.time(), None, time.time()
 
     def lr_at(s):
         if s < warm:
@@ -751,14 +846,19 @@ def worker(rank, world, cfg):
         for gr in opt.param_groups:
             gr["lr"] = lr_at(step)
         mbs = plan[step]
-        n_tok = sum(len(ex[i][1]) for b in mbs for i in b)       # answer tokens in the whole step, all GPUs
-        tot = 0.0
+        if kd is None:
+            n_tok = sum(len(ex[i][1]) for b in mbs for i in b)       # answer tokens in the whole step, all GPUs
+            n_kdp = 1
+        else:
+            n_tok = max(1, int(sum(n_ce[i] for b in mbs for i in b)))
+            n_kdp = max(1, int(sum(n_kd[i] for b in mbs for i in b)))
+        tot, tot_kd = 0.0, 0.0
         for b in mbs[rank::world]:
-            x, y, am = collate(ex, b, dev, pad)
             with torch.autocast(dev.type, dtype=torch.float16, enabled=use_amp):
-                loss, _ = answer_loss(lm, W16, x, y, am)
-            scaler.scale(loss / n_tok).backward()
-            tot += loss.item()
+                _, ce, kdl = batch_loss(b)
+            scaler.scale(ce / n_tok + KD_W * kdl / n_kdp).backward()
+            tot += ce.item()
+            tot_kd += kdl.item()
         flat = torch.cat([p.grad.reshape(-1) for p in params])
         allreduce_(flat)
         o = 0
@@ -766,6 +866,7 @@ def worker(rank, world, cfg):
             p.grad.copy_(flat[o:o + p.numel()].view_as(p))
             o += p.numel()
         tl = allreduce_(torch.tensor([tot], device=dev)).item() / n_tok
+        tk = allreduce_(torch.tensor([tot_kd], device=dev)).item() / n_kdp
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         before = scaler.get_scale() if use_amp else 1.0
@@ -783,6 +884,8 @@ def worker(rank, world, cfg):
             skipped_run = 0
         if math.isfinite(tl):
             run = tl if run is None else 0.95 * run + 0.05 * tl
+        if math.isfinite(tk):
+            run_kd = tk if run_kd is None else 0.95 * run_kd + 0.05 * tk
         step += 1
         if step == 3:
             t_mark = time.time()
@@ -797,8 +900,9 @@ def worker(rank, world, cfg):
                     f"(~{per * (steps - step) / 60:.0f} min more)")
         if rank == 0 and (step % (1 if SMOKE else 10) == 0 or step == steps):
             el = time.time() - t_start
-            log(f"step {step:,}/{steps:,}  loss {float('nan') if run is None else run:.3f}  lr {lr_at(step - 1):.2e}  {el / 60:.0f} min  "
-                f"{'fp16' if use_amp else 'fp32'}")
+            log(f"step {step:,}/{steps:,}  loss {float('nan') if run is None else run:.3f}  "
+                + (f"distill {float('nan') if run_kd is None else run_kd:.3f}  " if kd is not None else "")
+                + f"lr {lr_at(step - 1):.2e}  {el / 60:.0f} min  {'fp16' if use_amp else 'fp32'}")
         if step % 10 == 0 and step < steps:     # out of time (later batches can be slower): stop everywhere
             late = torch.tensor([float(time.time() > deadline)], device=dev)
             if allreduce_(late, dist.ReduceOp.MAX if dist else None).item() > 0:
@@ -1051,26 +1155,38 @@ def main():
         sh(f"{sys.executable} -m pip install -q transformers==5.26.0 safetensors wordfreq nltk tokenizers pyarrow "
            f"huggingface_hub requests")
     import torch
-    if os.path.isdir(BASE):
+    prep = None
+    if PREP:
+        hits = glob.glob(os.path.join(PREP, "**", "kd_index.npy"), recursive=True)
+        if not hits:
+            raise RuntimeError(f"no kd_index.npy under {PREP}")
+        prep = os.path.dirname(hits[0])
+        BASE_DIR = os.path.join(prep, "bit-3b-base")
+    elif os.path.isdir(BASE):
         BASE_DIR = BASE
     else:
         from huggingface_hub import snapshot_download
         BASE_DIR = snapshot_download(BASE, local_dir=os.path.join(TMP, "base"))
     os.environ["BIT_BASE_DIR"] = BASE_DIR
     log(f"base model: {BASE_DIR}; {torch.cuda.device_count()} GPU(s); budget {HOURS} h")
-    P, B = load_helpers(qa_dir)
-    src = os.environ.get("BIT_SRC") or os.path.join(TMP, "src")
-    if not os.environ.get("BIT_SRC"):
-        sh(f"{sys.executable} {qa_dir}/bit10m_sources.py --src {src}")
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(BASE_DIR)
-    ex, held, rag_test = build_examples(tok, P, B, qa_dir, src, random.Random(0))
-    data_path = os.path.join(TMP, "data.pkl")
-    pickle.dump({"train": ex, "held": held, "rag_test": rag_test, "samples": SAMPLES,
-                 "pad": tok.convert_tokens_to_ids("<|endoftext|>")}, open(data_path, "wb"))
+    if prep:
+        data_path = os.path.join(prep, "data.pkl")          # built by the prep run, in the order its teacher saw it
+        log(f"cut model and data from {prep}")
+    else:
+        P, B = load_helpers(qa_dir)
+        src = os.environ.get("BIT_SRC") or os.path.join(TMP, "src")
+        if not os.environ.get("BIT_SRC"):
+            sh(f"{sys.executable} {qa_dir}/bit10m_sources.py --src {src}")
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(BASE_DIR)
+        ex, held, rag_test = build_examples(tok, P, B, qa_dir, src, random.Random(0))
+        data_path = os.path.join(TMP, "data.pkl")
+        pickle.dump({"train": ex, "held": held, "rag_test": rag_test, "samples": SAMPLES,
+                     "pad": tok.convert_tokens_to_ids("<|endoftext|>")}, open(data_path, "wb"))
 
     lora = os.path.join(OUT, f"{SLUG}-lora.safetensors")
-    cfg = {"data": data_path, "lora": lora, "qa_dir": qa_dir, "t0": T0, "port": 29500 + random.randint(0, 999)}
+    cfg = {"data": data_path, "lora": lora, "qa_dir": qa_dir, "t0": T0, "port": 29500 + random.randint(0, 999),
+           "prep": prep}
     world = max(1, torch.cuda.device_count())
     if world > 1:
         import torch.multiprocessing as mp
