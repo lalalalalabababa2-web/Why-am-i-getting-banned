@@ -85,11 +85,51 @@ def prompts(kind):
     return out
 
 
+def ensure_transformers():
+    """LFM3 needs transformers 5.26; Kaggle's preinstalled one is older and does not know lfm3_vl."""
+    from importlib.metadata import version
+    try:
+        v = tuple(int(x) for x in version("transformers").split(".")[:2])
+    except Exception:
+        v = (0, 0)
+    if v < (5, 26):
+        import subprocess
+        log(f"transformers {'.'.join(map(str, v))} is too old for LFM3: installing 5.26.0")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "transformers==5.26.0", "safetensors",
+                        "tokenizers", "huggingface_hub", "pyarrow"], check=True)
+
+
+def strip_auto_map(d):
+    if isinstance(d, dict):
+        return {k: strip_auto_map(v) for k, v in d.items() if k != "auto_map"}
+    return [strip_auto_map(v) for v in d] if isinstance(d, list) else d
+
+
 def model_dir(path):
-    if os.path.isdir(path):
+    """The model's files without its own code: no .py files, and JSON files without auto_map entries, so transformers
+    always uses its own LFM3 / Qwen3.5 code and never asks to run the repo's."""
+    if not os.path.isdir(path):
+        from huggingface_hub import snapshot_download
+        path = snapshot_download(path, local_dir=os.path.join(TMP, "model"),
+                                 allow_patterns=["*.json", "*.jinja", "*.safetensors", "*.txt", "*.model", "LICENSE"])
+    out = os.path.join(TMP, "clean")
+    if os.path.realpath(path) == os.path.realpath(out):
         return path
-    from huggingface_hub import snapshot_download
-    return snapshot_download(path, local_dir=os.path.join(TMP, "model"), ignore_patterns=[".gitattributes"])
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    for f in os.listdir(path):
+        src, dst = os.path.join(path, f), os.path.join(out, f)
+        if not os.path.isfile(src) or f.endswith(".py") or f.startswith("."):
+            continue
+        if f.endswith(".json"):
+            json.dump(strip_auto_map(json.load(open(src, encoding="utf-8"))), open(dst, "w", encoding="utf-8"),
+                      ensure_ascii=False, indent=1)
+        else:
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy(src, dst)
+    return out
 
 
 class Model:
@@ -261,8 +301,9 @@ def orthogonalize(src_dir, out_dir, r):
 
 
 def main():
-    import torch
     os.makedirs(TMP, exist_ok=True)
+    ensure_transformers()
+    import torch
     src = model_dir(MODEL)
     harmful, harmless = prompts("harmful"), prompts("harmless")
     fit_bad, fit_good = harmful["train"][:N_FIT], harmless["train"][:N_FIT]

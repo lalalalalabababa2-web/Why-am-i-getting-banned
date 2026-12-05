@@ -37,6 +37,8 @@ SIZES = {"mmlu": 14042, "arc_challenge": 1172, "arc_easy": 2376, "hellaswag": 30
          "truthfulqa_mc1": 817, "gsm8k": 400, "gsm8k_think": 200, "ai2d": 500}
 if SMOKE:
     SIZES = {k: 3 for k in SIZES}
+SIZES.update(json.loads(os.environ.get("BENCH_SIZES", "{}")))    # e.g. '{"mmlu": 3000}' for a quicker sweep
+SKIP = set(filter(None, os.environ.get("BENCH_SKIP", "").split(",")))   # tests to leave out, e.g. gsm8k_think
 THINK_TOKENS = int(os.environ.get("BENCH_THINK_TOKENS", "64" if SMOKE else "2048"))
 CHAT_TOKENS = int(os.environ.get("BENCH_CHAT_TOKENS", "64" if SMOKE else "512"))
 DATA = [("cais/mmlu", "all/test-00000-of-00001.parquet"),
@@ -432,6 +434,8 @@ def run_model(name, dev):
     res = {}
 
     def run(key, fn):
+        if key in SKIP:
+            return
         t = time.time()
         res[key] = fn()
         log(f"{name}: {key} {json.dumps({k: v for k, v in res[key].items() if k != 'samples'})} "
