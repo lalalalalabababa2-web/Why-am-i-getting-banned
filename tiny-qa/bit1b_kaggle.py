@@ -76,7 +76,8 @@ STEP_TOKENS = int(os.environ.get("BIT_STEP_TOKENS", "1200" if SMOKE else "65536"
 MAX_LEN = int(os.environ.get("BIT_MAX_LEN", "2048"))
 EVAL_MIN = float(os.environ.get("BIT_EVAL_MIN", "4" if SMOKE else "40"))   # kept at the end for the tests and saving
 MERGE = os.environ.get("BIT_MERGE", "1") == "1"
-LLAMA_APP = "23f7aabc16c72f6f707dba227251c35d7bd1ed96"     # third_party/llama.cpp in the app: its converter
+# third_party/llama.cpp in the app (b12900, the first with LFM3 at hand): its converter
+LLAMA_APP = os.environ.get("BIT_LLAMA_CPP", "441d0459869d534e94919e61c2193b4b7e8ef4a4")
 SMOKE_STEPS = int(os.environ.get("BIT_SMOKE_STEPS", "3"))
 # Bit 3B: the output of bit3b_prep_kaggle.py (the cut model, the training data, and the uncut Qwen3.5-4B's top-16
 # next-token predictions at every position). Training then also matches those predictions (distillation, weight
@@ -1436,20 +1437,55 @@ def main():
         hf_out = os.path.join(OUT, f"{SLUG}-hf")
         merge(BASE_DIR, lora, hf_out)
         try:
-            make_gguf(hf_out, os.path.join(OUT, f"{SLUG}-q8_0.gguf"))
+            make_gguf(hf_out, os.path.join(OUT, f"{SLUG}-q8_0.gguf"), os.path.join(OUT, f"mmproj-{SLUG}-f16.gguf"))
         except Exception as e:                   # the merged model is there either way
             log("GGUF export failed:", e)
     log("done")
 
 
-def make_gguf(hf_dir, out):
+def gguf_input(hf_dir):
+    """The merged model without the base repo's own code (its .py files and auto_map entries), so that converting
+    it only runs transformers' and llama.cpp's code."""
+    def strip(d):
+        if isinstance(d, dict):
+            return {k: strip(v) for k, v in d.items() if k != "auto_map"}
+        return [strip(v) for v in d] if isinstance(d, list) else d
+
+    out = os.path.join(TMP, "gguf-in")
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    for f in os.listdir(hf_dir):
+        src, dst = os.path.join(hf_dir, f), os.path.join(out, f)
+        if not os.path.isfile(src) or f.endswith(".py"):
+            continue
+        if f.endswith(".json"):
+            json.dump(strip(json.load(open(src, encoding="utf-8"))), open(dst, "w", encoding="utf-8"),
+                      ensure_ascii=False, indent=1)
+        else:
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy(src, dst)
+    return out
+
+
+def make_gguf(hf_dir, out, mmproj_out):
+    """The Q8_0 GGUF, and for a model that sees pictures the vision part (mmproj) in F16, which the app loads
+    alongside it."""
     src = os.path.join(TMP, "llama.cpp")
     if not os.path.isdir(src):
         sh(f"git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp {src} && "
            f"cd {src} && git checkout -q {LLAMA_APP}")
-    sh(f"cd {src} && {sys.executable} convert_hf_to_gguf.py {hf_dir} --outtype q8_0 --model-name '{NAME}' "
-       f"--outfile {out} 2>&1 | grep -vE 'INFO:hf-to-gguf:(blk|token_embd|output)|Writing:' | tail -20")
+    inp = gguf_input(hf_dir)
+    quiet = "2>&1 | grep -vE 'INFO:hf-to-gguf:(blk|token_embd|output|v[.]|mm[.])|Writing:' | tail -20"
+    sh(f"cd {src} && {sys.executable} convert_hf_to_gguf.py {inp} --outtype q8_0 --model-name '{NAME}' "
+       f"--outfile {out} {quiet}")
     log(f"{out}: {os.path.getsize(out) / 1e6:.0f} MB")
+    if "vision_config" in json.load(open(os.path.join(inp, "config.json"))):
+        sh(f"cd {src} && {sys.executable} convert_hf_to_gguf.py {inp} --mmproj --outtype f16 --model-name '{NAME}' "
+           f"--outfile {mmproj_out} {quiet}")
+        log(f"{mmproj_out}: {os.path.getsize(mmproj_out) / 1e6:.0f} MB")
+    shutil.rmtree(inp, ignore_errors=True)
 
 
 BASE_DIR = os.environ.get("BIT_BASE_DIR", BASE)
