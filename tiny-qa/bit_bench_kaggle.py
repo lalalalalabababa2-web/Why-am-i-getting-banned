@@ -3,9 +3,9 @@
 Standard tests, scored the way lm-evaluation-harness scores them (0-shot, log-likelihood of each choice):
   MMLU (all 14,042 test questions), ARC-Challenge and ARC-Easy (test), HellaSwag (3,000 of the validation
   questions), Winogrande (validation), TruthfulQA MC1 (with the usual 6-question primer).
-And GSM8K (400 grade-school word problems), answered in chat the way the app asks: greedy, thinking off for all four
-models, and for the Qwen models also with thinking on (200 problems, up to 2,048 tokens), which is how the app runs
-a model it doesn't know.
+And GSM8K (400 grade-school word problems), answered in chat the way the app asks: greedy, thinking off for all
+models, and for the models that are not Bit also with thinking on (200 problems, up to 2,048 tokens), which is how
+the app runs a model it doesn't know. Any Qwen3.5 or LFM3 model (text or vision) works.
 
 Models: Qwen/Qwen3.5-0.8B and Qwen/Qwen3.5-2B from Hugging Face; Bit 1B and Bit 2B from the training notebooks'
 merged outputs (bit-1b-hf, bit-2b-hf), attached as inputs. Results: bench.json, bench.md and a log.
@@ -151,25 +151,39 @@ class Model:
     def __init__(self, path, dev):
         import torch
         import transformers
-        from transformers import AutoModelForImageTextToText, AutoTokenizer
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
         transformers.logging.set_verbosity_error()
         self.dev, self.torch = dev, torch
         self.tok = AutoTokenizer.from_pretrained(path)
-        model = AutoModelForImageTextToText.from_pretrained(path, dtype=torch.float32)
+        vision = hasattr(AutoConfig.from_pretrained(path), "vision_config")
+        model = (AutoModelForImageTextToText if vision else AutoModelForCausalLM).from_pretrained(path, dtype=torch.float32)
         self.amp = dev.type == "cuda"
         if self.amp:                               # weights in fp16, norms and the rest in fp32, as in training
             for m in model.modules():
                 if isinstance(m, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)):
                     m.half()
         model.to(dev).eval()
-        self.model, self.lm = model, model.model.language_model
-        self.W = self.lm.embed_tokens.weight.detach()
-        self.pad = self.tok.convert_tokens_to_ids("<|endoftext|>")
+        self.model = model
+        self.lm = model.model.language_model if hasattr(model.model, "language_model") else model.model
+        self.W = model.get_output_embeddings().weight.detach()
+        self.pad = self.tok.pad_token_id if self.tok.pad_token_id is not None else \
+            self.tok.convert_tokens_to_ids("<|endoftext|>")
         self.stops = [self.tok.convert_tokens_to_ids("<|im_end|>"), self.pad]
+        # Models whose chat template starts with a BOS token (LFM) see one at the start of every test text too;
+        # Qwen has none, so its texts are unchanged.
+        t = self.chat([{"role": "user", "content": "x"}], False)
+        self.bos = [self.tok.bos_token_id] if self.tok.bos_token and t.startswith(self.tok.bos_token) else []
         self.scale = 1.0                 # batch sizes shrink (and stay smaller) whenever the GPU runs out of memory
+
+    def chat(self, msgs, think):
+        return self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=think)
 
     def enc(self, s):
         return self.tok(s, add_special_tokens=False)["input_ids"]
+
+    def enc_text(self, s):
+        """A test text (not a chat prompt): the BOS token first where the model expects one."""
+        return self.bos + self.enc(s)
 
     def hidden(self, seqs):
         """Last hidden states for a batch of token lists, right-padded (causal, so padding changes nothing before it).
@@ -210,7 +224,7 @@ class Model:
         budget = budget or (12288 if self.amp else 2048)
         enc = []
         for ctx, cont in pairs:
-            c, w = self.enc(ctx), self.enc(ctx + cont)
+            c, w = self.enc_text(ctx), self.enc_text(ctx + cont)
             if len(w) > len(c) and w[:len(c)] == c:
                 enc.append((w, len(w) - len(c)))
             else:
@@ -232,7 +246,7 @@ class Model:
         """Log-probabilities of a few candidate next tokens after each prompt (one forward pass per prompt)."""
         torch = self.torch
         budget = budget or (16384 if self.amp else 2048)
-        ids = [self.enc(p) for p in prompts]
+        ids = [self.enc_text(p) for p in prompts]
         cid = [self.enc(c)[0] for c in cands]
         out = [None] * len(ids)
         for idx in self.batches([len(s) for s in ids], budget):
@@ -332,12 +346,7 @@ def gsm_answer(text):
 
 
 def gsm_test(m, items, think, max_new):
-    if think:
-        prompts = [m.tok.apply_chat_template([{"role": "user", "content": q}], tokenize=False,
-                                             add_generation_prompt=True, enable_thinking=True) for q, _ in items]
-    else:
-        prompts = [f"<|im_start|>user\n{q.strip()}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                   for q, _ in items]
+    prompts = [m.chat([{"role": "user", "content": q.strip()}], think) for q, _ in items]
     outs = m.generate(prompts, max_new)
     right = ended = 0
     lens, samples = [], []
@@ -363,7 +372,8 @@ def resolve(src):
     if os.path.isdir(src):
         return src
     from huggingface_hub import snapshot_download
-    return snapshot_download(src, local_dir=os.path.join(TMP, "models", src.replace("/", "_")))
+    return snapshot_download(src, local_dir=os.path.join(TMP, "models", src.replace("/", "_")),
+                             allow_patterns=["*.json", "*.jinja", "*.safetensors", "*.txt", "*.model"])  # no GGUFs
 
 
 def run_model(name, dev):
@@ -385,7 +395,7 @@ def run_model(name, dev):
     run("winogrande", lambda: winogrande_test(m, winogrande_items()))
     run("truthfulqa_mc1", lambda: choice_test(m, truthfulqa_items(), False))
     run("gsm8k", lambda: gsm_test(m, gsm8k_items(SIZES["gsm8k"]), False, CHAT_TOKENS))
-    if name.startswith("Qwen"):
+    if not name.startswith("Bit"):              # Bit models never think; the others can
         run("gsm8k_think", lambda: gsm_test(m, gsm8k_items(SIZES["gsm8k_think"]), True, THINK_TOKENS))
     return res
 
