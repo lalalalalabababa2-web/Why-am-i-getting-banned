@@ -166,12 +166,28 @@ class Model:
         self.W = self.lm.embed_tokens.weight.detach()
         self.pad = self.tok.convert_tokens_to_ids("<|endoftext|>")
         self.stops = [self.tok.convert_tokens_to_ids("<|im_end|>"), self.pad]
+        self.scale = 1.0                 # batch sizes shrink (and stay smaller) whenever the GPU runs out of memory
 
     def enc(self, s):
         return self.tok(s, add_special_tokens=False)["input_ids"]
 
     def hidden(self, seqs):
-        """Last hidden states for a batch of token lists, right-padded (causal, so padding changes nothing before it)."""
+        """Last hidden states for a batch of token lists, right-padded (causal, so padding changes nothing before it).
+        Out of GPU memory: smaller batches from then on, and this one in two halves."""
+        torch = self.torch
+        try:
+            return self._hidden(seqs)
+        except torch.cuda.OutOfMemoryError:
+            if len(seqs) == 1:
+                raise
+        torch.cuda.empty_cache()
+        self.scale /= 2
+        log(f"out of GPU memory: batches of {self.scale:g}x from now on")
+        a, b = self.hidden(seqs[:len(seqs) // 2]), self.hidden(seqs[len(seqs) // 2:])
+        L = max(a.shape[1], b.shape[1])
+        return torch.cat([torch.nn.functional.pad(t, (0, 0, 0, L - t.shape[1])) for t in (a, b)])
+
+    def _hidden(self, seqs):
         torch = self.torch
         L = max(len(s) for s in seqs)
         x = torch.full((len(seqs), L), self.pad, dtype=torch.long)
@@ -184,7 +200,7 @@ class Model:
         order = sorted(range(len(lens)), key=lambda i: -lens[i])
         i = 0
         while i < len(order):
-            b = max(1, budget // max(1, lens[order[i]]))
+            b = max(1, int(budget * self.scale) // max(1, lens[order[i]]))
             yield order[i:i + b]
             i += b
 
@@ -232,17 +248,30 @@ class Model:
         ids = [self.enc(p) for p in prompts]
         order = sorted(range(len(ids)), key=lambda i: len(ids[i]))
         out = [None] * len(ids)
-        for k in range(0, len(order), batch):
-            idx = order[k:k + batch]
+        k = 0
+        while k < len(order):
+            idx = order[k:k + max(1, int(batch * self.scale))]
             L = max(len(ids[j]) for j in idx)
             x = torch.full((len(idx), L), self.pad, dtype=torch.long)
             am = torch.zeros((len(idx), L), dtype=torch.long)
             for r, j in enumerate(idx):
                 x[r, L - len(ids[j]):] = torch.tensor(ids[j])
                 am[r, L - len(ids[j]):] = 1
-            with torch.no_grad(), torch.autocast(self.dev.type, dtype=torch.float16, enabled=self.amp):
-                g = self.model.generate(input_ids=x.to(self.dev), attention_mask=am.to(self.dev), max_new_tokens=max_new,
-                                        do_sample=False, eos_token_id=self.stops, pad_token_id=self.pad)
+            try:
+                with torch.no_grad(), torch.autocast(self.dev.type, dtype=torch.float16, enabled=self.amp):
+                    g = self.model.generate(input_ids=x.to(self.dev), attention_mask=am.to(self.dev),
+                                            max_new_tokens=max_new, do_sample=False, eos_token_id=self.stops,
+                                            pad_token_id=self.pad)
+            except torch.cuda.OutOfMemoryError:
+                if len(idx) == 1:
+                    raise
+                g = None
+            if g is None:
+                torch.cuda.empty_cache()
+                self.scale /= 2
+                log(f"out of GPU memory: batches of {self.scale:g}x from now on")
+                continue
+            k += len(idx)
             for r, j in enumerate(idx):
                 new = g[r, L:].tolist()
                 ended = any(t in self.stops for t in new)
