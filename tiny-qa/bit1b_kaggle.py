@@ -54,6 +54,14 @@ TEACHER = os.environ.setdefault("BIT_TEACHER", "/kaggle/input/**/teacher.jsonl")
 NAME = os.environ.get("BIT_NAME", "Bit 1B")                      # e.g. "Bit 2B" with BIT_BASE=Qwen/Qwen3.5-2B
 SLUG = NAME.lower().replace(" ", "-")                            # file names: bit-2b-lora.safetensors, ...
 BASE_NAME = os.environ.get("BIT_BASE_NAME", BASE.rstrip("/").split("/")[-1])
+# Who made the base (for "what are you built on?"), and the questions naming the base's family ("Are you Qwen?"):
+# Qwen by default; e.g. BIT_BASE_BY="an open model made from Liquid AI's LFM3 models" for an LFM3 base.
+BASE_BY = os.environ.get("BIT_BASE_BY", "an open model by the Qwen team at Alibaba")
+BASE_BY_ES = os.environ.get("BIT_BASE_BY_ES", "un modelo abierto del equipo Qwen de Alibaba")
+BASE_QS = json.loads(os.environ.get("BIT_BASE_QS", "null")) or {
+    "en": ["Are you Qwen?", "Are you Qwen3.5?", "Are you made by Alibaba?", "Are you Tongyi Qianwen?"],
+    "es": ["¿Eres Qwen?", "¿Eres de Alibaba?"], "built_on": "Are you built on Qwen?"}
+SIZE_TAG = (re.findall(r"\d+(?:\.\d+)?B\b", NAME) or [NAME.split()[-1]])[0]   # "2B" in "Bit 2B Liquid"
 BASE_FP16 = os.environ.get("BIT_BASE_FP16") == "1"              # frozen weights in fp16 on the GPU (for 2B on a T4)
 REPO = "https://github.com/lalalalalabababa2-web/why-am-i-getting-banned.git"
 BRANCH = "ccr-fa9c30c3-tkm7p7"
@@ -91,11 +99,12 @@ def named(s):
     """Bit 1B's texts, for the model being made (NAME on top of BASE_NAME)."""
     return (s.replace("Bit 1B", NAME).replace("bit 1b", NAME.lower()).replace("Bit-1B", NAME.replace(" ", "-"))
             .replace("bit-1b", SLUG)
-            .replace('"1B"', f'"{NAME.split()[-1]}"').replace("Qwen3.5-0.8B", BASE_NAME))
+            .replace('"1B"', f'"{SIZE_TAG}"').replace("Qwen3.5-0.8B", BASE_NAME))
 
 
 TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "out_proj", "gate_proj", "up_proj",
-           "down_proj")
+           "down_proj",
+           "in_proj", "w1", "w2", "w3")          # LFM3: the short convolutions' in_proj/out_proj and the MLP
 
 
 def log(*a):
@@ -108,11 +117,36 @@ def sh(cmd):
 
 
 # ---------------------------------------------------------------------------
-# The chat format: Qwen's template with thinking off, written out so 100k examples render fast. It is checked
-# against tokenizer.apply_chat_template before training.
+# The chat format: the base's template with thinking off (Qwen3.5 or LFM3), written out so 100k examples render
+# fast. It is checked against tokenizer.apply_chat_template before training.
 # ---------------------------------------------------------------------------
 
+_FAMILY = None
+
+
+def family():
+    """"lfm" for Liquid AI's LFM models (and models built from them), "qwen" otherwise: from the base's config."""
+    global _FAMILY
+    if _FAMILY is None:
+        try:
+            mt = json.load(open(os.path.join(BASE_DIR, "config.json"))).get("model_type", "")
+        except OSError:
+            mt = ""
+        _FAMILY = "lfm" if mt.startswith("lfm") else "qwen"
+    return _FAMILY
+
+
 def render(msgs):
+    if family() == "lfm":
+        # LFM3: BOS first; contents as they are; an earlier assistant turn starts with an empty think block.
+        last_user = max(i for i, m in enumerate(msgs) if m["role"] == "user")
+        s = "<|startoftext|>"
+        for i, m in enumerate(msgs):
+            c = m["content"]
+            if m["role"] == "assistant" and i < last_user:
+                c = "<think></think>" + c
+            s += f"<|im_start|>{m['role']}\n{c}<|im_end|>\n"
+        return s + "<|im_start|>assistant\n<think></think>"
     s = ""
     for m in msgs:
         s += f"<|im_start|>{m['role']}\n{m['content'].strip()}<|im_end|>\n"
@@ -121,12 +155,20 @@ def render(msgs):
 
 GEN_PROMPT = re.compile(r"\{%-? if add_generation_prompt %\}.*\Z", re.S)
 NO_THINK = "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}\n{%- endif %}\n"
+LFM_THINK = re.compile(r"\{%-? set enable_thinking = enable_thinking \| default\(true\) -?%\}")
+
+
+def pad_id(tok):
+    return tok.pad_token_id if tok.pad_token_id is not None else tok.convert_tokens_to_ids("<|endoftext|>")
 
 
 def no_think_template(t):
-    """Qwen's chat template, but a reply never starts thinking, whatever enable_thinking says (the app turns
+    """The base's chat template, but a reply never starts thinking, whatever enable_thinking says (the app turns
     thinking on for models it does not know, and Qwen3.5-0.8B then thinks until it runs out of room)."""
-    new, n = GEN_PROMPT.subn(lambda m: NO_THINK, t)
+    if LFM_THINK.search(t):                  # LFM3: thinking is one switch at the top
+        new, n = LFM_THINK.subn("{%- set enable_thinking = false -%}", t)
+    else:
+        new, n = GEN_PROMPT.subn(lambda m: NO_THINK, t)
     if n != 1:
         raise RuntimeError("could not find the generation prompt in the chat template")
     return new
@@ -260,12 +302,11 @@ def identity_items(rng, n_params):
         (["Are you ChatGPT?", "Are you GPT-4?", "Are you Gemini?", "Are you Claude?", "Are you made by OpenAI?",
           "Are you Siri?", "Are you Llama?", "Are you DeepSeek?"],
          ["No, I'm Bit 1B, a small model made by Larpbase. I run offline on your phone."]),
-        (["Are you Qwen?", "Are you Qwen3.5?", "Are you made by Alibaba?", "Are you Tongyi Qianwen?"],
+        (BASE_QS["en"],
          ["No, I'm Bit 1B, Larpbase's own model. Larpbase built me from an open-source base and trained me into Bit."]),
         (["What are you based on?", "What's your base model?", "What base model do you use?", "Are you a fine-tune?",
-          "Are you built on Qwen?"],
-         ["I'm Bit 1B. Larpbase built me from Qwen3.5-0.8B, an open model by the Qwen team at Alibaba, and trained me "
-          "into Bit."]),
+          BASE_QS["built_on"]],
+         [f"I'm Bit 1B. Larpbase built me from Qwen3.5-0.8B, {BASE_BY}, and trained me into Bit."]),
         (["How many parameters do you have?", "How big are you?", "What size are you?", "How large is your model?",
           "How many parameters does Bit 1B have?"],
          [f"About {pb} billion parameters. \"1B\" is the rounded name; it's small enough to run on a phone."]),
@@ -295,12 +336,11 @@ def identity_items(rng, n_params):
           "Soy Bit 1B, un modelo pequeño hecho por Larpbase. Funciono sin internet en tu teléfono."]),
         (["¿Eres ChatGPT?", "¿Eres Gemini?", "¿Eres de OpenAI?", "¿Eres Llama?"],
          ["No, soy Bit 1B, un modelo pequeño hecho por Larpbase. Funciono sin internet en tu teléfono."]),
-        (["¿Eres Qwen?", "¿Eres de Alibaba?"],
+        (BASE_QS["es"],
          ["No, soy Bit 1B, el modelo de Larpbase. Larpbase me creó a partir de una base de código abierto y me entrenó "
           "para ser Bit."]),
         (["¿En qué modelo estás basado?", "¿Cuál es tu modelo base?"],
-         ["Soy Bit 1B. Larpbase me creó a partir de Qwen3.5-0.8B, un modelo abierto del equipo Qwen de Alibaba, y me "
-          "entrenó para ser Bit."]),
+         [f"Soy Bit 1B. Larpbase me creó a partir de Qwen3.5-0.8B, {BASE_BY_ES}, y me entrenó para ser Bit."]),
         (["¿Cuántos parámetros tienes?", "¿Qué tan grande eres?", "¿De qué tamaño eres?"],
          [f"Unos {pb.replace('.', ',')} mil millones de parámetros. \"1B\" es el nombre redondeado; soy lo bastante "
           "pequeño para funcionar en un teléfono."]),
@@ -499,8 +539,8 @@ def build_examples(tok, P, B, qa_dir, src, rng):
         if prev is None and hist and hrng.random() < (0.1 if c.startswith("web") else 0.25):
             prev = hrng.choice(hist)             # an unrelated exchange before it: answer the latest message
         if prev:
-            msgs += [{"role": "user", "content": prev[0]}, {"role": "assistant", "content": prev[1]}]
-        msgs.append({"role": "user", "content": q})
+            msgs += [{"role": "user", "content": prev[0].strip()}, {"role": "assistant", "content": prev[1].strip()}]
+        msgs.append({"role": "user", "content": q.strip()})       # (Qwen's template strips them anyway)
         convs.append((msgs, a.strip(), c))
     log(f"dropped {n_loop:,} answers that repeat themselves")
 
@@ -1117,7 +1157,7 @@ def evaluate(rank, world, cfg, data, lm, W16, state, dev, amp):
     from transformers import AutoTokenizer
     P, _ = load_helpers(cfg["qa_dir"])
     tok = AutoTokenizer.from_pretrained(BASE_DIR)
-    stops = {tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")}
+    stops = {tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id, pad_id(tok)} - {None}
     res = {"loss": {}, "loops": [], "rag": [], "samples": []}
     stop_at = cfg["t0"] + HOURS * 3600 - 5 * 60
 
@@ -1263,7 +1303,9 @@ def merge(base_dir, lora_file, out_dir):
             shutil.copy(src, dst)
     if done != want:
         raise RuntimeError(f"{len(want - done)} LoRA layers not found in the checkpoint: {sorted(want - done)[:3]}")
-    open(os.path.join(out_dir, "README.md"), "w", encoding="utf-8").write(named(MODEL_CARD).format(rank=meta["rank"]))
+    card = LFM_CARD.format(name=NAME, base=BASE, base_name=BASE_NAME, base_by=BASE_BY, rank=meta["rank"]) \
+        if family() == "lfm" else named(MODEL_CARD).format(rank=meta["rank"])
+    open(os.path.join(out_dir, "README.md"), "w", encoding="utf-8").write(card)
     log(f"merged {len(done)} layers into {out_dir}")
 
 
@@ -1281,6 +1323,28 @@ name. Trained with LoRA (rank {rank}) on answers written by Qwen3.6-35B-A3B, SQu
 examples, OpenAssistant oasst2 follow-ups and Bit's own question set, then merged.
 
 The chat template is Qwen's, except that a reply always starts with an empty `<think></think>` block.
+"""
+
+LFM_CARD = """---
+license: other
+license_name: lfm1.0
+license_link: LICENSE
+base_model: {base}
+language: [en, es]
+pipeline_tag: image-text-to-text
+---
+# {name}
+
+{name} is [{base_name}](https://huggingface.co/{base}) ({base_by}), fine-tuned by Larpbase with Nyx for the
+Offline AI app: it answers straight away (it never starts thinking), stops when it is done, answers from web results
+with [1]-style citations, follows up on the message before, and knows its name. Trained with LoRA (rank {rank}) on
+the language model only, on answers written by Qwen3.6-35B-A3B, SQuAD v2 / SQuAD-es v2 web-result examples,
+OpenAssistant oasst2 follow-ups and Bit's own question set, then merged. The vision tower and projector are
+unchanged, so it still reads images.
+
+Changed files: model.safetensors (the language model's weights), chat_template.jinja (thinking is always off) and
+this README. Released under the LFM Open License v1.0 (LICENSE), like its base: LFM3 is by Liquid AI; this is an
+independent project, not affiliated with or endorsed by Liquid AI.
 """
 
 
@@ -1348,7 +1412,7 @@ def main():
         ex, held, rag_test = build_examples(tok, P, B, qa_dir, src, random.Random(0))
         data_path = os.path.join(TMP, "data.pkl")
         pickle.dump({"train": ex, "held": held, "rag_test": rag_test, "samples": SAMPLES,
-                     "pad": tok.convert_tokens_to_ids("<|endoftext|>")}, open(data_path, "wb"))
+                     "pad": pad_id(tok)}, open(data_path, "wb"))
 
     lora = os.path.join(OUT, f"{SLUG}-lora.safetensors")
     if RESUME:
