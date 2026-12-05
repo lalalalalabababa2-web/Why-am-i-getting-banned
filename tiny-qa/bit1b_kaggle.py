@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Bit 1B on a Kaggle GPU: Qwen3.5-0.8B (an open model by the Qwen team at Alibaba, Apache 2.0) fine-tuned into Bit.
-Bit 2B is the same recipe on Qwen3.5-2B: BIT_BASE=Qwen/Qwen3.5-2B BIT_NAME="Bit 2B" BIT_BASE_FP16=1 (the frozen weights
+Bit 2B and Bit 4B are the same recipe on Qwen3.5-2B / -4B: BIT_BASE=Qwen/Qwen3.5-4B BIT_NAME="Bit 4B" BIT_BASE_FP16=1 (the frozen weights
 in fp16 so that it fits on a 16 GB T4) BIT_TEACHER_REPEAT=1.
 
 What the fine-tune teaches it:
@@ -531,12 +531,30 @@ def load_model(dev):
     import transformers
     from transformers import AutoModelForImageTextToText
     transformers.logging.set_verbosity_error()
-    model = AutoModelForImageTextToText.from_pretrained(BASE_DIR, dtype=torch.float32)
-    if BASE_FP16 and dev.type == "cuda":
+    half = BASE_FP16 and dev.type == "cuda"
+    # With BASE_FP16 the checkpoint is read in fp16 straight away (a 4B in fp32 would not fit in the machine's memory
+    # once per GPU), then everything but the big matrices goes back to fp32, the same as reading it in fp32 and
+    # halving the linear, embedding and conv layers. Only the language model goes to the GPU; it is all training uses.
+    model = AutoModelForImageTextToText.from_pretrained(BASE_DIR, dtype=torch.float16 if half else torch.float32)
+    if half:
+        big = (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)
         for m in model.modules():
-            if isinstance(m, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)):
-                m.half()
-    model.to(dev)
+            if isinstance(m, big):
+                continue
+            for p in m.parameters(recurse=False):
+                p.data = p.data.float()
+            for n, b in list(m.named_buffers(recurse=False)):
+                if b is not None and b.is_floating_point():
+                    m._buffers[n] = b.float()
+        from safetensors import safe_open
+        exact = {}                                   # the tensors the checkpoint keeps in fp32, without the fp16 trip
+        for fn in glob.glob(os.path.join(BASE_DIR, "*.safetensors")):
+            with safe_open(fn, "pt") as sf:
+                exact.update({k: sf.get_tensor(k) for k in sf.keys() if sf.get_slice(k).get_dtype() == "F32"})
+        model.load_state_dict(exact, strict=False)
+        model.model.language_model.to(dev)
+    else:
+        model.to(dev)
     for p in model.parameters():
         p.requires_grad_(False)
     lm = model.model.language_model
