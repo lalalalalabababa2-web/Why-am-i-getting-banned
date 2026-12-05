@@ -1197,6 +1197,49 @@ static void profile_writing(const std::string & path, const char * label, bool l
     llama_model_free(m);
 }
 
+// Any model that reads pictures, from its GGUF and mmproj (e.g. an LFM3-VL fine-tune): a text answer,
+// a picture's colour, and the follow-up reusing the picture in memory.
+static void test_vision_model(const std::string & model, const std::string & mmproj, const char * label,
+                              const std::string & tmp) {
+    test_bonsai(model, label, 4096);
+    std::printf("== %s, pictures: %s\n", label, mmproj.c_str());
+    oa::LoadParams lp;
+    lp.n_ctx = 4096;
+    lp.n_threads = std::max(1, (int) std::thread::hardware_concurrency());
+    lp.spec_n_max = 0;
+    lp.mmproj_path = mmproj;
+    oa::Engine e;
+    std::string err;
+    if (!e.load(model, lp, err)) {
+        std::fprintf(stderr, "  FAIL load with the projector: %s\n", err.c_str());
+        g_failures++;
+        return;
+    }
+    CHECK(e.info().vision, "the projector should read pictures");
+    oa::ChatRequest pic;
+    pic.now_ms = 1760000000000LL;
+    pic.enable_thinking = false;
+    pic.sampling.temp = 0.0f;
+    pic.sampling.top_k = 1;
+    pic.sampling.max_tokens = 24;
+    oa::Message m{"user", "What colour fills this picture? Answer with one word.", ""};
+    m.media.push_back({write_ppm(tmp + "/red.ppm", 128, 96, 220, 20, 20), "", false});
+    pic.messages.push_back(m);
+    oa::ChatCallbacks cb;
+    auto r1 = e.chat(pic, cb);
+    std::printf("  picture: ok=%d media=%d media_ms=%.0f prompt=%d reply=[%s] err=%s\n", r1.ok, r1.stats.n_media,
+                r1.stats.t_media_ms, r1.stats.n_prompt, r1.content.c_str(), r1.error.c_str());
+    std::printf("SPEED: %s, one 128x96 picture read in %.0f ms on %d threads\n", label, r1.stats.t_media_ms, lp.n_threads);
+    CHECK(r1.ok && r1.stats.n_media == 1, "%s: the picture was not read", label);
+    CHECK(lower(r1.content).find("red") != std::string::npos, "%s: the model did not see red: %s", label, r1.content.c_str());
+    pic.messages.push_back({"assistant", r1.content, r1.reasoning});
+    pic.messages.push_back({"user", "Is it a photo of a person? Answer yes or no.", ""});
+    auto r2 = e.chat(pic, cb);
+    std::printf("  follow-up: ok=%d media=%d reused=%d of %d reply=[%s]\n", r2.ok, r2.stats.n_media, r2.stats.n_reused,
+                r2.stats.n_prompt, r2.content.c_str());
+    CHECK(r2.ok && r2.stats.n_media == 0, "%s: the follow-up read the picture again", label);
+}
+
 int main(int argc, char ** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <models dir> <llama.cpp dir>\n", argv[0]);
@@ -1224,6 +1267,18 @@ int main(int argc, char ** argv) {
     if (argc >= 7 && std::string(argv[3]) == "--read-ahead") {
         // test_engine <tiny models dir> <llama.cpp dir> --read-ahead <model.gguf> <label> <thinking 0|1>
         test_read_ahead(argv[4], argv[5], true, std::atoi(argv[6]) != 0);
+        std::printf("\n%s (%d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures);
+        return g_failures ? 1 : 0;
+    }
+    if (argc >= 5 && std::string(argv[3]) == "--text") {
+        // test_engine <tiny models dir> <llama.cpp dir> --text <model.gguf> [label]: loads and answers sensibly
+        test_bonsai(argv[4], argc >= 6 ? argv[5] : "text model", 4096);
+        std::printf("\n%s (%d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures);
+        return g_failures ? 1 : 0;
+    }
+    if (argc >= 6 && std::string(argv[3]) == "--vision") {
+        // test_engine <tiny models dir> <llama.cpp dir> --vision <model.gguf> <mmproj.gguf> [label]
+        test_vision_model(argv[4], argv[5], argc >= 7 ? argv[6] : "vision model", dir);
         std::printf("\n%s (%d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures);
         return g_failures ? 1 : 0;
     }
@@ -1257,7 +1312,7 @@ int main(int argc, char ** argv) {
         return g_failures ? 1 : 0;
     }
 
-    for (const char * m : {"llama-dense.gguf", "qwen35-dense.gguf", "gemma3-dense.gguf", "mistral3-moe.gguf"}) {
+    for (const char * m : {"llama-dense.gguf", "qwen35-dense.gguf", "gemma3-dense.gguf", "mistral3-moe.gguf", "lfm3-dense.gguf"}) {
         test_cache(dir + "/" + m);
     }
 
@@ -1269,6 +1324,7 @@ int main(int argc, char ** argv) {
     test_background(dir + "/llama-dense.gguf");
     test_background(dir + "/qwen35-dense.gguf");
     test_chat_smoke(dir + "/gemma3-dense.gguf");
+    test_chat_smoke(dir + "/lfm3-dense.gguf");
     for (const char * m : {"qwen35-dense.gguf", "llama-dense.gguf", "gemma3-dense.gguf"}) {
         test_read_ahead(dir + "/" + m, m, false, true);
     }

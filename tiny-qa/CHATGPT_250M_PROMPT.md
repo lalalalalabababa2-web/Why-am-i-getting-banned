@@ -46,7 +46,7 @@ I want it smart in all fields, not just Bit's tasks:
 
 ## Hard requirements for my phone app
 
-My app ("Offline AI", Android) runs **llama.cpp release b11700** and loads a `.gguf` from a link or a file. The GGUF must have:
+My app ("Offline AI", Android) runs **llama.cpp release b12900** and loads a `.gguf` from a link or a file. The GGUF must have:
 
 - **Architecture `llama`**, with tensors named the way llama.cpp expects: `token_embd`, `blk.N.attn_q/attn_k/attn_v/attn_output`, `blk.N.ffn_gate/ffn_up/ffn_down`, `blk.N.attn_norm`, `blk.N.ffn_norm`, `output_norm`, and no `output.weight` when the embeddings are tied.
 - **Tokenizer:** byte-level BPE stored as `tokenizer.ggml.model = "gpt2"` with its merges, and pre-tokenizer `"smollm"` (every digit becomes its own token, then the GPT-2 word regex).
