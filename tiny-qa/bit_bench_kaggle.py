@@ -31,8 +31,8 @@ MODELS = json.loads(os.environ.get("BENCH_MODELS", "null")) or {
     "Qwen3.5-2B": "Qwen/Qwen3.5-2B",
     "Bit 2B": "glob:/kaggle/input/**/bit-2b-hf/config.json",
 }
-# Each GPU gets one 2B and one 0.8B model, so both finish at about the same time.
-PLAN = [["Qwen3.5-2B", "Bit 1B"], ["Bit 2B", "Qwen3.5-0.8B"]]
+# Each GPU gets one 2B and one 0.8B model, so both finish at about the same time (BENCH_PLAN: another split).
+PLAN = json.loads(os.environ.get("BENCH_PLAN", "null")) or [["Qwen3.5-2B", "Bit 1B"], ["Bit 2B", "Qwen3.5-0.8B"]]
 SIZES = {"mmlu": 14042, "arc_challenge": 1172, "arc_easy": 2376, "hellaswag": 3000, "winogrande": 1267,
          "truthfulqa_mc1": 817, "gsm8k": 400, "gsm8k_think": 200}
 if SMOKE:
