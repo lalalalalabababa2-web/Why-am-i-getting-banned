@@ -28,6 +28,7 @@ Outputs in BIT_OUT (default /kaggle/working):
 
     BIT_SMOKE=1 BIT_BASE=/path/to/Qwen3.5-0.8B BIT_SRC=... python3 bit1b_kaggle.py   # the whole run on a CPU
 """
+import gc
 import glob
 import json
 import math
@@ -713,10 +714,14 @@ def kd_fn():
         def forward(ctx, h, W, y, ki, kp, kw):
             with torch.autocast(h.device.type, enabled=False):
                 lg = (h.to(W.dtype) @ W.T).float()
-                lse = lg.logsumexp(-1)
+                tgt = lg.gather(1, y.clamp(min=0)[:, None])[:, 0]
+                top = lg.gather(1, ki)
+                m = lg.amax(-1)
+                lse = lg.sub_(m[:, None]).exp_().sum(-1).log_().add_(m)      # logsumexp without another full copy
+                del lg
                 ce_m = (y != -100).float()
-                ce = ((lse - lg.gather(1, y.clamp(min=0)[:, None])[:, 0]) * ce_m).sum()
-                kd = (((lse[:, None] - lg.gather(1, ki)) * kp).sum(-1) * kw).sum()
+                ce = ((lse - tgt) * ce_m).sum()
+                kd = (((lse[:, None] - top) * kp).sum(-1) * kw).sum()
             ctx.save_for_backward(h, W, y, ki, kp, kw, lse)
             return torch.stack([ce, kd])
 
@@ -824,7 +829,23 @@ def worker(rank, world, cfg):
             dist.all_reduce(t, op=op or dist.ReduceOp.SUM)
         return t
 
-    # Find a micro-batch size that fits: try the biggest micro-batch, halve until it fits on every GPU.
+    # The optimizer's state is made now, so that the micro-batch test below runs with it already taking its memory.
+    opt = torch.optim.AdamW(params, lr=LR, betas=(0.9, 0.999), weight_decay=0.0)
+    for p in params:
+        opt.state[p] = {"step": torch.tensor(0.0), "exp_avg": torch.zeros_like(p), "exp_avg_sq": torch.zeros_like(p)}
+    total_mem = torch.cuda.get_device_properties(dev).total_memory if cuda else 0
+    if rank == 0 and cuda:
+        log(f"GPU memory before the first batch (weights, LoRA, its optimizer state): "
+            f"{torch.cuda.memory_allocated(dev) / 1e9:.1f} of {total_mem / 1e9:.1f} GB")
+
+    def try_batch(b):
+        # its own function, so that after running out of memory nothing of the failed batch is left referenced
+        with torch.autocast("cuda", dtype=torch.float16):
+            _, ce, kdl = batch_loss(b)
+        (ce + kdl).backward()
+
+    # Find a micro-batch size that fits: try the biggest micro-batch, halve until it fits on every GPU with some room
+    # to spare (the memory gets fragmented over hours of training).
     lengths = [len(x) + len(y) for x, y, _ in ex]
     micro = MICRO_TOKENS
     while True:
@@ -835,34 +856,58 @@ def worker(rank, world, cfg):
         flat = [b for st in plan for b in st]
         big = max(flat, key=lambda b: len(b) * max(lengths[i] for i in b))
         longest = max(flat, key=lambda b: max(lengths[i] for i in b))
-        ok = torch.ones(1, device=dev)
+        ok, err, peak = torch.ones(1, device=dev), "", 0
+        torch.cuda.reset_peak_memory_stats(dev)
         try:
             for b in (big, longest):
-                with torch.autocast("cuda", dtype=torch.float16):
-                    _, ce, kdl = batch_loss(b)
-                (ce + kdl).backward()
+                try_batch(b)
                 for p in params:
                     p.grad = None
-        except torch.cuda.OutOfMemoryError:
+            peak = torch.cuda.max_memory_allocated(dev)
+            if peak > 0.92 * total_mem:
+                ok.zero_()
+                err = f"fits, but needs {peak / 1e9:.1f} GB: too close to the limit"
+        except torch.cuda.OutOfMemoryError as e:
             ok.zero_()
-        ce = kdl = None
+            err = " ".join(str(e).split())[:400]
         for p in params:
             p.grad = None
+        gc.collect()
         torch.cuda.empty_cache()
         if allreduce_(ok, dist.ReduceOp.MIN if dist else None).item() == 1:
             if rank == 0:
-                log(f"micro-batches of up to {micro:,} tokens fit ({torch.cuda.max_memory_allocated(dev) / 1e9:.1f} GB); "
-                    f"{accum} per GPU per step")
+                log(f"micro-batches of up to {micro:,} tokens fit ({peak / 1e9:.1f} GB); {accum} per GPU per step")
             break
-        micro //= 2
         if rank == 0:
-            log(f"out of memory: trying micro-batches of {micro:,} tokens")
-        if micro < 1024:
+            log(f"micro-batches of {micro:,} tokens: {err or 'out of memory on another GPU'}")
+        micro //= 2
+        if micro < 512:
             raise RuntimeError("does not fit on the GPU")
+        if rank == 0:
+            log(f"trying micro-batches of {micro:,} tokens")
+
+    def run_mb(b, n_tok, n_kdp):
+        """Forward and backward of micro-batch b: (answer CE sum, distillation sum). If it runs out of memory after
+        all (fragmentation), the two halves go one after the other; a single example that does not fit is skipped."""
+        try:
+            with torch.autocast(dev.type, dtype=torch.float16, enabled=use_amp):
+                _, ce, kdl = batch_loss(b)
+            scaler.scale(ce / n_tok + KD_W * kdl / n_kdp).backward()
+            return ce.item(), kdl.item()
+        except torch.cuda.OutOfMemoryError:
+            pass
+        _ = ce = kdl = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        log(f"[GPU {rank}] out of memory on a micro-batch of {len(b)} example(s): "
+            + ("splitting it" if len(b) > 1 else "skipping it"))
+        if len(b) == 1:
+            return 0.0, 0.0
+        a, c = run_mb(b[:len(b) // 2], n_tok, n_kdp), run_mb(b[len(b) // 2:], n_tok, n_kdp)
+        return a[0] + c[0], a[1] + c[1]
 
     steps = len(plan) if not SMOKE else min(len(plan), SMOKE_STEPS)
     warm = max(1, min(20, steps // 10))
-    opt = torch.optim.AdamW(params, lr=LR, betas=(0.9, 0.999), weight_decay=0.0)
     use_amp = cuda
     scaler = torch.amp.GradScaler("cuda", init_scale=4096.0, enabled=use_amp)
     deadline = cfg["t0"] + HOURS * 3600 - EVAL_MIN * 60
@@ -882,21 +927,19 @@ def worker(rank, world, cfg):
             n_tok = sum(len(ex[i][1]) for b in mbs for i in b)       # answer tokens in the whole step, all GPUs
             n_kdp = 1
         else:
-            n_tok = max(1, int(sum(n_ce[i] for b in mbs for i in b)))
+            n_tok = int(sum(n_ce[i] for b in mbs for i in b))
             n_kdp = max(1, int(sum(n_kd[i] for b in mbs for i in b)))
+        has_ce = n_tok > 0                  # a step of web text alone has no answers: no answer loss to report
+        n_tok = max(1, n_tok)
         tot, tot_kd = 0.0, 0.0
         for b in mbs[rank::world]:
-            with torch.autocast(dev.type, dtype=torch.float16, enabled=use_amp):
-                _, ce, kdl = batch_loss(b)
-            scaler.scale(ce / n_tok + KD_W * kdl / n_kdp).backward()
-            tot += ce.item()
-            tot_kd += kdl.item()
-        flat = torch.cat([p.grad.reshape(-1) for p in params])
-        allreduce_(flat)
-        o = 0
-        for p in params:
-            p.grad.copy_(flat[o:o + p.numel()].view_as(p))
-            o += p.numel()
+            c, k = run_mb(b, n_tok, n_kdp)
+            tot += c
+            tot_kd += k
+        for p in params:                  # one at a time: no second copy of all the gradients
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+            allreduce_(p.grad)
         tl = allreduce_(torch.tensor([tot], device=dev)).item() / n_tok
         tk = allreduce_(torch.tensor([tot_kd], device=dev)).item() / n_kdp
         scaler.unscale_(opt)
@@ -914,7 +957,7 @@ def worker(rank, world, cfg):
                     log("fp16 overflowed 15 steps in a row: switching to fp32")
         else:
             skipped_run = 0
-        if math.isfinite(tl):
+        if math.isfinite(tl) and has_ce:
             run = tl if run is None else 0.95 * run + 0.05 * tl
         if math.isfinite(tk):
             run_kd = tk if run_kd is None else 0.95 * run_kd + 0.05 * tk
@@ -1176,6 +1219,8 @@ The chat template is Qwen's, except that a reply always starts with an empty `<t
 
 def main():
     global BASE_DIR
+    # fewer out-of-memory failures from fragmentation over a long run (the GPU processes inherit this)
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(TMP, exist_ok=True)
     qa_dir = os.environ.get("BIT_QA_DIR")
