@@ -105,6 +105,9 @@ def strip_auto_map(d):
     return [strip_auto_map(v) for v in d] if isinstance(d, list) else d
 
 
+KEEP = (".json", ".jinja", ".safetensors", ".txt", ".model", "LICENSE")
+
+
 def model_dir(path):
     """The model's files without its own code: no .py files, and JSON files without auto_map entries, so transformers
     always uses its own LFM3 / Qwen3.5 code and never asks to run the repo's."""
@@ -119,8 +122,8 @@ def model_dir(path):
     os.makedirs(out)
     for f in os.listdir(path):
         src, dst = os.path.join(path, f), os.path.join(out, f)
-        if not os.path.isfile(src) or f.endswith(".py") or f.startswith("."):
-            continue
+        if not os.path.isfile(src) or f.startswith(".") or not f.endswith(KEEP):
+            continue                             # no .py files, no GGUFs or other extras
         if f.endswith(".json"):
             json.dump(strip_auto_map(json.load(open(src, encoding="utf-8"))), open(dst, "w", encoding="utf-8"),
                       ensure_ascii=False, indent=1)

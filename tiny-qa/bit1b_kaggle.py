@@ -1279,8 +1279,8 @@ def merge(base_dir, lora_file, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     for f in sorted(os.listdir(base_dir)):
         src = os.path.join(base_dir, f)
-        if f.startswith(".") or f == "README.md" or not os.path.isfile(src):
-            continue
+        if f.startswith(".") or f == "README.md" or f.endswith(".gguf") or not os.path.isfile(src):
+            continue                             # a repo's own GGUFs would fill Kaggle's 20 GB output disk
         dst = os.path.join(out_dir, f)
         if f.endswith(".safetensors"):
             with safe_open(src, "pt") as sf:
@@ -1395,7 +1395,7 @@ def main():
         BASE_DIR = BASE
     else:
         from huggingface_hub import snapshot_download
-        BASE_DIR = snapshot_download(BASE, local_dir=os.path.join(TMP, "base"))
+        BASE_DIR = snapshot_download(BASE, local_dir=os.path.join(TMP, "base"), ignore_patterns=["*.gguf"])
     os.environ["BIT_BASE_DIR"] = BASE_DIR
     log(f"base model: {BASE_DIR}; {torch.cuda.device_count()} GPU(s); budget {HOURS} h")
     if prep:

@@ -75,8 +75,8 @@ def merge(base_dir, donor_dir, out_dir, alpha, rules=()):
     stats = {"blended": 0, "kept": 0, "alphas": {}}
     for f in sorted(os.listdir(base_dir)):
         src, dst = os.path.join(base_dir, f), os.path.join(out_dir, f)
-        if not os.path.isfile(src) or f.endswith(".py") or f.startswith("."):
-            continue
+        if not os.path.isfile(src) or f.startswith(".") or not f.endswith(tuple(k.lstrip("*") for k in KEEP)):
+            continue                             # no .py files, no GGUFs or other extras
         if f.endswith(".safetensors"):
             out = {}
             with safe_open(src, "pt") as sf:
