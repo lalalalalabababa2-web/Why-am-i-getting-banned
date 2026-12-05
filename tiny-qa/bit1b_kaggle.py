@@ -75,6 +75,9 @@ SMOKE_STEPS = int(os.environ.get("BIT_SMOKE_STEPS", "3"))
 # BIT_KD), over the prompts and web text as well as the answers.
 PREP = os.environ.get("BIT_PREP")
 KD_W = float(os.environ.get("BIT_KD", "1.0"))
+# An adapter a run already trained (a path or a glob, e.g. /kaggle/input/**/bit-3b-lora.safetensors): no training,
+# only the tests, the merge and the GGUF.
+RESUME = os.environ.get("BIT_RESUME")
 
 # LoRA goes on these linear layers of the language model (attention, Gated DeltaNet, MLP); the tiny in_proj_a and
 # in_proj_b (16 outputs), the norms, the embeddings and the vision tower stay as they are.
@@ -820,6 +823,30 @@ def worker(rank, world, cfg):
     params = list(loras.parameters())
     if rank == 0:
         log(f"LoRA rank {RANK} on {len(names)} layers: {sum(p.numel() for p in params):,} trainable parameters")
+
+    def finish(amp):
+        # The tests need no talk between the GPUs, so the process group goes first: a GPU whose share of the tests
+        # takes longer would otherwise time out the other one waiting at a barrier (NCCL's 10 minutes).
+        if dist:
+            dist.barrier()
+            dist.destroy_process_group()
+        model.eval()
+        model.gradient_checkpointing_disable()
+        res = evaluate(rank, world, cfg, data, lm, W16, state, dev, amp)
+        json.dump(res, open(os.path.join(TMP, f"eval_{rank}.json"), "w"), ensure_ascii=False)
+
+    if cfg.get("resume"):                    # a trained adapter: straight to the tests (then main merges it)
+        from safetensors.torch import load_file
+        sd = load_file(cfg["lora"])
+        with torch.no_grad():
+            for n in names:
+                m = loras[n.replace(".", "__")]
+                m.a.copy_(sd[f"{n}.lora_a"])
+                m.b.copy_(sd[f"{n}.lora_b"])
+        if rank == 0:
+            log(f"adapter loaded from {cfg['lora']}: no training")
+        finish(cuda)
+        return
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.train()
     pad = data["pad"]
@@ -992,13 +1019,7 @@ def worker(rank, world, cfg):
         log("training done")
 
     # Tests, split across the GPUs: held-out loss (the original model, then Bit 1B), and generation.
-    model.eval()
-    model.gradient_checkpointing_disable()
-    res = evaluate(rank, world, cfg, data, lm, W16, state, dev, use_amp)
-    json.dump(res, open(os.path.join(TMP, f"eval_{rank}.json"), "w"), ensure_ascii=False)
-    if dist:
-        dist.barrier()
-        dist.destroy_process_group()
+    finish(use_amp)
 
 
 # ---------------------------------------------------------------------------
@@ -1272,8 +1293,15 @@ def main():
                      "pad": tok.convert_tokens_to_ids("<|endoftext|>")}, open(data_path, "wb"))
 
     lora = os.path.join(OUT, f"{SLUG}-lora.safetensors")
+    if RESUME:
+        hits = sorted(glob.glob(RESUME, recursive=True))
+        if not hits:
+            raise RuntimeError(f"no adapter at {RESUME}")
+        if os.path.realpath(hits[0]) != os.path.realpath(lora):
+            shutil.copy(hits[0], lora)
+        log(f"resuming from the trained adapter {hits[0]}")
     cfg = {"data": data_path, "lora": lora, "qa_dir": qa_dir, "t0": T0, "port": 29500 + random.randint(0, 999),
-           "prep": prep}
+           "prep": prep, "resume": bool(RESUME)}
     world = max(1, torch.cuda.device_count())
     if world > 1:
         import torch.multiprocessing as mp
