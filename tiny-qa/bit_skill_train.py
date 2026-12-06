@@ -156,6 +156,48 @@ def load_sources(e, held):
     return train, check
 
 
+def test_sets(e, sizes):
+    """The benchmark's own test questions (as bit_bench_kaggle.py picks them), scored here exactly as it scores them,
+    to follow progress during training. They are never trained on. sizes: {"winogrande": n, "hellaswag": n,
+    "mmlu": n, "arc_challenge": n, "truthfulqa_mc1": n}; a smaller n takes a fixed sample of the benchmark's set."""
+    import bit_bench_kaggle as B
+    letters = [e.enc(c)[0] for c in (" A", " B", " C", " D")]
+    out = {}
+
+    def choice(items, norm, src):
+        res = []
+        for ctx, conts, gold, _ in items:
+            ps = [e.pair(ctx, c) for c in conts]
+            res.append({"kind": "choice", "seqs": [p[0] for p in ps], "n": [p[1] for p in ps], "gold": gold,
+                        "bytes": [len(c.encode()) for c in conts] if norm else None, "src": src})
+        return res
+
+    def sample(xs, n):
+        return xs if n >= len(xs) else random.Random(1).sample(xs, n)
+
+    for src, n in sizes.items():
+        if src == "mmlu":
+            xs = [{"kind": "letter", "seqs": [e.bos + e.enc(q)], "n": [0], "gold": g, "letters": letters, "src": src}
+                  for q, _, g, _ in B.mmlu_items()]
+        elif src == "hellaswag":
+            xs = choice(B.hellaswag_items(), True, src)
+        elif src == "arc_challenge":
+            xs = choice(B.arc_items("Challenge"), True, src)
+        elif src == "truthfulqa_mc1":
+            xs = choice(B.truthfulqa_items(), False, src)
+        elif src == "winogrande":
+            xs = []
+            for ctxs, rest, gold in B.winogrande_items():
+                ps = [e.pair(c, rest) for c in ctxs]
+                xs.append({"kind": "choice", "seqs": [p[0] for p in ps], "n": [p[1] for p in ps], "gold": gold,
+                           "bytes": None, "src": src})
+        else:
+            raise ValueError(src)
+        out[src] = sample(xs, n)
+        log(f"test check set {src}: {len(out[src])} questions")
+    return out
+
+
 class LoRA:
     def __init__(self, torch, lin, r):
         self.a = torch.nn.Parameter(torch.randn(r, lin.in_features, device=lin.weight.device) / math.sqrt(lin.in_features))
@@ -274,60 +316,115 @@ def train():
     lm.eval()
     before = check(torch, lm, W, pad, held_sets, dev, tokens)
     log(f"held-out check before: {before}")
+    every = float(os.environ.get("SKILL_EVAL_EVERY", "0")) * 60      # 0: no test checks during training
+    targets = json.loads(os.environ.get("SKILL_TARGETS", "{}"))      # e.g. {"winogrande": 0.631}
+    margin = float(os.environ.get("SKILL_MARGIN", "0.003"))
+    patience = int(os.environ.get("SKILL_PATIENCE", "3"))
+    decay = float(os.environ.get("SKILL_DECAY", "0.85"))
+    tests = test_sets(e, json.loads(os.environ.get("SKILL_TEST", "{}"))) if every else {}
+
+    def save_lora(name):
+        lo = {}
+        for n, l in loras.items():
+            lo[n + ".lora_a"] = l.a.detach().float().cpu().contiguous()
+            lo[n + ".lora_b"] = l.b.detach().float().cpu().contiguous()
+        save_file(lo, os.path.join(out, name), metadata={"rank": str(rank), "alpha": str(2 * rank)})
+
+    hist, best, bad_rounds = [], None, 0
+    if tests:
+        t = time.time()
+        sc = check(torch, lm, W, pad, tests, dev, 2 * tokens)
+        hist.append({"min": 0, "test": sc})
+        log(f"test check before ({(time.time() - t) / 60:.1f} min): {sc}")
     lm.train()
     t0, step, done, acc_loss, acc_n, k = time.time(), 0, 0, {}, {}, 0
+    trained, last, n_evals, reached = 0.0, time.time(), 0, False
     stop = False
-    order = []                                        # similar lengths share a pass; the passes in random order
-    for i in range(0, len(items), 512):
-        order += list(packs(sorted(items[i:i + 512], key=lambda x: max(len(s) for s in x["seqs"])), tokens))
-    random.Random(4).shuffle(order)
-    for b in order:
-        el = time.time() - t0
-        if el > budget:
-            stop = True
-            break
-        try:
-            ls, _ = losses(torch, lm, W, pad, b, dev, True)
-            scaler.scale(sum(ls) / per_step).backward()
-        except torch.cuda.OutOfMemoryError:
-            opt.zero_grad(set_to_none=True)
-            torch.cuda.empty_cache()
-            log(f"skipped {len(b)} examples that did not fit")
-            continue
-        for x, l in zip(b, ls):
-            acc_loss[x["src"]] = acc_loss.get(x["src"], 0.0) + float(l.detach())
-            acc_n[x["src"]] = acc_n.get(x["src"], 0) + 1
-        done += len(b)
-        k += len(b)
-        if k >= per_step:
-            f = el / budget
-            warm = 0.03
-            g = f / warm if f < warm else 0.5 * (1 + math.cos(math.pi * (f - warm) / (1 - warm)))
-            for grp in opt.param_groups:
-                grp["lr"] = lr * g
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
-            scaler.step(opt)
-            scaler.update()
-            opt.zero_grad(set_to_none=True)
-            step += 1
-            k = 0
-            if step % 50 == 0:
-                log(f"step {step}: {done} examples, {(time.time() - t0) / 60:.1f} min, loss "
-                    + ", ".join(f"{s} {acc_loss[s] / acc_n[s]:.3f}" for s in sorted(acc_loss)))
-                acc_loss, acc_n = {}, {}
-    log(("time budget reached" if stop else "all examples seen") + f" after {done} of {len(items)} examples, "
-        f"{step} steps, {(time.time() - t0) / 60:.1f} min")
+    epoch = 0
+    while not stop and not reached:
+        order = []                                    # similar lengths share a pass; the passes in random order
+        for i in range(0, len(items), 512):
+            order += list(packs(sorted(items[i:i + 512], key=lambda x: max(len(s) for s in x["seqs"])), tokens))
+        random.Random(4 + epoch).shuffle(order)
+        for b in order:
+            el = trained + time.time() - last
+            if budget and el > budget:
+                stop = True
+                break
+            try:
+                ls, _ = losses(torch, lm, W, pad, b, dev, True)
+                scaler.scale(sum(ls) / per_step).backward()
+            except torch.cuda.OutOfMemoryError:
+                opt.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                log(f"skipped {len(b)} examples that did not fit")
+                continue
+            for x, l in zip(b, ls):
+                acc_loss[x["src"]] = acc_loss.get(x["src"], 0.0) + float(l.detach())
+                acc_n[x["src"]] = acc_n.get(x["src"], 0) + 1
+            done += len(b)
+            k += len(b)
+            if k >= per_step:
+                if budget:                            # warm-up, then a cosine to zero at the end of the budget
+                    f, warm = el / budget, 0.03
+                    g = f / warm if f < warm else 0.5 * (1 + math.cos(math.pi * (f - warm) / (1 - warm)))
+                else:                                 # open-ended: warm-up over 5 minutes, then lower after each check
+                    g = min(1.0, el / 300) * decay ** n_evals
+                for grp in opt.param_groups:
+                    grp["lr"] = lr * g
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(params, 1.0)
+                scaler.step(opt)
+                scaler.update()
+                opt.zero_grad(set_to_none=True)
+                step += 1
+                k = 0
+                if step % 50 == 0:
+                    log(f"step {step}: {done} examples, {el / 60:.1f} min training, loss "
+                        + ", ".join(f"{s} {acc_loss[s] / acc_n[s]:.3f}" for s in sorted(acc_loss)))
+                    acc_loss, acc_n = {}, {}
+            if tests and time.time() - last >= every:
+                trained += time.time() - last
+                n_evals += 1
+                lm.eval()
+                t = time.time()
+                sc = check(torch, lm, W, pad, tests, dev, 2 * tokens)
+                lm.train()
+                gaps = {s: sc[s] - targets[s] for s in targets if s in sc}
+                worst = min(gaps.values()) if gaps else 0.0
+                hist.append({"min": round(trained / 60, 1), "examples": done, "test": sc, "gaps": gaps})
+                save_lora(f"lora_check{n_evals}.safetensors")
+                if best is None or worst > best[0]:
+                    best, bad_rounds = (worst, n_evals), 0
+                    save_lora("lora_best.safetensors")
+                else:
+                    bad_rounds += 1
+                log(f"test check {n_evals} after {trained / 60:.0f} min training, {done} examples "
+                    f"({(time.time() - t) / 60:.1f} min): {sc}; vs targets {gaps}; best is check {best[1]}")
+                json.dump(hist, open(os.path.join(out, "checks.json"), "w"), indent=1)
+                if gaps and worst >= margin:
+                    log("all targets beaten")
+                    reached = True
+                    break
+                if bad_rounds >= patience:
+                    log(f"no better after {patience} checks: stopping")
+                    stop = True
+                    break
+                last = time.time()
+        else:
+            epoch += 1
+            if budget or not tests:
+                break
+            log(f"all {len(items)} examples seen: another pass")
+    log(("targets reached" if reached else "stopped" if stop else "all examples seen")
+        + f" after {done} examples, {step} steps")
     lm.eval()
     after = check(torch, lm, W, pad, held_sets, dev, tokens)
     log(f"held-out check after: {after}")
-    lo = {}
-    for n, l in loras.items():
-        lo[n + ".lora_a"] = l.a.detach().float().cpu().contiguous()
-        lo[n + ".lora_b"] = l.b.detach().float().cpu().contiguous()
-    save_file(lo, os.path.join(out, "lora.safetensors"), metadata={"rank": str(rank), "alpha": str(2 * rank)})
+    save_lora("lora.safetensors")
     json.dump({"before": before, "after": after, "examples_seen": done, "examples": len(items), "steps": step,
-               "rank": rank, "lr": lr, "n": {**N, **json.loads(os.environ.get("SKILL_N", "{}"))}},
+               "rank": rank, "lr": lr, "checks": hist, "best_check": best[1] if best else None,
+               "n": {**N, **json.loads(os.environ.get("SKILL_N", "{}"))}},
               open(os.path.join(out, "skill.json"), "w"), indent=1)
     log(f"done -> {out}")
 
