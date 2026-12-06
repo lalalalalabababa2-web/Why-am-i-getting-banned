@@ -273,7 +273,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     }
 
     private fun setMakeIcon() {
-        make.setImageDrawable(ContextCompat.getDrawable(this, R.drawable.ic_spark)?.mutate()?.apply { setTint(Palette.onAccent) })
+        make.setImageDrawable(ContextCompat.getDrawable(this, R.drawable.ic_send)?.mutate()?.apply { setTint(Palette.onAccent) })
         // while one is being made, another waits its turn
         make.contentDescription = if (making) "Make this one next" else "Make the picture"
     }

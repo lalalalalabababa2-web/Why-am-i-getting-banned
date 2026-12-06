@@ -356,7 +356,7 @@ class LendService : Service() {
         val hidden = Settings(this).disguised
         runCatching {
             nm.notify(NOTIFICATION_ID + 1, NotificationCompat.Builder(this, CHANNEL)
-                .setSmallIcon(R.drawable.ic_spark)
+                .setSmallIcon(R.drawable.ic_moon)
                 .setContentTitle(if (hidden) Disguise.GAME_NAME else "Lending stopped: battery low")
                 .setContentText(if (hidden) "Game over" else "Below $LOW_BATTERY% and not charging. Plug it in and turn lending on again.")
                 .setAutoCancel(true)
@@ -407,7 +407,7 @@ class LendService : Service() {
             else -> "Code ${spaced(code)} · open Phones on the other phone"
         }
         return NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_spark)
+            .setSmallIcon(R.drawable.ic_moon)
             .setContentTitle(if (hidden) Disguise.GAME_NAME else title)
             .setContentText(if (hidden) "Running" else text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(if (hidden) "Running" else text))

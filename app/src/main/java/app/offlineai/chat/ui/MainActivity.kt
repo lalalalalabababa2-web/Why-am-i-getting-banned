@@ -312,7 +312,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         emptyExtras.addView(talk, lp(WRAP, WRAP).apply { topMargin = dp(16); gravity = Gravity.CENTER_HORIZONTAL })
         emptyExtras.addView(pill("Chat with a character") { CharactersSheet.show(this, app) { input.setText("") } }.apply {
             setCompoundDrawablesRelativeWithIntrinsicBounds(
-                ContextCompat.getDrawable(this@MainActivity, R.drawable.ic_spark)?.mutate()?.apply { setTint(Palette.accent) }, null, null, null)
+                ContextCompat.getDrawable(this@MainActivity, R.drawable.ic_person)?.mutate()?.apply { setTint(Palette.accent) }, null, null, null)
             compoundDrawablePadding = dp(8)
         }, lp(WRAP, WRAP).apply { topMargin = dp(10); gravity = Gravity.CENTER_HORIZONTAL })
         emptyExtras.addView(pill("Make a picture") { openPictures() }.apply {
@@ -637,7 +637,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         } else {
             sheet.item("Search the web", R.drawable.ic_globe, "Answers from pages found online, listed under your message") { setWebSearch(true) }
         }
-        sheet.item("Make a picture", R.drawable.ic_spark, "From what you have typed, here on the phone") { openPictures() }
+        sheet.item("Make a picture", R.drawable.ic_image, "From what you have typed, here on the phone") { openPictures() }
         val mic = {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                 record()
@@ -668,7 +668,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
                 }
             } else {
                 sheet.item("${local.displayName} cannot see pictures", R.drawable.ic_image, enabled = false)
-                sheet.item("Models that can", R.drawable.ic_spark) { startActivity(Intent(this, ModelsActivity::class.java)) }
+                sheet.item("Models that can", R.drawable.ic_chip) { startActivity(Intent(this, ModelsActivity::class.java)) }
             }
         }
         sheet.show()
@@ -1273,7 +1273,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         val sheet = Sheet(this, "Model")
         for (m in local) {
             val size = ModelStore.formatBytes(m.sizeBytes)
-            sheet.item(m.displayName, icon = R.drawable.ic_spark, detail = m.catalog?.maker?.let { "$it · $size" } ?: size,
+            sheet.item(m.displayName, icon = R.drawable.ic_chip, detail = m.catalog?.maker?.let { "$it · $size" } ?: size,
                 checked = m.file.name == current) { pick(m, current) }
         }
         val team = TeamDialog.summary(app)
@@ -1282,7 +1282,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
                 TeamDialog.show(this, app) { refreshAll() }
             }
             .item("All models", R.drawable.ic_download, "Download, add or remove") { startActivity(Intent(this, ModelsActivity::class.java)) }
-            .item("Characters", R.drawable.ic_spark, "Chat with someone: a storyteller, a tutor, your own") {
+            .item("Characters", R.drawable.ic_person, "Chat with someone: a storyteller, a tutor, your own") {
                 CharactersSheet.show(this, app) { input.setText("") }
             }
             .item("Phones together", R.drawable.ic_phone, "Bigger models across your phones on the same Wi-Fi") {

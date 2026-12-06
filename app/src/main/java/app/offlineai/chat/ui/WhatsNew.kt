@@ -10,7 +10,7 @@ object WhatsNew {
     const val VERSION = 23
 
     private val ITEMS = listOf(
-        "A quieter look" to "The glowing ball is now a flat moon, labels are no longer in capitals, buttons are less round, " +
+        "A quieter look" to "The glowing ball is now a flat moon, the sparkle icons are real icons, labels are no longer in capitals, buttons are less round, " +
             "spacing is even, grey text is easier to read, and taps settle without bouncing.",
         "Changes, not rewrites" to "Ask for a change to code in the chat (\"fix the crash\", \"add a score\") and the model " +
             "writes only the changed lines; Nyx puts them into the code and shows it whole. Seconds instead of minutes " +

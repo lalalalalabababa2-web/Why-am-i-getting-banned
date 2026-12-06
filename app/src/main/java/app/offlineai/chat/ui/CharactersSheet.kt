@@ -20,7 +20,7 @@ object CharactersSheet {
         val all = app.characters.list()
         val sheet = Sheet(a, "Characters", "Start a chat with someone. Every model plays them; Memory still applies.")
         for (c in all) {
-            sheet.item(c.name, R.drawable.ic_spark, c.personality.take(90) + if (c.personality.length > 90) "…" else "") {
+            sheet.item(c.name, R.drawable.ic_person, c.personality.take(90) + if (c.personality.length > 90) "…" else "") {
                 app.chat.newChatWith(c)
                 onStarted()
             }
@@ -35,7 +35,7 @@ object CharactersSheet {
 
     private fun pickToEdit(a: Activity, app: App, onStarted: () -> Unit) {
         val sheet = Sheet(a, "Change or delete")
-        for (c in app.characters.list()) sheet.item(c.name, R.drawable.ic_spark) { edit(a, app, c, onStarted) }
+        for (c in app.characters.list()) sheet.item(c.name, R.drawable.ic_person) { edit(a, app, c, onStarted) }
         sheet.show()
     }
 

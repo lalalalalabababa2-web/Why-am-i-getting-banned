@@ -243,7 +243,7 @@ class MessageAdapter(
                     .item("Copy", R.drawable.ic_copy) { v.context.copyText("message", m.content) }
                     .item("Select text") { actions.selectText(m.content) }
                 if (m.content.isNotBlank()) {
-                    sheet.item("Remember this", R.drawable.ic_spark, "Nyx keeps it in mind in every chat (Settings, Memory)") {
+                    sheet.item("Remember this", R.drawable.ic_bookmark, "Nyx keeps it in mind in every chat (Settings, Memory)") {
                         remember(v.context, m.content)
                     }
                 }
@@ -362,7 +362,7 @@ class MessageAdapter(
                 .item("Select text") { actions.selectText(m.content) }
             val readable = !m.error && m.content.isNotBlank() && app.chat.streaming !== m
             if (readable) {
-                sheet.item("Remember this", R.drawable.ic_spark, "Nyx keeps it in mind in every chat (Settings, Memory)") {
+                sheet.item("Remember this", R.drawable.ic_bookmark, "Nyx keeps it in mind in every chat (Settings, Memory)") {
                     remember(v.context, m.content)
                 }
                 sheet.item("Translate or rewrite", R.drawable.ic_translate, "Tools: translate, humanize, summarize, fix") {
@@ -381,7 +381,7 @@ class MessageAdapter(
             }
             if (app.chat.canAskGemini(m) && !app.settings.offlineOnly) {
                 val ready = app.geminiReady
-                sheet.item("Ask Gemini", R.drawable.ic_spark,
+                sheet.item("Ask Gemini", R.drawable.ic_globe,
                     if (ready) "${Gemini.label(app.settings.geminiModel)} writes this reply again, online (the chat goes to Google)"
                     else "Google's Gemini, free with your own key: set it up in Settings, Gemini") {
                     if (ready) app.chat.askGemini()

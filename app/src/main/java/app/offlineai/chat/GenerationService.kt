@@ -126,7 +126,7 @@ class GenerationService : Service() {
             else -> name
         } + (if (gentle) " · gentle while you use other apps" else "")
         val b = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_spark)
+            .setSmallIcon(R.drawable.ic_moon)
             // hidden as a game: nothing in the notification gives the app away
             .setContentTitle(if (app.settings.disguised) Disguise.GAME_NAME else title)
             .setContentText(if (app.settings.disguised) "Running" else text)
@@ -170,7 +170,7 @@ class GenerationService : Service() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val n = NotificationCompat.Builder(context, CHANNEL_DONE)
-                .setSmallIcon(R.drawable.ic_spark)
+                .setSmallIcon(R.drawable.ic_moon)
                 .setContentTitle(if (hidden) Disguise.GAME_NAME else title)
                 .setContentText(if (hidden) "Your turn" else text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(if (hidden) "Your turn" else text))
