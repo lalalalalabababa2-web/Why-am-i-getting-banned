@@ -15,6 +15,10 @@ model, which may win back more but can move text scores.
     HEAL_LR     projector learning rate (5e-5)             HEAL_LORA_LR  LoRA learning rate (1e-4)
     HEAL_VAL    AI2D check questions (300)                 HEAL_MAXPX  longest image side (768)
     HEAL_SOURCES  comma list of Cauldron subsets (default: the mix in SOURCES)
+    HEAL_THREADS  CPU threads (all)                        HEAL_CKPT  save a resume point every N steps (25)
+
+On a GPU the frozen weights run in fp16; on a CPU in bf16 (fast on CPUs with AMX). A stopped run picks up from its
+last resume point (HEAL_OUT/ckpt.pt) when started again with the same settings.
 
 The AI2D check uses the second half of the AI2D test set, which the benchmark (first half) never sees; AI2D's own
 training set is left out of the mix so the benchmark's AI2D score stays a fair test.
@@ -98,6 +102,10 @@ class LoRA:
         lin.forward = lambda x: fwd(x) + self.scale * ((x.to(self.a.dtype) @ self.a.t()) @ self.b.t()).to(x.dtype)
 
 
+def half_type(torch, dev):
+    return torch.float16 if dev.type == "cuda" else torch.bfloat16
+
+
 def ai2d_check(torch, model, proc, tok, dev, rows):
     letters = [tok(c, add_special_tokens=False)["input_ids"][0] for c in "ABCD"]
     from PIL import Image
@@ -112,7 +120,7 @@ def ai2d_check(torch, model, proc, tok, dev, rows):
         inp = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
                                        return_tensors="pt", enable_thinking=False)
         inp = {k: v.to(dev) for k, v in inp.items()}
-        with torch.no_grad(), torch.autocast(dev.type, dtype=torch.float16, enabled=dev.type == "cuda"):
+        with torch.no_grad(), torch.autocast(dev.type, dtype=half_type(torch, dev)):
             logits = model(**inp, logits_to_keep=1).logits[0, -1].float()
         sc = [float(logits[t]) for t in letters[:len(opts)]]
         right += max(range(len(opts)), key=lambda i: sc[i]) == int(r["answer"])
@@ -135,6 +143,9 @@ def train():
     lr, lora_lr = float(os.environ.get("HEAL_LR", "5e-5")), float(os.environ.get("HEAL_LORA_LR", "1e-4"))
     n_val = int(os.environ.get("HEAL_VAL", "300"))
     accum = int(os.environ.get("HEAL_ACCUM", "8"))
+    every = int(os.environ.get("HEAL_CKPT", "25"))
+    if os.environ.get("HEAL_THREADS"):
+        torch.set_num_threads(int(os.environ["HEAL_THREADS"]))
     os.makedirs(out, exist_ok=True)
     torch.manual_seed(0)
 
@@ -144,11 +155,10 @@ def train():
     proj = model.model.multi_modal_projector
     for p in model.parameters():
         p.requires_grad_(False)
-    if dev.type == "cuda":                      # frozen weights in fp16, the projector (trained) in fp32
-        keep = set(id(m) for m in proj.modules())
-        for m in model.modules():
-            if isinstance(m, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)) and id(m) not in keep:
-                m.half()
+    keep = set(id(m) for m in proj.modules())  # frozen weights in fp16 (GPU) or bf16 (CPU), the projector in fp32
+    for m in model.modules():
+        if isinstance(m, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)) and id(m) not in keep:
+            m.to(half_type(torch, dev))
     model.to(dev)
     for p in proj.parameters():
         p.requires_grad_(True)
@@ -169,8 +179,20 @@ def train():
     import pyarrow.parquet as pq
     vt = pq.read_table(hf_hub_download(AI2D_VAL[0], AI2D_VAL[1], repo_type="dataset")).to_pylist()
     val = random.Random(0).sample(vt, min(n_val, len(vt)))
-    before = ai2d_check(torch, model, proc, tok, dev, val)
-    log(f"AI2D check before: {before:.3f} on {len(val)}")
+    ckpt, start = os.path.join(out, "ckpt.pt"), 0
+    if os.path.isfile(ckpt):
+        c = torch.load(ckpt, weights_only=False)
+        proj.load_state_dict(c["proj"])
+        for n, (a, b) in c["lora"].items():
+            loras[n].a.data.copy_(a)
+            loras[n].b.data.copy_(b)
+        opt.load_state_dict(c["opt"])
+        start, before, hist = c["rows"], c["before"], c["hist"]
+        log(f"resuming after {start} examples (step {start // accum})")
+    else:
+        before = ai2d_check(torch, model, proc, tok, dev, val)
+        log(f"AI2D check before: {before:.3f} on {len(val)}")
+        hist = [{"step": 0, "ai2d": before}]
 
     rows = pickle.load(open(os.path.join(DATA, "train.pkl"), "rb"))
     end = tok("<|im_end|>", add_special_tokens=False)["input_ids"]
@@ -178,8 +200,10 @@ def train():
     steps = len(rows) // accum
     warm = max(1, steps // 20)
     model.train()
-    t0, run, seen, best, hist = time.time(), 0.0, 0, before, [{"step": 0, "ai2d": before}]
+    t0, run, seen = time.time(), 0.0, 0
     for i, r in enumerate(rows):
+        if i < start:
+            continue
         img = Image.open(io.BytesIO(r["img"])).convert("RGB")
         msgs = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": r["q"]}]}]
         inp = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
@@ -190,7 +214,7 @@ def train():
         inp["input_ids"], inp["attention_mask"] = ids, torch.ones_like(ids)
         inp = {k: v.to(dev) for k, v in inp.items()}
         try:
-            with torch.autocast(dev.type, dtype=torch.float16, enabled=dev.type == "cuda"):
+            with torch.autocast(dev.type, dtype=half_type(torch, dev)):
                 loss = model(**inp, labels=labels.to(dev)).loss / accum
             scaler.scale(loss).backward()
         except torch.cuda.OutOfMemoryError:
@@ -218,6 +242,11 @@ def train():
                 hist.append({"step": step, "ai2d": acc, "n": 150 if step != steps else len(val)})
                 log(f"AI2D check at step {step}: {acc:.3f}")
                 model.train()
+            if step % every == 0 and step != steps:
+                torch.save({"proj": proj.state_dict(), "opt": opt.state_dict(), "rows": i + 1, "before": before,
+                            "hist": hist, "lora": {n: (l.a.detach(), l.b.detach()) for n, l in loras.items()}},
+                           ckpt + ".tmp")
+                os.replace(ckpt + ".tmp", ckpt)
     after = hist[-1]["ai2d"]
     sd = {f"model.multi_modal_projector.{k}": v.detach().float().cpu().contiguous() for k, v in proj.state_dict().items()}
     save_file(sd, os.path.join(out, "projector.safetensors"))
@@ -229,6 +258,8 @@ def train():
         save_file(lo, os.path.join(out, "lora.safetensors"), metadata={"rank": str(rank), "alpha": str(2 * rank)})
     json.dump({"before": before, "after": after, "history": hist, "rank": rank, "lr": lr, "lora_lr": lora_lr,
                "examples": len(rows), "val": len(val)}, open(os.path.join(out, "heal.json"), "w"), indent=1)
+    if os.path.isfile(ckpt):
+        os.remove(ckpt)
     log(f"AI2D check: {before:.3f} -> {after:.3f}; weights in {out}")
 
 
