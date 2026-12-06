@@ -16,6 +16,7 @@ model, which may win back more but can move text scores.
     HEAL_VAL    AI2D check questions (300)                 HEAL_MAXPX  longest image side (768)
     HEAL_SOURCES  comma list of Cauldron subsets (default: the mix in SOURCES)
     HEAL_THREADS  CPU threads (all)                        HEAL_CKPT  save a resume point every N steps (25)
+    HEAL_MAXLEN   longest example in tokens, picture included (2048)
 
 On a GPU the frozen weights run in fp16; on a CPU in bf16 (fast on CPUs with AMX). A stopped run picks up from its
 last resume point (HEAL_OUT/ckpt.pt) when started again with the same settings.
@@ -144,6 +145,7 @@ def train():
     n_val = int(os.environ.get("HEAL_VAL", "300"))
     accum = int(os.environ.get("HEAL_ACCUM", "8"))
     every = int(os.environ.get("HEAL_CKPT", "25"))
+    maxlen = int(os.environ.get("HEAL_MAXLEN", "2048"))
     if os.environ.get("HEAL_THREADS"):
         torch.set_num_threads(int(os.environ["HEAL_THREADS"]))
     os.makedirs(out, exist_ok=True)
@@ -210,12 +212,15 @@ def train():
                                        return_tensors="pt", enable_thinking=False)
         ans = tok(r["a"], add_special_tokens=False)["input_ids"][:384] + end
         ids = torch.cat([inp["input_ids"], torch.tensor([ans])], 1)
-        labels = torch.cat([torch.full_like(inp["input_ids"], -100), torch.tensor([ans])], 1)
         inp["input_ids"], inp["attention_mask"] = ids, torch.ones_like(ids)
         inp = {k: v.to(dev) for k, v in inp.items()}
         try:
-            with torch.autocast(dev.type, dtype=half_type(torch, dev)):
-                loss = model(**inp, labels=labels.to(dev)).loss / accum
+            if ids.shape[1] > maxlen:
+                log(f"skipped an example of {ids.shape[1]} tokens")
+                continue
+            with torch.autocast(dev.type, dtype=half_type(torch, dev)):  # logits for the answer only, not the picture
+                logits = model(**inp, logits_to_keep=len(ans) + 1).logits[0, :-1].float()
+            loss = torch.nn.functional.cross_entropy(logits, torch.tensor(ans, device=dev)) / accum
             scaler.scale(loss).backward()
         except torch.cuda.OutOfMemoryError:
             opt.zero_grad(set_to_none=True)
@@ -235,7 +240,10 @@ def train():
             scaler.update()
             opt.zero_grad(set_to_none=True)
             if step % 50 == 0:
-                log(f"step {step}/{steps} loss {run / seen:.3f} ({(time.time() - t0) / 60:.1f} min)")
+                import resource
+                rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2 ** 20
+                log(f"step {step}/{steps} loss {run / max(1, seen):.3f} ({(time.time() - t0) / 60:.1f} min, "
+                    f"peak RAM {rss:.1f} GB)")
                 run = seen = 0
             if step % max(1, steps // 4) == 0 or step == steps:
                 acc = ai2d_check(torch, model, proc, tok, dev, val[:150] if step != steps else val)
