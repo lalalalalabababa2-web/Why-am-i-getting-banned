@@ -456,7 +456,7 @@ def run_model(name, dev):
     run("gsm8k", lambda: gsm_test(m, gsm8k_items(SIZES["gsm8k"]), False, CHAT_TOKENS))
     if m.proc is not None:                     # models that see pictures
         run("ai2d", lambda: ai2d_test(m))
-    if not name.startswith("Bit"):              # Bit models never think; the others can
+    if not name.startswith("Bit") or os.environ.get("BENCH_THINK_BIT") == "1":   # Bit thinks only with auto-thinking
         run("gsm8k_think", lambda: gsm_test(m, gsm8k_items(SIZES["gsm8k_think"]), True, THINK_TOKENS))
     return res
 
