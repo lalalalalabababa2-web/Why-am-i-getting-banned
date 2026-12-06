@@ -17,6 +17,12 @@ tests (never on the questions the benchmark scores), with Bit's own chat answers
     SKILL_N       examples per source as JSON, e.g. '{"mmlu": 8000, "hellaswag": 5000}' (defaults in N)
     SKILL_TOKENS  padded tokens per forward pass (2048)   SKILL_STEP  examples per optimizer step (32)
     SKILL_HELD    held-out examples per test source for the before/after check (300)
+    SKILL_BUDGET=0 with SKILL_EVAL_EVERY (minutes): no time limit; every so often the benchmark's own questions
+                  (SKILL_TEST sizes, never trained on) are scored, a LoRA is saved, and training stops once every
+                  SKILL_TARGETS score is beaten by SKILL_MARGIN or after SKILL_PATIENCE checks without a better one
+    SKILL_INIT    carry on from an earlier lora.safetensors      SKILL_SKIP_BEFORE=1  no test check before training
+    "mmlu_val" in SKILL_N: MMLU's validation and dev questions (any also in the test left out); SKILL_REPEAT
+                  '{"mmlu_val": 2}' sees them more than once
 
 The learning rate follows the clock: warm-up over the first 3% of the budget, then a cosine to zero at the end, so a
 run stopped by its budget still ends cooled down. Prompts and continuations are tokenised exactly as
@@ -31,12 +37,15 @@ import re
 import sys
 import time
 
-N = {"mmlu": 8000, "hellaswag": 5000, "winogrande": 8000, "gsm8k": 3000, "chat": 3000}
+N = {"mmlu": 8000, "hellaswag": 5000, "winogrande": 8000, "gsm8k": 3000, "chat": 3000, "mmlu_val": 0}
 CHAT_KINDS = ("chat_en", "chat_es", "code", "self_en", "self_es")
 SPLITS = {"mmlu": ("cais/mmlu", "auxiliary_train/train-00000-of-00001.parquet"),
           "hellaswag": ("Rowan/hellaswag", "data/train-00000-of-00001.parquet"),
           "winogrande": ("allenai/winogrande", "winogrande_xl/train-00000-of-00001.parquet"),
-          "gsm8k": ("openai/gsm8k", "main/train-00000-of-00001.parquet")}
+          "gsm8k": ("openai/gsm8k", "main/train-00000-of-00001.parquet"),
+          "mmlu_val": ("cais/mmlu", "all/validation-00000-of-00001.parquet"),
+          "mmlu_dev": ("cais/mmlu", "all/dev-00000-of-00001.parquet"),
+          "mmlu_test": ("cais/mmlu", "all/test-00000-of-00001.parquet")}
 
 
 def log(*a):
@@ -144,6 +153,17 @@ def load_sources(e, held):
         check[src] = examples(e, src, rows[:held])
         train += examples(e, src, rows[held:held + want[src]])
         log(f"{src}: {min(len(rows) - held, want[src])} training examples, {held} held out")
+    if want["mmlu_val"]:                 # MMLU's validation and dev questions (same subjects as its test, other questions)
+        test_q = {r["question"].strip() for r in table("mmlu_test")}
+        rows = [r for r in table("mmlu_val") + table("mmlu_dev") if r["question"].strip() not in test_q]
+        rnd.shuffle(rows)
+        rows = rows[:want["mmlu_val"]]
+        xs = examples(e, "mmlu", rows)
+        for x in xs:
+            x["src"] = "mmlu_val"
+        rep = int(json.loads(os.environ.get("SKILL_REPEAT", "{}")).get("mmlu_val", 1))
+        train += xs * rep
+        log(f"mmlu_val: {len(xs)} validation/dev questions not in the test set, x{rep}")
     gsm = table("gsm8k")
     rnd.shuffle(gsm)
     train += examples(e, "gsm8k", [(r["question"].strip(), gsm_solution(r["answer"])) for r in gsm[:want["gsm8k"]]])
@@ -308,6 +328,13 @@ def train():
         if isinstance(m, torch.nn.Linear) and name.split(".")[-1] in (
                 "q_proj", "k_proj", "v_proj", "o_proj", "w1", "w2", "w3", "in_proj", "out_proj"):
             loras[f"model.language_model.{name}"] = LoRA(torch, m, rank)
+    if os.environ.get("SKILL_INIT"):                   # carry on from an earlier LoRA of this trainer
+        from safetensors.torch import load_file
+        st = load_file(os.environ["SKILL_INIT"])
+        for n, l in loras.items():
+            l.a.data.copy_(st[n + ".lora_a"].to(l.a.device))
+            l.b.data.copy_(st[n + ".lora_b"].to(l.b.device))
+        log(f"started from {os.environ['SKILL_INIT']}")
     params = [p for l in loras.values() for p in (l.a, l.b)]
     log(f"LoRA rank {rank} on {len(loras)} layers, {sum(p.numel() for p in params) / 1e6:.1f}M parameters")
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
@@ -331,7 +358,7 @@ def train():
         save_file(lo, os.path.join(out, name), metadata={"rank": str(rank), "alpha": str(2 * rank)})
 
     hist, best, bad_rounds = [], None, 0
-    if tests:
+    if tests and os.environ.get("SKILL_SKIP_BEFORE") != "1":
         t = time.time()
         sc = check(torch, lm, W, pad, tests, dev, 2 * tokens)
         hist.append({"min": 0, "test": sc})
