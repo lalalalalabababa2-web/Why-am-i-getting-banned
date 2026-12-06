@@ -24,6 +24,9 @@ model, which may win back more but can move text scores.
                   HEAL_TEXT_N how many (as many as there are picture examples)
     HEAL_BUDGET   minutes of training at most; then it stops early and saves (no limit)
     HEAL_LR=0     leaves the projector as it is (train the LoRA only)
+    HEAL_ANSLEN   longest answer trained on, in tokens (384)
+    HEAL_THINK_AUTO=1  prompts end right after "<|im_start|>assistant\n" (the auto-thinking template with thinking
+                  on), and the answers carry their own think block (bit_think_data.py makes such examples)
 
 On a GPU the frozen weights run in fp16; on a CPU in bf16 (fast on CPUs with AMX). A stopped run picks up from its
 last resume point (HEAL_OUT/ckpt.pt) when started again with the same settings.
@@ -237,6 +240,8 @@ def train():
         log(f"{len(rows)} picture + {len(txt)} text examples")
         rows = mixed
     budget = float(os.environ.get("HEAL_BUDGET", "0")) * 60
+    anslen = int(os.environ.get("HEAL_ANSLEN", "384"))
+    think_auto = os.environ.get("HEAL_THINK_AUTO") == "1"
     end = tok("<|im_end|>", add_special_tokens=False)["input_ids"]
     from PIL import Image
     steps = len(rows) // accum
@@ -255,8 +260,8 @@ def train():
             img = Image.open(io.BytesIO(r["img"])).convert("RGB")
             msgs = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": r["q"]}]}]
         inp = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
-                                       return_tensors="pt", enable_thinking=False)
-        ans = tok(tidy(r["a"]), add_special_tokens=False)["input_ids"][:384] + end
+                                       return_tensors="pt", enable_thinking=think_auto)
+        ans = tok(tidy(r["a"]), add_special_tokens=False)["input_ids"][:anslen] + end
         ids = torch.cat([inp["input_ids"], torch.tensor([ans])], 1)
         inp["input_ids"], inp["attention_mask"] = ids, torch.ones_like(ids)
         inp = {k: v.to(dev) for k, v in inp.items()}
