@@ -1,5 +1,7 @@
 """Benchmarks: Bit 1B and Bit 2B against the Qwen models they were made from, on a Kaggle GPU (2 x T4).
 
+On a CPU, BENCH_CPU_BF16=1 runs the weights in bf16 (fast on CPUs with AMX) instead of fp32.
+
 Standard tests, scored the way lm-evaluation-harness scores them (0-shot, log-likelihood of each choice):
   MMLU (all 14,042 test questions), ARC-Challenge and ARC-Easy (test), HellaSwag (3,000 of the validation
   questions), Winogrande (validation), TruthfulQA MC1 (with the usual 6-question primer).
@@ -184,11 +186,14 @@ class Model:
         self.proc = None
         if vision:
             self.proc = native_processor(path)
-        self.amp = dev.type == "cuda"
-        if self.amp:                               # weights in fp16, norms and the rest in fp32, as in training
+        # Weights in fp16 on a GPU (bf16 on a CPU with BENCH_CPU_BF16=1), norms and the rest in fp32, as in training
+        self.half = torch.float16 if dev.type == "cuda" else \
+            torch.bfloat16 if os.environ.get("BENCH_CPU_BF16") == "1" else None
+        self.amp = self.half is not None
+        if self.amp:
             for m in model.modules():
                 if isinstance(m, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)):
-                    m.half()
+                    m.to(self.half)
         model.to(dev).eval()
         self.model = model
         self.lm = model.model.language_model if hasattr(model.model, "language_model") else model.model
@@ -234,7 +239,7 @@ class Model:
         x = torch.full((len(seqs), L), self.pad, dtype=torch.long)
         for i, s in enumerate(seqs):
             x[i, :len(s)] = torch.tensor(s)
-        with torch.no_grad(), torch.autocast(self.dev.type, dtype=torch.float16, enabled=self.amp):
+        with torch.no_grad(), torch.autocast(self.dev.type, dtype=self.half or torch.float16, enabled=self.amp):
             return self.lm(input_ids=x.to(self.dev), use_cache=False).last_hidden_state
 
     def batches(self, lens, budget):
@@ -299,7 +304,7 @@ class Model:
                 x[r, L - len(ids[j]):] = torch.tensor(ids[j])
                 am[r, L - len(ids[j]):] = 1
             try:
-                with torch.no_grad(), torch.autocast(self.dev.type, dtype=torch.float16, enabled=self.amp):
+                with torch.no_grad(), torch.autocast(self.dev.type, dtype=self.half or torch.float16, enabled=self.amp):
                     g = self.model.generate(input_ids=x.to(self.dev), attention_mask=am.to(self.dev),
                                             max_new_tokens=max_new, do_sample=False, eos_token_id=self.stops,
                                             pad_token_id=self.pad)
@@ -368,7 +373,7 @@ def ai2d_test(m):
         inp = m.proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
                                          return_tensors="pt", enable_thinking=False)
         inp = {k: v.to(m.dev) for k, v in inp.items()}
-        with torch.no_grad(), torch.autocast(m.dev.type, dtype=torch.float16, enabled=m.amp):
+        with torch.no_grad(), torch.autocast(m.dev.type, dtype=m.half or torch.float16, enabled=m.amp):
             logits = m.model(**inp, logits_to_keep=1).logits[0, -1].float()
         sc = [float(logits[t]) for t in letters[:len(opts)]]
         right += max(range(len(opts)), key=lambda i: sc[i]) == int(r["answer"])
