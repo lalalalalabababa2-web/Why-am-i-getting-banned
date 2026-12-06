@@ -149,7 +149,7 @@ def eval_():
     import torch
     import bit_bench_kaggle as B
     m = B.Model(os.environ["THINK_MODEL"], torch.device("cuda:0" if torch.cuda.is_available() else "cpu"))
-    n = int(os.environ.get("THINK_N", "200"))
+    n, batch = int(os.environ.get("THINK_N", "200")), int(os.environ.get("THINK_BATCH", "48"))
     gsm = B.gsm8k_items(n)
     easy = [json.loads(l) for l in open(os.environ["THINK_TEXT"], encoding="utf-8")]
     easy = [e["q"] for e in easy if e.get("kind") in EASY_KINDS]
@@ -161,13 +161,14 @@ def eval_():
         return "</think>" in a and a.split("</think>")[0].replace("<think>", "").strip() != ""
 
     for name, think in (("auto", True), ("off", False)):
-        outs = m.generate([m.chat([{"role": "user", "content": q.strip()}], think) for q, _ in gsm], 1536)
+        outs = m.generate([m.chat([{"role": "user", "content": q.strip()}], think) for q, _ in gsm],
+                          int(os.environ.get("THINK_MAX", "1200")), batch=batch)
         right = sum(1 for (q, gold), (a, e) in zip(gsm, outs)
                     if (v := B.gsm_answer(a)) is not None and abs(v - gold) < 1e-6 and (not think or "</think>" in a))
         rep[f"gsm8k_{name}"] = {"acc": right / len(gsm), "thinks": sum(thought(a) for a, _ in outs) / len(gsm),
                                 "finished": sum(e for _, e in outs) / len(gsm)}
         log(name, rep[f"gsm8k_{name}"])
-    outs = m.generate([m.chat([{"role": "user", "content": q}], True) for q in chat], 256)
+    outs = m.generate([m.chat([{"role": "user", "content": q}], True) for q in chat], 256, batch=batch)
     rep["chat_auto"] = {"thinks": sum(thought(a) for a, _ in outs) / len(chat),
                         "samples": [{"q": q, "a": a[:300]} for q, (a, _) in list(zip(chat, outs))[:5]]}
     log("chat auto: thinks on", rep["chat_auto"]["thinks"])
