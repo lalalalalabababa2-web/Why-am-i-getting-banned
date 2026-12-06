@@ -12,6 +12,7 @@ and keeps the base's vision tower and projector untouched, so the result still s
     MERGE_DONOR  text model, HF repo or folder          (default LiquidAI/LFM3-1.7B)
     MERGE_ALPHAS comma list, one output per alpha       (default 0.5)
     MERGE_RULES  JSON [[regex, alpha], ...]             (default none)
+    MERGE_RECIPE JSON file {"alpha": a, "rules": [...]}  (defaults for the two above)
     MERGE_OUT    output folder; with several alphas, MERGE_OUT/a<alpha*100>
     MERGE_TMP    download folder                        (default /tmp/merge)
 
@@ -114,8 +115,9 @@ def merge(base_dir, donor_dir, out_dir, alpha, rules=()):
 def main():
     base = fetch(os.environ.get("MERGE_BASE", "adriandj3/Liquid-Fusion-VL-2B"))
     donor = fetch(os.environ.get("MERGE_DONOR", "LiquidAI/LFM3-1.7B"))
-    alphas = [float(a) for a in os.environ.get("MERGE_ALPHAS", "0.5").split(",")]
-    rules = json.loads(os.environ.get("MERGE_RULES", "[]"))
+    recipe = json.load(open(os.environ["MERGE_RECIPE"])) if os.environ.get("MERGE_RECIPE") else {}
+    alphas = [float(a) for a in os.environ.get("MERGE_ALPHAS", str(recipe.get("alpha", 0.5))).split(",")]
+    rules = json.loads(os.environ["MERGE_RULES"]) if os.environ.get("MERGE_RULES") else recipe.get("rules", [])
     out = os.environ.get("MERGE_OUT", os.path.join(TMP, "out"))
     for a in alphas:
         dst = out if len(alphas) == 1 else os.path.join(out, f"a{round(a * 100)}")
