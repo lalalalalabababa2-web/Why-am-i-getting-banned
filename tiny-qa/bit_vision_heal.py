@@ -17,6 +17,7 @@ model, which may win back more but can move text scores.
     HEAL_SOURCES  comma list of Cauldron subsets (default: the mix in SOURCES)
     HEAL_THREADS  CPU threads (all)                        HEAL_CKPT  save a resume point every N steps (25)
     HEAL_MAXLEN   longest example in tokens, picture included (2048)
+    HEAL_BEFORE   the AI2D check before training, when already known (skips running it)
 
 On a GPU the frozen weights run in fp16; on a CPU in bf16 (fast on CPUs with AMX). A stopped run picks up from its
 last resume point (HEAL_OUT/ckpt.pt) when started again with the same settings.
@@ -32,6 +33,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 
@@ -44,6 +46,13 @@ AI2D_VAL = ("lmms-lab/ai2d", "data/test-00001-of-00002.parquet")
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def tidy(a):
+    """'Answer: B' -> 'B'. The Cauldron prefixes multiple-choice answers; training on that teaches the model to open
+    with 'Answer:' instead of the letter, which cost 24 points on the AI2D check (letter scored first)."""
+    m = re.fullmatch(r"Answer:\s*([A-Z])\.?", a.strip())
+    return m.group(1) if m else a
 
 
 def shrink(b, maxpx):
@@ -191,6 +200,9 @@ def train():
         opt.load_state_dict(c["opt"])
         start, before, hist = c["rows"], c["before"], c["hist"]
         log(f"resuming after {start} examples (step {start // accum})")
+    elif os.environ.get("HEAL_BEFORE"):              # the check before training, already known for this model
+        before, start = float(os.environ["HEAL_BEFORE"]), 0
+        hist = [{"step": 0, "ai2d": before}]
     else:
         before = ai2d_check(torch, model, proc, tok, dev, val)
         log(f"AI2D check before: {before:.3f} on {len(val)}")
@@ -210,7 +222,7 @@ def train():
         msgs = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": r["q"]}]}]
         inp = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
                                        return_tensors="pt", enable_thinking=False)
-        ans = tok(r["a"], add_special_tokens=False)["input_ids"][:384] + end
+        ans = tok(tidy(r["a"]), add_special_tokens=False)["input_ids"][:384] + end
         ids = torch.cat([inp["input_ids"], torch.tensor([ans])], 1)
         inp["input_ids"], inp["attention_mask"] = ids, torch.ones_like(ids)
         inp = {k: v.to(dev) for k, v in inp.items()}
@@ -245,7 +257,7 @@ def train():
                 log(f"step {step}/{steps} loss {run / max(1, seen):.3f} ({(time.time() - t0) / 60:.1f} min, "
                     f"peak RAM {rss:.1f} GB)")
                 run = seen = 0
-            if step % max(1, steps // 4) == 0 or step == steps:
+            if step % max(1, steps // 4) == 0 or step in (50, steps):     # step 50: catch a bad run early
                 acc = ai2d_check(torch, model, proc, tok, dev, val[:150] if step != steps else val)
                 hist.append({"step": step, "ai2d": acc, "n": 150 if step != steps else len(val)})
                 log(f"AI2D check at step {step}: {acc:.3f}")
