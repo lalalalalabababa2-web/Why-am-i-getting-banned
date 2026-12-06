@@ -137,6 +137,34 @@ def examples(e, src, rows):
     return out
 
 
+def mmlu_clean(rows, test):
+    """MMLU validation/dev questions that are not copies or near-copies of a test question: not the same text once
+    case and punctuation are ignored, under 80% of the same words as any test question of the same subject, and not
+    the same four answers as a test question unless those answers are a template shared by several test questions."""
+    import collections
+
+    def norm(x):
+        return re.sub(r"[^a-z0-9]+", " ", x.lower()).strip()
+
+    tq = {norm(r["question"]) for r in test}
+    words = collections.defaultdict(list)
+    choices = collections.Counter()
+    for r in test:
+        words[r["subject"]].append(set(norm(r["question"]).split()))
+        choices[tuple(sorted(norm(c) for c in r["choices"]))] += 1
+    keep, dropped = [], 0
+    for r in rows:
+        w = set(norm(r["question"]).split())
+        ch = tuple(sorted(norm(c) for c in r["choices"]))
+        if (norm(r["question"]) in tq or 1 <= choices[ch] <= 3
+                or any(len(w & x) / max(1, len(w | x)) >= 0.8 for x in words[r["subject"]])):
+            dropped += 1
+            continue
+        keep.append(r)
+    log(f"MMLU validation/dev: {dropped} of {len(rows)} left out as copies or near-copies of test questions")
+    return keep
+
+
 def load_sources(e, held):
     want = {**N, **json.loads(os.environ.get("SKILL_N", "{}"))}
     train, check = [], {}
@@ -154,8 +182,7 @@ def load_sources(e, held):
         train += examples(e, src, rows[held:held + want[src]])
         log(f"{src}: {min(len(rows) - held, want[src])} training examples, {held} held out")
     if want["mmlu_val"]:                 # MMLU's validation and dev questions (same subjects as its test, other questions)
-        test_q = {r["question"].strip() for r in table("mmlu_test")}
-        rows = [r for r in table("mmlu_val") + table("mmlu_dev") if r["question"].strip() not in test_q]
+        rows = mmlu_clean(table("mmlu_val") + table("mmlu_dev"), table("mmlu_test"))
         rnd.shuffle(rows)
         rows = rows[:want["mmlu_val"]]
         xs = examples(e, "mmlu", rows)
@@ -163,7 +190,7 @@ def load_sources(e, held):
             x["src"] = "mmlu_val"
         rep = int(json.loads(os.environ.get("SKILL_REPEAT", "{}")).get("mmlu_val", 1))
         train += xs * rep
-        log(f"mmlu_val: {len(xs)} validation/dev questions not in the test set, x{rep}")
+        log(f"mmlu_val: {len(xs)} validation/dev questions with no near-copy in the test set, x{rep}")
     gsm = table("gsm8k")
     rnd.shuffle(gsm)
     train += examples(e, "gsm8k", [(r["question"].strip(), gsm_solution(r["answer"])) for r in gsm[:want["gsm8k"]]])
