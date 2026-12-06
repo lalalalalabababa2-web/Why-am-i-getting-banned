@@ -51,10 +51,10 @@ class AboutActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(24), dp(16), dp(24), dp(8))
         }
-        hero.addView(text("✦", 40f, Palette.accent).apply { gravity = Gravity.CENTER })
-        hero.addView(text("Nyx", 26f, bold = true).apply {
+        hero.addView(Moon(this), lp(dp(56), dp(56)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        hero.addView(text("Nyx", 28f, bold = true).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(2))
+            setPadding(0, dp(12), 0, dp(4))
         })
         hero.addView(text("Version ${BuildConfig.VERSION_NAME} · llama.cpp ${BuildConfig.LLAMA_CPP_VERSION}", 13f, Palette.text3).apply {
             gravity = Gravity.CENTER

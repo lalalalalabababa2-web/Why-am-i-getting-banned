@@ -1,21 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A crescent moon with a small star beside it. -->
+<!-- A flat crescent moon with a small round star beside it, in moonlight white. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <!-- a soft glow behind the moon -->
-    <path android:pathData="M54,54m-30,0a30,30 0,1 1,60 0a30,30 0,1 1,-60 0">
-        <aapt:attr name="android:fillColor">
-            <gradient android:type="radial" android:centerX="50" android:centerY="56" android:gradientRadius="30"
-                android:startColor="#40B9A8FF" android:endColor="#00B9A8FF" />
-        </aapt:attr>
-    </path>
-    <path android:pathData="M51.88,30.09 A24,24 0 1,0 76.86,61.32 A20,20 0 1,1 51.88,30.09 Z">
-        <aapt:attr name="android:fillColor">
-            <gradient android:type="linear" android:startX="34" android:startY="36" android:endX="72" android:endY="78"
-                android:startColor="#FFFFFF" android:endColor="#B9A8FF" />
-        </aapt:attr>
-    </path>
-    <path android:fillColor="#E6DEFF"
-        android:pathData="M74,30 C74.5,34.6 76.4,36.5 81,37 C76.4,37.5 74.5,39.4 74,44 C73.5,39.4 71.6,37.5 67,37 C71.6,36.5 73.5,34.6 74,30 Z" />
+    <path android:fillColor="#ECE9E2" android:pathData="M51.88,30.09 A24,24 0 1,0 76.86,61.32 A20,20 0 1,1 51.88,30.09 Z" />
+    <path android:fillColor="#ECE9E2" android:fillAlpha="0.7" android:pathData="M74,37m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0" />
 </vector>

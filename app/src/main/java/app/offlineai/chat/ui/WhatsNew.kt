@@ -7,9 +7,11 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 22
+    const val VERSION = 23
 
     private val ITEMS = listOf(
+        "A quieter look" to "The glowing ball is now a flat moon, labels are no longer in capitals, buttons are less round, " +
+            "spacing is even, grey text is easier to read, and taps settle without bouncing.",
         "Changes, not rewrites" to "Ask for a change to code in the chat (\"fix the crash\", \"add a score\") and the model " +
             "writes only the changed lines; Nyx puts them into the code and shows it whole. Seconds instead of minutes " +
             "for a long file. Settings, Replies, to turn it off.",

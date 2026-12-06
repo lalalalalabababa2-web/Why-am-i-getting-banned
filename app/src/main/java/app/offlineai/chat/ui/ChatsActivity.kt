@@ -81,12 +81,12 @@ class ChatsActivity : AppCompatActivity() {
             textSize = 15f * Palette.fontScale
             isSingleLine = true
             background = rounded(Palette.surface2, dp(20).toFloat(), dp(1), Palette.border)
-            setPadding(dp(40), dp(9), dp(14), dp(9))
+            setPadding(dp(40), dp(8), dp(16), dp(8))
             setCompoundDrawablesRelativeWithIntrinsicBounds(
                 ContextCompat.getDrawable(context, R.drawable.ic_search)?.mutate()?.apply { setTint(Palette.text3) }, null, null, null,
             )
             compoundDrawablePadding = dp(8)
-            setPaddingRelative(dp(12), dp(9), dp(14), dp(9))
+            setPaddingRelative(dp(12), dp(8), dp(16), dp(8))
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}

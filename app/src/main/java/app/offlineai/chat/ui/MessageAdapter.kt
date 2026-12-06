@@ -158,7 +158,7 @@ class MessageAdapter(
                 setColor(androidx.core.graphics.ColorUtils.blendARGB(Palette.surface2, Palette.accent, if (Palette.dark) 0.22f else 0.14f))
                 cornerRadii = floatArrayOf(r, r, r, r, ctx.dp(6).toFloat(), ctx.dp(6).toFloat(), r, r)
             }
-            setPadding(ctx.dp(16), ctx.dp(11), ctx.dp(16), ctx.dp(11))
+            setPadding(ctx.dp(16), ctx.dp(12), ctx.dp(16), ctx.dp(12))
             maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.82).toInt()
         }
         private var mediaShown: List<app.offlineai.chat.data.Attachment>? = null
@@ -265,7 +265,7 @@ class MessageAdapter(
         private val chevron = ImageView(ctx)
         private val thinkLabel = ctx.text("", 13f, Palette.text3, bold = true)
         private val thinkHeader = LinearLayout(ctx)
-        private val thinkBody = ctx.text("", 13.5f, Palette.text2)
+        private val thinkBody = ctx.text("", 14f, Palette.text2)
         private val thinkWrap = LinearLayout(ctx)
         private val content = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         private val waiting = ctx.text("", 14f, Palette.text3)

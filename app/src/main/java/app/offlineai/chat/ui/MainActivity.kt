@@ -270,11 +270,10 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
             gravity = Gravity.CENTER
             setPadding(dp(32), dp(16), dp(32), dp(48))
         }
-        empty.addView(Orb(this), lp(dp(88), dp(88)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        empty.addView(Moon(this), lp(dp(56), dp(56)).apply { gravity = Gravity.CENTER_HORIZONTAL })
         empty.addView(text("Nyx", 28f, bold = true).apply {
             gravity = Gravity.CENTER
-            letterSpacing = -0.02f
-            setPadding(0, dp(14), 0, dp(6))
+            setPadding(0, dp(16), 0, dp(8))
         }, lp(MATCH, WRAP))
         emptyText = text("", 15f, Palette.text2).apply { gravity = Gravity.CENTER }
         empty.addView(emptyText, lp(MATCH, WRAP))
@@ -473,7 +472,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
                 true
             }
         }
-        send.pressable(0.86f)
+        send.pressable(0.92f)
         tools.addView(send, lp(dp(44), dp(44)))
         val capsule = FrameLayout(this).apply {
             elevation = dp(4).toFloat()
@@ -814,7 +813,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
     private fun chip(icon: Int, label: String, onClick: () -> Unit): TextView = text(label, 13f, Palette.text2, bold = true).apply {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(10), 0, dp(12), 0)
-        compoundDrawablePadding = dp(5)
+        compoundDrawablePadding = dp(6)
         tag = icon
         setOnClickListener { onClick() }
         pressable()
@@ -824,7 +823,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         val color = if (on) Palette.accent else Palette.text3
         c.text = label
         c.setTextColor(color)
-        val d = ContextCompat.getDrawable(this, c.tag as Int)?.mutate()?.apply { setTint(color); setBounds(0, 0, dp(17), dp(17)) }
+        val d = ContextCompat.getDrawable(this, c.tag as Int)?.mutate()?.apply { setTint(color); setBounds(0, 0, dp(16), dp(16)) }
         c.setCompoundDrawablesRelative(d, null, null, null)
         c.background = if (on) rounded(androidx.core.graphics.ColorUtils.setAlphaComponent(Palette.accent, 0x2E), dp(17).toFloat())
         else rounded(0, dp(17).toFloat(), dp(1), androidx.core.graphics.ColorUtils.setAlphaComponent(Palette.borderStrong, 0x80))

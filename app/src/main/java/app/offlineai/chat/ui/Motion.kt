@@ -102,9 +102,9 @@ object Motion {
 
     /**
      * The view gives a little under the finger and springs back: pressed, it shrinks to [scale];
-     * let go, it returns with a slight overshoot. Clicks go through as before.
+     * let go, it settles back without bouncing. Clicks go through as before.
      */
-    fun pressable(v: View, scale: Float = 0.96f) {
+    fun pressable(v: View, scale: Float = 0.97f) {
         v.setOnTouchListener { view, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> if (view.isEnabled) press(view).animateTo(scale)
@@ -115,21 +115,21 @@ object Motion {
     }
 
     private fun press(v: View): Spring = presses.getOrPut(v) {
-        Spring(stiffness = 700f, damping = 30f, rest = 0.001f) { s ->
+        Spring(stiffness = 700f, damping = 53f, rest = 0.001f) { s ->
             v.scaleX = s
             v.scaleY = s
         }.also { it.snap(1f) }
     }
 
     /** Arrives: fades in while rising [fromDp] and growing from [fromScale]. */
-    fun enter(v: View, fromDp: Int = 14, fromScale: Float = 0.98f, delayMs: Long = 0) {
+    fun enter(v: View, fromDp: Int = 8, fromScale: Float = 0.98f, delayMs: Long = 0) {
         if (!enabled()) return
         val dy = v.dp(fromDp).toFloat()
         v.alpha = 0f
         v.translationY = dy
         v.scaleX = fromScale
         v.scaleY = fromScale
-        val s = Spring(stiffness = 300f, damping = 28f, rest = 0.002f) { p ->
+        val s = Spring(stiffness = 300f, damping = 35f, rest = 0.002f) { p ->
             v.alpha = p.coerceIn(0f, 1f)
             v.translationY = dy * (1f - p)
             val k = fromScale + (1f - fromScale) * p
@@ -140,9 +140,9 @@ object Motion {
     }
 
     /** A quick pop for something that changed in place (an icon swapped, a count went up). */
-    fun pop(v: View, from: Float = 0.82f) {
+    fun pop(v: View, from: Float = 0.9f) {
         if (!enabled()) return
-        val s = Spring(stiffness = 600f, damping = 22f, rest = 0.001f) { k ->
+        val s = Spring(stiffness = 600f, damping = 49f, rest = 0.001f) { k ->
             v.scaleX = k
             v.scaleY = k
         }
@@ -151,4 +151,4 @@ object Motion {
     }
 }
 
-fun <T : View> T.pressable(scale: Float = 0.96f): T = apply { Motion.pressable(this, scale) }
+fun <T : View> T.pressable(scale: Float = 0.97f): T = apply { Motion.pressable(this, scale) }

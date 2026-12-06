@@ -4,13 +4,11 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.RadialGradient
-import android.graphics.Shader
+import android.graphics.Path
 import android.view.View
 import android.view.animation.LinearInterpolator
 import androidx.core.graphics.ColorUtils
 import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.sin
 
 /**
@@ -62,33 +60,32 @@ abstract class Animated(context: Context, private val periodMs: Long) : View(con
     }
 }
 
-/** The app's mark: a soft ball of the accent colour that slowly breathes, two lights drifting over it. */
-class Orb(context: Context) : Animated(context, 7000) {
+/**
+ * The app's mark: a flat crescent moon in one colour, still. Nyx is the night, so the moon is
+ * the one detail that is only hers: on the empty chat and the empty picture.
+ */
+class Moon(context: Context, private val color: () -> Int = { Palette.accent }) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shape = Path()
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        val r = minOf(w, h) * 0.42f
+        // a little right of centre: the crescent's weight sits to the left
+        val cx = w / 2f + r * 0.08f
+        val cy = h / 2f
+        shape.reset()
+        shape.addCircle(cx, cy, r, Path.Direction.CW)
+        val cut = Path().apply { addCircle(cx + r * 0.42f, cy - r * 0.3f, r * 0.84f, Path.Direction.CW) }
+        shape.op(cut, Path.Op.DIFFERENCE)
+    }
 
     override fun onDraw(canvas: Canvas) {
-        val cx = width / 2f
-        val cy = height / 2f
-        val a = (phase * 2 * PI).toFloat()
-        val r = minOf(cx, cy) * (0.86f + 0.05f * sin(a))
-        val accent = Palette.accent
-        val deep = ColorUtils.blendARGB(accent, if (Palette.dark) 0xFF10131A.toInt() else 0xFF2A3550.toInt(), 0.55f)
-        val light = ColorUtils.blendARGB(accent, 0xFFFFFFFF.toInt(), 0.55f)
-        // a glow around it
-        paint.shader = RadialGradient(cx, cy, r * 1.15f, intArrayOf(ColorUtils.setAlphaComponent(accent, 70), 0), floatArrayOf(0.6f, 1f), Shader.TileMode.CLAMP)
-        canvas.drawCircle(cx, cy, r * 1.15f, paint)
-        // the ball
-        paint.shader = RadialGradient(cx - r * 0.3f, cy - r * 0.35f, r * 1.5f, intArrayOf(light, accent, deep), floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
-        canvas.drawCircle(cx, cy, r * 0.86f, paint)
-        // two lights drifting across it
-        for (k in 0..1) {
-            val t = a + k * PI.toFloat()
-            val lx = cx + cos(t) * r * 0.32f
-            val ly = cy + sin(t * 1f) * r * 0.26f
-            paint.shader = RadialGradient(lx, ly, r * 0.5f, intArrayOf(ColorUtils.setAlphaComponent(0xFFFFFFFF.toInt(), if (k == 0) 90 else 40), 0), null, Shader.TileMode.CLAMP)
-            canvas.drawCircle(cx, cy, r * 0.86f, paint)
-        }
-        paint.shader = null
+        paint.color = color()
+        canvas.drawPath(shape, paint)
     }
 }
 

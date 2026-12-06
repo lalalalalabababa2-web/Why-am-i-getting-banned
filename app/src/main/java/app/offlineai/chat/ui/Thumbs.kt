@@ -98,7 +98,7 @@ object Thumbs {
             })
             if (a.kind == "file" && sizeDp >= 64) {
                 // its name, shortened to fit under the icon
-                box.addView(ctx.text(a.name, 10f, Palette.text2).apply {
+                box.addView(ctx.text(a.name, 11f, Palette.text2).apply {
                     maxLines = 2
                     ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
                     gravity = Gravity.CENTER
@@ -113,7 +113,7 @@ object Thumbs {
                 11f, 0xFFFFFFFF.toInt(), bold = true,
             ).apply {
                 background = rounded(0x99000000.toInt(), ctx.dp(6).toFloat())
-                setPadding(ctx.dp(5), ctx.dp(1), ctx.dp(5), ctx.dp(1))
+                setPadding(ctx.dp(6), ctx.dp(2), ctx.dp(6), ctx.dp(2))
             }
             frame.addView(badge, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.START).apply { setMargins(ctx.dp(4), 0, 0, ctx.dp(4)) })
@@ -121,13 +121,13 @@ object Thumbs {
         if (onRemove != null) {
             val x = ImageView(ctx).apply {
                 setImageDrawable(ContextCompat.getDrawable(ctx, R.drawable.ic_close)?.mutate()?.apply { setTint(0xFFFFFFFF.toInt()) })
-                background = rounded(0xAA000000.toInt(), ctx.dp(11).toFloat())
-                setPadding(ctx.dp(3), ctx.dp(3), ctx.dp(3), ctx.dp(3))
+                background = rounded(0xAA000000.toInt(), ctx.dp(12).toFloat())
+                setPadding(ctx.dp(4), ctx.dp(4), ctx.dp(4), ctx.dp(4))
                 contentDescription = "Remove"
                 setOnClickListener { onRemove() }
             }
-            frame.addView(x, FrameLayout.LayoutParams(ctx.dp(22), ctx.dp(22), Gravity.TOP or Gravity.END).apply {
-                setMargins(0, ctx.dp(3), ctx.dp(3), 0)
+            frame.addView(x, FrameLayout.LayoutParams(ctx.dp(24), ctx.dp(24), Gravity.TOP or Gravity.END).apply {
+                setMargins(0, ctx.dp(4), ctx.dp(4), 0)
             })
         }
         if (onClick != null) frame.setOnClickListener { onClick() }

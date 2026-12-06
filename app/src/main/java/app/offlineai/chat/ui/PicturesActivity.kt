@@ -171,9 +171,9 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             visibility = View.GONE
         }
         canvasFrame.addView(canvas, FrameLayout.LayoutParams(MATCH, MATCH))
-        val glow = Orb(this)
-        glow.tag = "orb"
-        canvasFrame.addView(glow, FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER))
+        val mark = Moon(this) { Palette.borderStrong }
+        mark.tag = "orb"
+        canvasFrame.addView(mark, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER))
         studio.addView(canvasFrame, LinearLayout.LayoutParams(MATCH, 0).apply { height = squareSide() })
 
         status = text("", 14f, Palette.text2).apply {
@@ -245,7 +245,8 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             // like the chat's box: a 56 dp pill with the button's circle 8 dp from its edge all round
             setPadding(dp(20), dp(6), dp(6), dp(6))
             background = rounded(Palette.surface1, dp(28).toFloat(), dp(1), Palette.border)
-            elevation = dp(3).toFloat()
+            // depth from the surface step and its hairline on dark, a soft shadow only on light
+            elevation = if (Palette.dark) 0f else dp(2).toFloat()
         }
         prompt = EditText(this).apply {
             hint = "Describe a picture"
@@ -264,7 +265,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             background = android.graphics.drawable.InsetDrawable(rounded(Palette.accent, dp(20).toFloat()), dp(2))
             contentDescription = "Make the picture"
             setOnClickListener { start(null) }
-        }.pressable(0.86f)
+        }.pressable(0.92f)
         box.addView(make, lp(dp(44), dp(44)))
         wrap.addView(box, lp(MATCH, WRAP))
         setMakeIcon()
@@ -280,7 +281,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     private fun chip(label: String, onClick: () -> Unit): TextView = text(label, 13f, Palette.text, bold = true).apply {
         gravity = Gravity.CENTER
         background = ripple(rounded(Palette.surface2, dp(16).toFloat(), dp(1), Palette.border), dp(16).toFloat())
-        setPadding(dp(14), dp(7), dp(14), dp(7))
+        setPadding(dp(16), dp(8), dp(16), dp(8))
         setOnClickListener { onClick() }
         pressable()
     }

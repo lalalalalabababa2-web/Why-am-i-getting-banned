@@ -96,7 +96,7 @@ object Palette {
         if (dark) {
             bg = 0xFF0E0F11.toInt(); surface1 = 0xFF17181B.toInt(); surface2 = 0xFF1F2124.toInt(); surface3 = 0xFF2A2C31.toInt()
             border = 0xFF26282C.toInt(); borderStrong = 0xFF3A3D43.toInt()
-            text = 0xFFE6E7E9.toInt(); text2 = 0xFFA4A7AC.toInt(); text3 = 0xFF70747A.toInt()
+            text = 0xFFE6E7E9.toInt(); text2 = 0xFFA4A7AC.toInt(); text3 = 0xFF80848B.toInt()
             this.accent = system?.first ?: accent.dark; onAccent = 0xFF101418.toInt()
             positive = 0xFF7FB08A.toInt(); caution = 0xFFD4A24C.toInt(); danger = 0xFFD4706C.toInt()
             ripple = 0x1FFFFFFF; codeBg = 0xFF17181A.toInt(); inlineCode = 0xFFD9DCE0.toInt()
@@ -104,7 +104,7 @@ object Palette {
         } else {
             bg = 0xFFF1F2F4.toInt(); surface1 = 0xFFF9FAFB.toInt(); surface2 = 0xFFFFFFFF.toInt(); surface3 = 0xFFE6E8EB.toInt()
             border = 0xFFDDE0E4.toInt(); borderStrong = 0xFFC2C6CC.toInt()
-            text = 0xFF1A1B1D.toInt(); text2 = 0xFF51555B.toInt(); text3 = 0xFF7D828A.toInt()
+            text = 0xFF1A1B1D.toInt(); text2 = 0xFF51555B.toInt(); text3 = 0xFF6A6F77.toInt()
             this.accent = system?.second ?: accent.light; onAccent = 0xFFFFFFFF.toInt()
             positive = 0xFF2C7748.toInt(); caution = 0xFF8F6208.toInt(); danger = 0xFFB33F3A.toInt()
             ripple = 0x16000000; codeBg = 0xFFF6F7F8.toInt(); inlineCode = 0xFF2A2C30.toInt()
@@ -178,10 +178,10 @@ fun Context.iconButton(icon: Int, description: String, tint: Int = Palette.text2
         scaleType = android.widget.ImageView.ScaleType.CENTER
         layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
         setOnClickListener { onClick() }
-        pressable(0.88f)
+        pressable(0.92f)
     }
 
-/** A pill-shaped button. Primary ones are filled with the accent. */
+/** A button. Primary ones are filled with the accent. */
 fun Context.pill(label: String, primary: Boolean = false, danger: Boolean = false, onClick: () -> Unit): TextView =
     text(label, 14f, when {
         primary -> Palette.onAccent
@@ -189,11 +189,11 @@ fun Context.pill(label: String, primary: Boolean = false, danger: Boolean = fals
         else -> Palette.text
     }, bold = true).apply {
         gravity = Gravity.CENTER
-        val r = dp(20).toFloat()
+        val r = dp(10).toFloat()
         background = ripple(
             if (primary) rounded(Palette.accent, r) else rounded(Palette.surface2, r, dp(1), Palette.border), r,
         )
-        setPadding(dp(18), dp(9), dp(18), dp(9))
+        setPadding(dp(20), dp(8), dp(20), dp(8))
         minHeight = dp(40)
         isClickable = true
         isFocusable = true
@@ -280,16 +280,15 @@ fun Activity.topBar(title: String): LinearLayout = LinearLayout(this).apply {
     addView(iconButton(R.drawable.ic_back, "Back") { finish() })
     addView(text(title, 22f, bold = true).apply {
         setPadding(dp(4), 0, 0, 0)
-        letterSpacing = -0.01f
         // one line whatever shares the bar with it (squeezed, it would wrap letter by letter)
         maxLines = 1
         ellipsize = android.text.TextUtils.TruncateAt.END
     }, lp(0, WRAP, 1f))
 }
 
-fun Context.sectionTitle(s: String): TextView = text(s.uppercase(), 12f, Palette.text3, bold = true).apply {
-    letterSpacing = 0.06f
-    setPadding(dp(20), dp(20), dp(20), dp(8))
+/** A section's label, in sentence case: closer to its own items than to the section above. */
+fun Context.sectionTitle(s: String): TextView = text(s, 13f, Palette.text2, bold = true).apply {
+    setPadding(dp(20), dp(24), dp(20), dp(8))
 }
 
 fun Context.card(): LinearLayout = LinearLayout(this).apply {

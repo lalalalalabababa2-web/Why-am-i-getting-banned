@@ -77,7 +77,7 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                     ?.mutate()?.apply { setTint(Palette.text3) }, null, null, null,
             )
             compoundDrawablePadding = dp(8)
-            setPaddingRelative(dp(12), dp(9), dp(14), dp(9))
+            setPaddingRelative(dp(12), dp(8), dp(16), dp(8))
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -332,8 +332,8 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             if (abilities.isNotEmpty()) {
                 val chips = FlowLayout(this@ModelsActivity, 6)
                 for (a in abilities) {
-                    chips.addView(text(a, 11f, if (a == "Uncensored" || a == "Big") Palette.text2 else Palette.accent, bold = true).apply {
-                        background = rounded(Palette.surface2, dp(10).toFloat(), dp(1), Palette.border)
+                    chips.addView(text(a, 12f, Palette.text2).apply {
+                        background = rounded(Palette.surface2, dp(6).toFloat(), dp(1), Palette.border)
                         setPadding(dp(8), dp(2), dp(8), dp(2))
                     })
                 }
