@@ -1,6 +1,7 @@
 // Alibaba's MNN-LLM for models exported to MNN (a folder: config.json, llm.mnn, llm.mnn.weight,
-// the tokenizer). MNN keeps what it has read between replies (its prompt cache): a reply that
-// follows on from the last one reads only the new message.
+// the tokenizer). What the model has read stays in its memory between replies: the next reply
+// keeps the part of the conversation that is the same and reads only what is new. (Done here,
+// not with MNN's own prompt cache, which divides by zero on Qwen3 follow-ups in 3.6.2.)
 #include "mnn_engine.h"
 
 #include <llm/llm.hpp>
@@ -9,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <ostream>
 #include <streambuf>
 
@@ -24,6 +26,7 @@ std::string g_config, g_cache_dir, g_sampling;
 int g_n_ctx = 4096, g_threads = 4;
 bool g_gpu = false;
 std::atomic<bool> g_stop{false};
+std::vector<int> g_tokens;  // what MNN's memory holds, token by token
 
 using clk = std::chrono::steady_clock;
 
@@ -110,7 +113,7 @@ std::string open(const std::string & sampling) {
     g_llm = Llm::createLLM(g_config);
     if (!g_llm) return "MNN could not read the model's config.json.";
     std::string cfg = "{\"thread_num\":" + std::to_string(g_threads) + ",\"backend_type\":\"" + (g_gpu ? "opencl" : "cpu") +
-                      "\",\"precision\":\"low\",\"memory\":\"low\",\"reuse_kv\":true,\"prompt_cache\":true,\"tmp_path\":\"" +
+                      "\",\"precision\":\"low\",\"memory\":\"low\",\"reuse_kv\":true,\"tmp_path\":\"" +
                       esc(g_cache_dir) + "\"" + (sampling.empty() ? "" : "," + sampling) + "}";
     g_llm->set_config(cfg);
     if (!g_llm->load()) {
@@ -129,6 +132,7 @@ std::string open(const std::string & sampling) {
             "<|im_end|>\\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\\n{%- endif -%}\"}}");
     }
     g_sampling = sampling;
+    g_tokens.clear();
     return "";
 }
 
@@ -166,18 +170,35 @@ std::string chat(const std::vector<Msg> & msgs_in, const Params & p, const Promp
     for (const auto & m : msgs_in) msgs.emplace_back(m.role, m.content);
     const int room = std::min(std::max(p.max_tokens, 64), g_n_ctx / 2);
     int dropped = 0;
-    int n_prompt = (int) g_llm->tokenizer_encode(g_llm->apply_chat_template(msgs)).size();
-    while (n_prompt > g_n_ctx - room) {
+    std::vector<int> full = g_llm->tokenizer_encode(g_llm->apply_chat_template(msgs));
+    while ((int) full.size() > g_n_ctx - room) {
         auto first = std::find_if(msgs.begin(), msgs.end(), [](const auto & m) { return m.first != "system"; });
         if (first == msgs.end() || first + 1 >= msgs.end()) break;  // only the last message is left
         msgs.erase(first);
         dropped++;
-        n_prompt = (int) g_llm->tokenizer_encode(g_llm->apply_chat_template(msgs)).size();
+        full = g_llm->tokenizer_encode(g_llm->apply_chat_template(msgs));
     }
+    if (full.empty()) return fail("The model's chat format gave nothing to read.");
+    const int n_prompt = (int) full.size();
+
+    // keep what MNN already holds of this conversation; let the rest go and read only what is new
+    if (g_tokens.size() != g_llm->getCurrentHistory()) {
+        g_llm->reset();  // out of step (after an error): start clean
+        g_tokens.clear();
+    }
+    size_t keep = 0;
+    while (keep < g_tokens.size() && keep < full.size() && g_tokens[keep] == full[keep]) keep++;
+    if (keep == full.size()) keep--;  // at least one token to read, for the first word's odds
+    if (keep < g_tokens.size()) {
+        if (keep == 0) g_llm->reset();
+        else g_llm->eraseHistory(keep, 0);
+        g_tokens.resize(keep);
+    }
+    std::vector<int> feed(full.begin() + keep, full.end());
 
     auto * ctx = context();
     ctx->status = LlmStatus::RUNNING;  // after a stop or an error MNN refuses to go on otherwise
-    if (on_prompt) on_prompt(0, n_prompt);
+    if (on_prompt) on_prompt((int) keep, n_prompt);
 
     std::string content, pending;
     double t_first = 0;
@@ -196,17 +217,26 @@ std::string chat(const std::vector<Msg> & msgs_in, const Params & p, const Promp
         if (on_text) on_text(out, ctx->gen_seq_len);
     };
     std::ostream os(&sink);
-    g_llm->response(msgs, &os, "", p.max_tokens);
+    g_llm->response(feed, &os, "", p.max_tokens);
     if (!pending.empty()) content += pending;
 
+    // what MNN's memory now holds: the prompt, then the words written (the last one sampled is
+    // not read back in)
+    {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        g_tokens.insert(g_tokens.end(), feed.begin(), feed.end());
+        g_tokens.insert(g_tokens.end(), ctx->output_tokens.begin(), ctx->output_tokens.end());
+    }
+    const size_t held = g_llm->getCurrentHistory();
+    if (held <= g_tokens.size()) g_tokens.resize(held);
+    else g_tokens.clear();  // cannot tell: the next reply starts clean (the check above)
+
     const int n_gen = ctx->gen_seq_len;
-    const int n_total = std::max(ctx->all_seq_len - n_gen, 0);
-    const int n_read = std::max(ctx->prompt_len, 0);
-    const int reused = std::max(n_total - n_read, 0);
     std::string stop = "eos";
     if (g_stop || ctx->status == LlmStatus::USER_CANCEL) stop = "stopped";
     else if (ctx->status == LlmStatus::INTERNAL_ERROR) stop = "error";
     else if (ctx->status == LlmStatus::MAX_TOKENS_FINISHED || n_gen >= p.max_tokens) stop = "length";
+    const int n_read = (int) feed.size(), reused = (int) keep, n_total = n_prompt;
     const double t_prompt = ctx->prefill_us / 1000.0, t_gen = ctx->decode_us / 1000.0;
 
     return std::string("{\"ok\":") + (stop == "error" ? "false" : "true") + ",\"content\":\"" + esc(content) +
