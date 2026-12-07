@@ -34,6 +34,7 @@ import app.offlineai.chat.engine.ReplyListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import app.offlineai.chat.engine.Runtime as EngineRuntime
 
 class SettingsActivity : AppCompatActivity() {
     private lateinit var app: App
@@ -79,17 +80,17 @@ class SettingsActivity : AppCompatActivity() {
         val reloadNote = if (app.engine.loaded != null) " Applies when the model reloads (on leaving Settings)." else ""
 
         section("Engine")
-        val engines = listOf<app.offlineai.chat.engine.Runtime?>(null) + app.offlineai.chat.engine.Runtime.entries
+        val runtimes = listOf<EngineRuntime?>(null) + EngineRuntime.entries
         choice("Inference engine",
             "What runs the model. Each engine reads its own kind of model file, so picking one shows only its models in " +
                 "the model lists; Automatic shows them all and runs each on the engine made for it.\n\n" +
-                app.offlineai.chat.engine.Runtime.entries.joinToString("\n\n") { "${it.label}: ${it.blurb}" } +
+                EngineRuntime.entries.joinToString("\n\n") { "${it.label}: ${it.blurb}" } +
                 "\n\nNow running: " + (app.engine.loaded?.runtime?.label ?: "nothing loaded") + ".",
-            engines.map { it?.label ?: "Automatic" }, engines.indexOf(s.engineFilter).coerceAtLeast(0)) {
-            s.engine = engines[it]?.id ?: "auto"
+            runtimes.map { it?.label ?: "Automatic" }, runtimes.indexOf(s.engineFilter).coerceAtLeast(0)) {
+            s.engine = runtimes[it]?.id ?: "auto"
             rebuild()
         }
-        if (s.engineFilter == null || s.engineFilter == app.offlineai.chat.engine.Runtime.LITERT) {
+        if (s.engineFilter == null || s.engineFilter == EngineRuntime.LITERT) {
             choice("LiteRT-LM runs on",
                 "The graphics chip is often faster at writing; if it cannot take a model, LiteRT-LM uses the processor " +
                     "instead.$reloadNote",

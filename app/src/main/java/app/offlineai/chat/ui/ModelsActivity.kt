@@ -27,6 +27,7 @@ import app.offlineai.chat.data.ModelStore
 import app.offlineai.chat.data.PictureCatalog
 import app.offlineai.chat.engine.EngineController
 import java.io.File
+import app.offlineai.chat.engine.Runtime as EngineRuntime
 
 class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
     private lateinit var app: App
@@ -308,7 +309,7 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
         private val abilities = buildList {
             val c = catalog
             if (c != null) {
-                if (c.runtime != app.offlineai.chat.engine.Runtime.LLAMA) add(c.runtime.label)
+                if (c.runtime != EngineRuntime.LLAMA) add(c.runtime.label)
                 if (c.thinks) add("Thinks")
                 if (c.pictures != null) add("Pictures & video")
                 if (c.hears) add("Sound")

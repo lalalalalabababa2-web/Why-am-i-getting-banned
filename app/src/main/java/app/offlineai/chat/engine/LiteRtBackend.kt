@@ -7,6 +7,7 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.SamplerConfig
@@ -23,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * stays in memory between replies: a reply that follows on from the last one reads only the new
  * message instead of the whole chat again.
  */
+@OptIn(ExperimentalApi::class)
 class LiteRtBackend(private val cacheDir: String) : AltBackend {
     override val runtime = Runtime.LITERT
 

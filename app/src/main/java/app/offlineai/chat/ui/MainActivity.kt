@@ -46,6 +46,7 @@ import app.offlineai.chat.engine.EngineController
 import app.offlineai.chat.pool.LendService
 import java.util.Locale
 import java.util.concurrent.Executors
+import app.offlineai.chat.engine.Runtime as EngineRuntime
 
 class MainActivity : AppCompatActivity(), ChatController.Listener, EngineController.StateListener {
     private lateinit var app: App
@@ -1276,7 +1277,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         val sheet = Sheet(this, if (only != null) "Model · ${only.label}" else "Model")
         for (m in shown) {
             val size = ModelStore.formatBytes(m.sizeBytes)
-            val engine = if (m.runtime != app.offlineai.chat.engine.Runtime.LLAMA) " · ${m.runtime.label}" else ""
+            val engine = if (m.runtime != EngineRuntime.LLAMA) " · ${m.runtime.label}" else ""
             sheet.item(m.displayName, icon = R.drawable.ic_chip, detail = (m.catalog?.maker?.let { "$it · $size" } ?: size) + engine,
                 checked = m.file.name == current) { pick(m, current) }
         }
