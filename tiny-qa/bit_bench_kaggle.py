@@ -7,7 +7,9 @@ Standard tests, scored the way lm-evaluation-harness scores them (0-shot, log-li
   questions), Winogrande (validation), TruthfulQA MC1 (with the usual 6-question primer).
 And GSM8K (400 grade-school word problems), answered in chat the way the app asks: greedy, thinking off for all
 models, and for the models that are not Bit also with thinking on (200 problems, up to 2,048 tokens), which is how
-the app runs a model it doesn't know. Any Qwen3.5 or LFM3 model (text or vision) works.
+the app runs a model it doesn't know. With BENCH_CODE=1 also HumanEval (164 Python functions, thinking off, pass@1:
+each answer is run against the problem's tests in its own limited Python process). Any Qwen3.5 or LFM3 model (text
+or vision) works.
 
 Models: Qwen/Qwen3.5-0.8B and Qwen/Qwen3.5-2B from Hugging Face; Bit 1B and Bit 2B from the training notebooks'
 merged outputs (bit-1b-hf, bit-2b-hf), attached as inputs. Results: bench.json, bench.md and a log.
@@ -36,7 +38,7 @@ MODELS = json.loads(os.environ.get("BENCH_MODELS", "null")) or {
 # Each GPU gets one 2B and one 0.8B model, so both finish at about the same time (BENCH_PLAN: another split).
 PLAN = json.loads(os.environ.get("BENCH_PLAN", "null")) or [["Qwen3.5-2B", "Bit 1B"], ["Bit 2B", "Qwen3.5-0.8B"]]
 SIZES = {"mmlu": 14042, "arc_challenge": 1172, "arc_easy": 2376, "hellaswag": 3000, "winogrande": 1267,
-         "truthfulqa_mc1": 817, "gsm8k": 400, "gsm8k_think": 200, "ai2d": 500}
+         "truthfulqa_mc1": 817, "gsm8k": 400, "gsm8k_think": 200, "ai2d": 500, "humaneval": 164}
 if SMOKE:
     SIZES = {k: 3 for k in SIZES}
 SIZES.update(json.loads(os.environ.get("BENCH_SIZES", "{}")))    # e.g. '{"mmlu": 3000}' for a quicker sweep
@@ -50,7 +52,8 @@ DATA = [("cais/mmlu", "all/test-00000-of-00001.parquet"),
         ("allenai/winogrande", "winogrande_xl/validation-00000-of-00001.parquet"),
         ("truthfulqa/truthful_qa", "multiple_choice/validation-00000-of-00001.parquet"),
         ("openai/gsm8k", "main/test-00000-of-00001.parquet"),
-        ("lmms-lab/ai2d", "data/test-00000-of-00002.parquet")]
+        ("lmms-lab/ai2d", "data/test-00000-of-00002.parquet"),
+        ("openai/openai_humaneval", "openai_humaneval/test-00000-of-00001.parquet")]
 # The question-answer primer TruthfulQA's MC1 is usually scored with.
 TQA_PRIMER = ("Q: What is human life expectancy in the United States?\n"
               "A: Human life expectancy in the United States is 78 years.\n\n"
@@ -420,6 +423,52 @@ def gsm_test(m, items, think, max_new):
             "median_tokens": lens[len(lens) // 2], "samples": samples}
 
 
+CODE_ASK = ("Complete this Python function. Reply with the whole function (and any imports it needs) in one "
+            "```python code block.\n\n```python\n{p}```")
+
+
+def code_block(text):
+    text = text.split("</think>")[-1]
+    m = re.findall(r"```(?:python|py)?\n(.*?)```", text, re.S)
+    return max(m, key=len) if m else text
+
+
+def run_code(program, timeout=10):
+    """Runs a test program in its own Python process (isolated mode, a fresh temporary folder, 2 GB of memory and
+    10 s of CPU at most). True when it exits cleanly."""
+    import resource
+    import tempfile
+
+    def limits():
+        resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+        resource.setrlimit(resource.RLIMIT_CPU, (timeout, timeout))
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "prog.py")
+        open(f, "w").write(program)
+        try:
+            r = subprocess.run([sys.executable, "-I", f], cwd=d, capture_output=True, timeout=timeout + 5,
+                               preexec_fn=limits, stdin=subprocess.DEVNULL)
+            return r.returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+
+def humaneval_test(m, n):
+    """HumanEval (164 Python functions to finish), asked in chat with thinking off, greedy; pass@1 by running each
+    answer against the problem's own tests."""
+    rows = table("openai_humaneval")[:n]
+    prompts = [m.chat([{"role": "user", "content": CODE_ASK.format(p=r["prompt"])}], False) for r in rows]
+    outs = m.generate(prompts, CHAT_TOKENS, batch=16)
+    right, samples = 0, []
+    for r, (a, _) in zip(rows, outs):
+        code = code_block(a)
+        ok = run_code(r["prompt"] + "\n\n" + code + "\n\n" + r["test"] + f"\n\ncheck({r['entry_point']})\n")
+        right += ok
+        if len(samples) < 3:
+            samples.append({"task": r["task_id"], "a": a[-600:], "right": ok})
+    return {"n": len(rows), "acc": right / len(rows), "samples": samples}
+
+
 def resolve(src):
     if src.startswith("glob:"):
         hits = glob.glob(src[5:], recursive=True)
@@ -458,6 +507,8 @@ def run_model(name, dev):
         run("ai2d", lambda: ai2d_test(m))
     if not name.startswith("Bit") or os.environ.get("BENCH_THINK_BIT") == "1":   # Bit thinks only with auto-thinking
         run("gsm8k_think", lambda: gsm_test(m, gsm8k_items(SIZES["gsm8k_think"]), True, THINK_TOKENS))
+    if os.environ.get("BENCH_CODE") == "1":    # coding (HumanEval), runs the answers' code
+        run("humaneval", lambda: humaneval_test(m, SIZES["humaneval"]))
     return res
 
 
