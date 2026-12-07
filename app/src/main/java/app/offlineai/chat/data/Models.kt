@@ -10,7 +10,7 @@ import android.provider.OpenableColumns
 import java.io.File
 import java.io.RandomAccessFile
 
-enum class Family { QWEN, GEMMA, LLAMA, LIQUID, MISTRAL, OTHER }
+enum class Family { QWEN, GEMMA, LLAMA, LIQUID, MISTRAL, SPARK, OTHER }
 
 /** Sampling a model's makers recommend. */
 data class Sampling(val temp: Float, val topP: Float, val topK: Int, val minP: Float, val repeat: Float = 1.0f)
@@ -23,6 +23,8 @@ fun Family.recommended(): Sampling = when (this) {
     Family.LIQUID -> Sampling(0.3f, 1.0f, 0, 0.15f, 1.05f)
     // Mistral recommends a low temperature for its instruct models
     Family.MISTRAL -> Sampling(0.15f, 1.0f, 0, 0.0f)
+    // iFlytek's settings for Spark-X2.6: full temperature, top-p, no top-k
+    Family.SPARK -> Sampling(1.0f, 0.95f, 0, 0.0f)
     Family.OTHER -> Sampling(0.7f, 0.95f, 40, 0.05f)
 }
 
@@ -54,31 +56,88 @@ data class CatalogModel(
     val mtp: Boolean = false,
     /** A copy smaller than this is an older download without the MTP head (same file name). */
     val olderBelow: Long = 0,
+    /** 8 GB phones it takes to hold it (Phones together); 1 for everything that fits one phone. */
+    val phones: Int = 1,
+    /**
+     * Bytes of the file that stay in memory while it writes (see [GgufScan]); 0: all of it. Less
+     * than the file for Gemma's "E" models, whose per-layer embeddings are read a row at a time.
+     */
+    val memBytes: Long = 0,
+    /** Files this entry used to download (heavier or older); a copy still on the phone works and offers the new one. */
+    val legacyFiles: List<String> = emptyList(),
+    /** Its makers' sampling, when it differs from its family's. */
+    val sampling: Sampling? = null,
+    /** Made for one job (a Tools task, such as "translate" or "humanize") rather than for chat. */
+    val tool: String? = null,
+    /** Never thinks, whatever the setting (a model whose template would otherwise think). */
+    val noThinking: Boolean = false,
+    /** The engine it runs on (llama.cpp unless it is a bitnet.cpp or LiteRT-LM file). */
+    val runtime: app.offlineai.chat.engine.Runtime = app.offlineai.chat.engine.Runtime.LLAMA,
+    /** The file's name in the repository when that differs from the name it is saved under ([file]). */
+    val remoteFile: String? = null,
+    /**
+     * A model that is a folder of files (MNN): each file in the repository and its size. [file] is
+     * then the folder's name (ending in .mnn) and the download fetches every part into it.
+     */
+    val parts: List<Pair<String, Long>>? = null,
 ) {
-    val url: String get() = "https://huggingface.co/$repo/resolve/main/$file?download=true"
+    /** What it keeps in memory while writing, before it is downloaded. */
+    val residentBytes: Long get() = if (memBytes > 0) memBytes else sizeBytes
+
+    val url: String get() = "https://huggingface.co/$repo/resolve/main/${remoteFile ?: file}?download=true"
     val page: String get() = "https://huggingface.co/$repo"
+
+    /** Thinks before answering: Qwen3.5 and everything built on it, Gemma 4 and Nemotron Bolt, Spark-X2.6 (not Qwen3-VL Instruct). */
+    val thinks: Boolean
+        get() = family == Family.SPARK || (family == Family.GEMMA && ("gemma4" in id || "bolt" in id)) ||
+            (family == Family.QWEN && "qwen3vl" !in id)
+
+    /** A community copy with its refusals removed. */
+    val uncensored: Boolean get() = id.startsWith("abl-")
 }
 
-/** Hand-picked GGUF files that fit an 8 GB phone (sizes as published). */
+/** Hand-picked GGUF files that fit an 8 GB phone (sizes as published). Every architecture here is one this llama.cpp runs. */
 object Catalog {
     private fun qwenPictures(size: String, bytes: Long) = ExtraFile("mmproj-F16.gguf", bytes, "unsloth/Qwen3.5-$size-MTP-GGUF")
 
     val models = listOf(
         // ---- Google
+        // Google's quantization-aware-trained weights (QAT): trained to be stored at 4 bits, so the
+        // 4-bit file loses almost nothing, and every weight is Q4_0, the format ARM phones multiply
+        // fastest. 4.2 GB instead of 4.98, and 2.6 GB in memory instead of 3.0.
         CatalogModel(
             "gemma4-e4b", "Gemma 4 E4B", "Google",
-            "The best all-round model for this phone: chat, writing, code. Sees pictures and hears sound once its " +
+            "The best all-round model for this phone: chat, writing, code. Google's 4-bit trained version: lighter " +
+                "and faster than a plain 4-bit copy, with the same answers. Sees pictures and hears sound once its " +
                 "picture support is added.",
-            "unsloth/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_K_M.gguf", 4_977_171_584L, Family.GEMMA, true, ple = true,
-            pictures = ExtraFile("mmproj-F16.gguf", 990_000_000L, "unsloth/gemma-4-E4B-it-GGUF"), hears = true,
-            drafter = ExtraFile("mtp-gemma-4-E4B-it.gguf", 98_700_000L, "unsloth/gemma-4-E4B-it-GGUF"),
+            "unsloth/gemma-4-E4B-it-qat-GGUF", "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf", 4_215_695_776L, Family.GEMMA, true, ple = true,
+            pictures = ExtraFile("mmproj-F16.gguf", 990_372_672L, "unsloth/gemma-4-E4B-it-qat-GGUF"), hears = true,
+            drafter = ExtraFile("mtp-gemma-4-E4B-it.gguf", 59_678_016L, "unsloth/gemma-4-E4B-it-qat-GGUF"),
+            memBytes = 2_620_000_000L, legacyFiles = listOf("gemma-4-E4B-it-Q4_K_M.gguf"),
         ),
         CatalogModel(
             "gemma4-e2b", "Gemma 4 E2B", "Google",
-            "Smaller and faster Gemma 4. Pick this if E4B feels slow or the phone runs short of memory. Pictures and sound too.",
-            "unsloth/gemma-4-E2B-it-GGUF", "gemma-4-E2B-it-Q4_K_M.gguf", 3_106_738_272L, Family.GEMMA, true, ple = true,
-            pictures = ExtraFile("mmproj-F16.gguf", 986_000_000L, "unsloth/gemma-4-E2B-it-GGUF"), hears = true,
-            drafter = ExtraFile("mtp-gemma-4-E2B-it.gguf", 97_800_000L, "unsloth/gemma-4-E2B-it-GGUF"),
+            "Smaller and faster Gemma 4 (Google's 4-bit trained version). Pick this if E4B feels slow or the phone " +
+                "runs short of memory. Pictures and sound too.",
+            "unsloth/gemma-4-E2B-it-qat-GGUF", "gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf", 2_620_370_976L, Family.GEMMA, true, ple = true,
+            pictures = ExtraFile("mmproj-F16.gguf", 985_654_080L, "unsloth/gemma-4-E2B-it-qat-GGUF"), hears = true,
+            drafter = ExtraFile("mtp-gemma-4-E2B-it.gguf", 59_235_648L, "unsloth/gemma-4-E2B-it-qat-GGUF"),
+            memBytes = 1_290_000_000L, legacyFiles = listOf("gemma-4-E2B-it-Q4_K_M.gguf"),
+        ),
+        // ---- NVIDIA: Nemotron 3.5 Bolt, built on Gemma 4 E4B (October 2026)
+        CatalogModel(
+            "nemotron35-bolt-e4b", "Nemotron 3.5 Bolt E4B", "NVIDIA",
+            "NVIDIA's phone-sized model, built on Gemma 4 E4B: careful reasoning (it thinks when a question needs it), " +
+                "30+ languages, better than Gemma at following instructions and using tools. Sees pictures and hears " +
+                "sound once its support is added; has a DFlash drafter for the drafting test.",
+            // The 5.06 GB Q4_K_XL file kept 3.5 GB in memory (5- and 6-bit layers): too much for an 8 GB
+            // phone with other apps open. This one keeps 2.6 GB (4.25-bit layers) and loses little.
+            "unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF", "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q3_K_XL.gguf", 4_219_133_120L,
+            Family.GEMMA, true, ple = true, memBytes = 2_620_000_000L,
+            legacyFiles = listOf("NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf"),
+            pictures = ExtraFile("mmproj-Q8_0.gguf", 559_875_776L, "unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF"), hears = true,
+            drafter = ExtraFile("dflash-NVIDIA-Nemotron-3.5-Bolt-E4B-Q8_0.gguf", 398_892_256L,
+                "unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF"),
         ),
         CatalogModel(
             "gemma3-270m", "Gemma 3 270M", "Google",
@@ -104,6 +163,49 @@ object Catalog {
             "unsloth/Qwen3.5-0.8B-MTP-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf", 550_000_000L, Family.QWEN, true,
             pictures = qwenPictures("0.8B", 205_000_000L), mtp = true,
         ),
+        // ---- iFlytek Spark-X2.6 (October 2026), standard Q4_K_M quantizations (the official files keep the
+        // embeddings at 16 bits: 0.7-0.9 GB more for the same model)
+        CatalogModel(
+            "spark-x26-4b", "Spark-X2.6 4B", "iFlytek",
+            "iFlytek's new on-device model (October 2026), made for agent-style work: planning, tool use, long " +
+                "instructions and code. Strong reasoning for its size; thinks before answering unless Thinking is off.",
+            "bartowski/Spark-X2.6-4B-GGUF", "Spark-X2.6-4B-Q4_K_M.gguf", 2_621_104_768L, Family.SPARK, true,
+        ),
+        CatalogModel(
+            "spark-x26-1.7b", "Spark-X2.6 1.7B", "iFlytek",
+            "The small Spark-X2.6: quick and light on memory, with the same thinking and tool skills on a smaller scale.",
+            "bartowski/Spark-X2.6-1.7B-GGUF", "Spark-X2.6-1.7B-Q4_K_M.gguf", 1_088_465_824L, Family.SPARK, true,
+        ),
+        // ---- pictures and video, 2B to 8B: Qwen3-VL and LFM2.5-VL
+        CatalogModel(
+            "qwen3vl-2b", "Qwen3-VL 2B", "Alibaba Qwen",
+            "A small vision model: reads photos, screenshots, documents and video frames and answers about them. Quick on a phone.",
+            "Qwen/Qwen3-VL-2B-Instruct-GGUF", "Qwen3VL-2B-Instruct-Q4_K_M.gguf", 1_107_409_952L, Family.QWEN, true,
+            pictures = ExtraFile("mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf", 445_053_216L, "Qwen/Qwen3-VL-2B-Instruct-GGUF"),
+        ),
+        CatalogModel(
+            "qwen3vl-4b", "Qwen3-VL 4B", "Alibaba Qwen",
+            "Qwen's 4B vision model: sees more detail and reads text in pictures and video frames better than the 2B.",
+            "Qwen/Qwen3-VL-4B-Instruct-GGUF", "Qwen3VL-4B-Instruct-Q4_K_M.gguf", 2_497_281_664L, Family.QWEN, true,
+            pictures = ExtraFile("mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf", 453_974_304L, "Qwen/Qwen3-VL-4B-Instruct-GGUF"),
+        ),
+        CatalogModel(
+            "qwen3vl-8b", "Qwen3-VL 8B", "Alibaba Qwen",
+            "The biggest vision model that fits: the closest look at photos, charts and video frames. Squeezed to about 4 " +
+                "bits; it needs most of the free memory, so close other apps first.",
+            "unsloth/Qwen3-VL-8B-Instruct-GGUF", "Qwen3-VL-8B-Instruct-IQ4_XS.gguf", 4_581_288_800L, Family.QWEN, true,
+            large = true,
+            pictures = ExtraFile("mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf", 752_289_728L, "Qwen/Qwen3-VL-8B-Instruct-GGUF"),
+        ),
+        CatalogModel(
+            "lfm25-vl-3b", "LFM2.5-VL 3B", "Liquid AI",
+            "Liquid's bigger phone vision model: describes photos and video frames and reads text in pictures, quickly. " +
+                "Its DSpark drafter is an optional extra to try with the drafting test; on the ARM and x86 processors " +
+                "measured so far it made writing slower, not faster.",
+            "LiquidAI/LFM2.5-VL-3B-GGUF", "LFM2.5-VL-3B-Q4_K_M.gguf", 1_674_455_072L, Family.LIQUID, true,
+            pictures = ExtraFile("mmproj-LFM2.5-VL-3B-Q8_0.gguf", 583_109_984L, "LiquidAI/LFM2.5-VL-3B-GGUF"),
+            drafter = ExtraFile("LFM2.5-VL-3B-DSpark-F16.gguf", 567_205_280L, "LiquidAI/LFM2.5-VL-3B-DSpark-GGUF"),
+        ),
         // ---- PrismML: Qwen models rebuilt with weights of -1, 0 or +1 (or 1 bit), so big models get small
         CatalogModel(
             "bonsai2-9b", "Ternary Bonsai 2 9B", "PrismML",
@@ -111,6 +213,23 @@ object Catalog {
                 "and leaves memory free. Sees pictures.",
             "prism-ml/Ternary-Bonsai-2-9B-gguf", "Ternary-Bonsai-2-9B-Q2_0.gguf", 2_556_640_128L, Family.QWEN, true,
             pictures = ExtraFile("Ternary-Bonsai-2-9B-mmproj-Q8_0.gguf", 624_229_664L, "prism-ml/Ternary-Bonsai-2-9B-gguf"),
+        ),
+        // ---- Liquid AI LFM3 (October 2026): a new three-part hybrid design, trained with its 4-bit
+        // form in mind (QAD), so the Q4_0 file is both the fastest on ARM and close to full quality
+        CatalogModel(
+            "lfm3-1.7b", "LFM3 1.7B", "Liquid AI",
+            "Liquid's newest phone model (October 2026): about 1 GB, quick, good at following instructions, " +
+                "summaries, structured answers and tools. Knows less than the 4B models; best for everyday tasks.",
+            "LiquidAI/LFM3-1.7B-GGUF", "LFM3-1.7B-QAD-Q4_0.gguf", 1_049_615_680L, Family.LIQUID, true,
+            sampling = Sampling(0.1f, 1.0f, 50, 0.0f, 1.1f),
+        ),
+        CatalogModel(
+            "lfm3-vl-2b", "LFM3-VL 2B", "Liquid AI",
+            "LFM3 with eyes: describes photos, reads text and screenshots, and looks at video frames. About 1.25 GB " +
+                "with its picture support; the quickest way to ask about a photo.",
+            "LiquidAI/LFM3-VL-2B-GGUF", "LFM3-VL-2B-QAD-Q4_0.gguf", 1_049_615_648L, Family.LIQUID, true,
+            pictures = ExtraFile("mmproj-LFM3-VL-2B-Q8_0.gguf", 203_031_872L, "LiquidAI/LFM3-VL-2B-GGUF"),
+            sampling = Sampling(0.1f, 1.0f, 50, 0.0f, 1.1f),
         ),
         // ---- Liquid AI
         CatalogModel(
@@ -156,8 +275,40 @@ object Catalog {
         // ---- community fine-tunes of Qwen3.5 4B
         CatalogModel(
             "qwopus35-4b-v3", "Qwopus3.5 4B v3", "Jackrong (community)",
-            "Qwen3.5 4B tuned for shorter, steadier reasoning, so less waiting on a phone. Best community pick for code.",
+            "Qwen3.5 4B tuned for shorter, steadier reasoning, so less waiting on a phone. Good at code (Kestrel 4B Coder is better).",
             "Jackrong/Qwopus3.5-4B-v3-GGUF", "Qwen3.5-4B.Q4_K_M.gguf", 2_708_800_320L, Family.QWEN, false,
+        ),
+        // Qwen2.5-Coder: Alibaba's code models (late 2024), answering straight away. Q4_0 and Q3_K_M
+        // are the official files; Q4_0 is what ARM phones multiply fastest.
+        CatalogModel(
+            "qwen25-coder-1.5b", "Qwen2.5 Coder 1.5B", "Alibaba Qwen",
+            "The fast small coder: 1 GB, writes about as fast as the 1-2B chat models, and in Qwen's tests passes 71% of " +
+                "HumanEval at first try (big models of two years ago did less). Answers straight away, no thinking.",
+            "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF", "qwen2.5-coder-1.5b-instruct-q4_0.gguf", 1_066_227_264L, Family.QWEN, true,
+            noThinking = true, sampling = Sampling(0.7f, 0.8f, 20, 0.0f, 1.05f),
+        ),
+        CatalogModel(
+            "qwen25-coder-7b", "Qwen2.5 Coder 7B", "Alibaba Qwen",
+            "Qwen's 7B code model (88% of HumanEval at first try in its makers' tests), squeezed to about 3.5 bits to " +
+                "fit. Answers straight away, no thinking. Close other apps first.",
+            "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF", "qwen2.5-coder-7b-instruct-q3_k_m.gguf", 3_808_391_104L, Family.QWEN, true,
+            large = true, noThinking = true, sampling = Sampling(0.7f, 0.8f, 20, 0.0f, 1.05f),
+        ),
+        CatalogModel(
+            "yi-coder-9b", "Yi-Coder 9B", "01.AI",
+            "01.AI's 9B code model: 52 programming languages and long files, answers straight away. Squeezed to about " +
+                "3.5 bits to fit, so it is slow on a phone: close other apps first.",
+            "bartowski/Yi-Coder-9B-Chat-GGUF", "Yi-Coder-9B-Chat-IQ3_M.gguf", 4_055_462_720L, Family.OTHER, true,
+            large = true, noThinking = true, sampling = Sampling(0.7f, 0.8f, 20, 0.05f, 1.05f),
+        ),
+        CatalogModel(
+            "kestrel-4b-coder", "Kestrel 4B Coder", "Jackrong (community)",
+            "The best fast coder for this phone: Qwen3.5 4B trained on 150,000 coding and tool-use examples from much " +
+                "larger models. In its maker's tests it writes working code nearly as often as Qwen3.5 9B (84% of HumanEval " +
+                "first time, against 85%) at the speed of a 4B model, and drafts ahead with its own MTP head. Keeps its " +
+                "thinking short; sees pictures.",
+            "Jackrong/Kestrel-4B-Coder-GGUF", "Kestrel-4B-Coder-Q4_K_M.gguf", 2_783_446_976L, Family.QWEN, false, mtp = true,
+            pictures = ExtraFile("mmproj-F16.gguf", 672_423_520L, "Jackrong/Kestrel-4B-Coder-GGUF"),
         ),
         CatalogModel(
             "qwopus35-4b-coder", "Qwopus3.5 4B Coder", "Jackrong (community)",
@@ -182,6 +333,25 @@ object Catalog {
             "AdvancedDataIntelligence/adi-qwen3.5-4b-glm5.2-general-GGUF", "adi-qwen3.5-4b-glm5.2-general-q4_k_m.gguf",
             2_708_804_064L, Family.QWEN, false,
         ),
+        // ---- made for one job (the Tools screen uses them when they are here)
+        CatalogModel(
+            "index-translate-2b", "Index-Translate 2B", "bilibili Index",
+            "A translator, not a chat model: 150 languages, keeps formatting, names and code, understands slang and " +
+                "memes. With its picture support it translates the text in a photo or screenshot too. Used by " +
+                "Tools, Translate.",
+            "IndexTeam/Index-Translate-2B-GGUF", "Index-Translate-2B.Q4_K_M.gguf", 1_312_164_352L, Family.QWEN, true,
+            pictures = ExtraFile("Index-Translate-2B.mmproj-Q8_0.gguf", 361_518_144L, "IndexTeam/Index-Translate-2B-GGUF"),
+            // its makers' client: greedy, thinking off
+            sampling = Sampling(0.0f, 1.0f, 0, 0.0f, 1.0f), tool = "translate", noThinking = true,
+        ),
+        CatalogModel(
+            "humanizer-12b", "Humanizer 12B", "jialinyyzz (community)",
+            "Rewrites AI-sounding text (emails, essays, posts; English and Chinese) so it reads like a person wrote " +
+                "it, keeping every number, name and quote. A Gemma 4 12B tuned for this one job, squeezed to 2 bits " +
+                "(its makers trained for that). Big: close other apps first. Used by Tools, Humanize.",
+            "jialinyyzz/humanizer-GGUF", "humanizer-12b-IQ2_XS-QAT.gguf", 3_893_632_896L, Family.GEMMA, false, large = true,
+            sampling = Sampling(1.0f, 0.95f, 0, 0.0f, 1.0f), tool = "humanize", noThinking = true,
+        ),
         // ---- abliterated: community copies with the refusal direction removed from the weights
         // (huihui-ai's method), quantized by mradermacher or huihui-ai. Same skills as the originals,
         // sometimes a little weaker; they answer things the originals decline.
@@ -200,24 +370,49 @@ object Catalog {
             pictures = ExtraFile("Huihui-Qwen3.5-2B-abliterated.mmproj-f16.gguf", 668_227_200L, "mradermacher/Huihui-Qwen3.5-2B-abliterated-GGUF"),
         ),
         CatalogModel(
-            "abl-gemma4-e4b", "Gemma 4 E4B abliterated", "huihui-ai (community)",
-            "Gemma 4 E4B with its refusals removed. The strongest uncensored all-rounder here. Sees pictures.",
-            "mradermacher/Huihui-gemma-4-E4B-it-abliterated-GGUF", "Huihui-gemma-4-E4B-it-abliterated.Q4_K_M.gguf", 5_335_286_272L,
-            Family.GEMMA, false, ple = true,
-            pictures = ExtraFile("Huihui-gemma-4-E4B-it-abliterated.mmproj-f16.gguf", 990_372_672L, "mradermacher/Huihui-gemma-4-E4B-it-abliterated-GGUF"),
+            "abl-gemma4-e4b", "Gemma 4 E4B uncensored", "SC117 (community)",
+            "Gemma 4 E4B with its refusals removed (Heretic), made from Google's 4-bit trained weights: 4.2 GB, and as " +
+                "light and fast as the official E4B. The strongest uncensored all-rounder here. Sees pictures.",
+            "SC117/gemma-4-E4B-it-heretic-QAT-GGUF", "gemma-4-E4B-it-heretic-QAT-UD-Q4_K_XL.gguf", 4_255_261_568L,
+            Family.GEMMA, false, ple = true, memBytes = 2_660_000_000L,
+            pictures = ExtraFile("mmproj-gemma-4-E4B-it-heretic-BF16.gguf", 991_552_320L, "SC117/gemma-4-E4B-it-heretic-QAT-GGUF"),
+            legacyFiles = listOf("Huihui-gemma-4-E4B-it-abliterated.Q4_K_M.gguf"),
         ),
         CatalogModel(
             "abl-gemma4-e2b", "Gemma 4 E2B abliterated", "huihui-ai (community)",
             "Gemma 4 E2B (Google's quantization-trained version) with its refusals removed. Faster than E4B. Sees pictures.",
             "huihui-ai/Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-GGUF",
             "Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf", 3_416_118_240L, Family.GEMMA, false, ple = true,
+            memBytes = 1_480_000_000L,
             pictures = ExtraFile("mmproj-model-bf16.gguf", 986_833_408L, "huihui-ai/Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-GGUF"),
+        ),
+        CatalogModel(
+            "abl-spark-x26-4b", "Spark-X2.6 4B abliterated", "FrostWolfAI (community)",
+            "Spark-X2.6 4B with its refusals removed (a small edit to a few layers, made with Heretic). Answers what the " +
+                "original declines; otherwise the same model.",
+            "FrostWolfAI/Spark-X2.6-4B-abliterated-GGUF", "Spark-X2.6-4B-abliterated-Q4_K_M.gguf", 2_600_225_408L,
+            Family.SPARK, false,
+        ),
+        CatalogModel(
+            "abl-qwen3vl-8b", "Qwen3-VL 8B abliterated", "huihui-ai (community)",
+            "Qwen3-VL 8B with its refusals removed: looks at photos and video frames and answers what the original declines. " +
+                "About 4 bits; close other apps first.",
+            "mradermacher/Huihui-Qwen3-VL-8B-Instruct-abliterated-GGUF", "Huihui-Qwen3-VL-8B-Instruct-abliterated.IQ4_XS.gguf",
+            4_593_298_432L, Family.QWEN, false, large = true,
+            pictures = ExtraFile("Huihui-Qwen3-VL-8B-Instruct-abliterated.mmproj-Q8_0.gguf", 752_290_176L,
+                "mradermacher/Huihui-Qwen3-VL-8B-Instruct-abliterated-GGUF"),
         ),
         CatalogModel(
             "abl-llama32-3b", "Llama 3.2 3B abliterated", "huihui-ai (community)",
             "Meta's Llama 3.2 3B with its refusals removed. A plain, steady chat model.",
             "mradermacher/Llama-3.2-3B-Instruct-abliterated-GGUF", "Llama-3.2-3B-Instruct-abliterated.Q4_K_M.gguf", 2_241_004_512L,
             Family.LLAMA, false,
+        ),
+        CatalogModel(
+            "abl-lfm3-1.7b", "LFM3 1.7B uncensored", "AtomicChat (community)",
+            "Liquid's LFM3 1.7B with its refusals removed: small, quick, answers what the original declines.",
+            "AtomicChat/LFM3-1.7B-Uncensored-GGUF", "LFM3-1.7B-Uncensored-AD-Q4_K_M.gguf", 1_132_208_000L, Family.LIQUID, false,
+            sampling = Sampling(0.1f, 1.0f, 50, 0.0f, 1.1f),
         ),
         CatalogModel(
             "abl-lfm25-1.2b", "LFM2.5 1.2B abliterated", "huihui-ai (community)",
@@ -256,12 +451,31 @@ object Catalog {
             pictures = qwenPictures("9B", 918_000_000L),
         ),
         CatalogModel(
+            "ornith15-9b", "Ornith 1.5 9B", "Ornith AI",
+            "Qwen3.5 9B grown further by training on its own work: far stronger at code and agent tasks than Qwen3.5 9B " +
+                "in its makers' tests. Squeezed to about 3.7 bits to fit; slow, so close other apps first. Sees pictures.",
+            "mradermacher/Ornith-1.5-9B-i1-GGUF", "Ornith-1.5-9B.i1-IQ3_M.gguf", 4_415_382_784L, Family.QWEN, true, large = true,
+            pictures = ExtraFile("Ornith-1.5-9B.mmproj-Q8_0.gguf", 624_229_472L, "mradermacher/Ornith-1.5-9B-GGUF"),
+        ),
+        CatalogModel(
             "bonsai-27b", "Bonsai 27B (1-bit)", "PrismML",
             "Qwen3.6 27B with 1-bit weights: a 27B model in 3.8 GB, the most knowledge this phone can hold. The slowest " +
                 "model here, and it needs about 4.3 GB of free memory: on an 8 GB phone close every other app first, " +
                 "because if it does not fit it reads itself from storage on every step and crawls. Sees pictures.",
             "prism-ml/Bonsai-27B-gguf", "Bonsai-27B-Q1_0.gguf", 3_803_452_480L, Family.QWEN, true, large = true,
             pictures = ExtraFile("Bonsai-27B-mmproj-Q8_0.gguf", 629_246_880L, "prism-ml/Bonsai-27B-gguf"),
+        ),
+        // Qwen3-Coder 30B-A3B with a sixth of its experts cut out by Cerebras (REAP), squeezed to about
+        // 1.5 bits: a mixture of experts, so only about 3B of its 25B work on each word, and the
+        // experts it does not use stay on storage until they are needed.
+        CatalogModel(
+            "qwen3-coder-reap-25b", "Qwen3 Coder 25B-A3B", "Cerebras REAP (community)",
+            "Qwen3-Coder with a quarter of its experts pruned away for code: 25B of coding knowledge, but only about 3B " +
+                "at work on each word, so it writes about as fast as a 3B model. Squeezed to about 1.5 bits to fit, so it " +
+                "makes more slips than its size suggests: check what it writes. Needs about 5.3 GB: close other apps " +
+                "first; a little that does not fit is read from storage. Answers straight away (no thinking).",
+            "mradermacher/Qwen3-Coder-REAP-25B-A3B-i1-GGUF", "Qwen3-Coder-REAP-25B-A3B.i1-IQ1_S.gguf", 5_269_427_232L,
+            Family.QWEN, false, large = true, noThinking = true, sampling = Sampling(0.7f, 0.8f, 20, 0.0f, 1.05f),
         ),
         CatalogModel(
             "gemma4-12b", "Gemma 4 12B", "Google",
@@ -270,16 +484,215 @@ object Catalog {
             "unsloth/gemma-4-12b-it-GGUF", "gemma-4-12b-it-UD-IQ3_XXS.gguf", 4_640_000_000L, Family.GEMMA, true, large = true,
             pictures = ExtraFile("mmproj-F16.gguf", 175_000_000L, "unsloth/gemma-4-12b-it-GGUF"), hears = true,
         ),
+        // ---- Too big for one phone: they run across two or three phones on the same Wi-Fi (Phones together).
+        CatalogModel(
+            "qwen35-27b", "Qwen3.5 27B", "Alibaba Qwen",
+            "Qwen3.5's 27B model squeezed to about 2.5 bits: much more knowledge than anything that fits one phone. " +
+                "Needs two 8 GB phones on the same Wi-Fi (Phones together). Thinks before answering; sees pictures.",
+            "unsloth/Qwen3.5-27B-GGUF", "Qwen3.5-27B-UD-IQ2_XXS.gguf", 8_573_593_504L, Family.QWEN, true, large = true,
+            pictures = ExtraFile("mmproj-F16.gguf", 927_607_040L, "unsloth/Qwen3.5-27B-GGUF"), phones = 2,
+        ),
+        CatalogModel(
+            "gemma4-31b", "Gemma 4 31B", "Google",
+            "Google's biggest Gemma 4, squeezed to about 2.5 bits. Needs two 8 GB phones on the same Wi-Fi (Phones " +
+                "together). Thinks before answering; sees pictures.",
+            "unsloth/gemma-4-31B-it-GGUF", "gemma-4-31B-it-UD-IQ2_XXS.gguf", 8_534_295_488L, Family.GEMMA, true, large = true,
+            pictures = ExtraFile("mmproj-F16.gguf", 1_198_957_024L, "unsloth/gemma-4-31B-it-GGUF"), phones = 2,
+        ),
+        CatalogModel(
+            "qwopus38-27b-coder", "Qwopus3.8 27B Coder", "Jackrong (community)",
+            "Qwen3.8 27B tuned for code, debugging and tool use, with shorter thinking: the strongest coder here. About " +
+                "2 bits, 8.9 GB: needs two 8 GB phones on the same Wi-Fi (Phones together). Sees pictures.",
+            "bartowski/Jackrong_Qwopus3.8-27B-Coder-Flash-GGUF", "Jackrong_Qwopus3.8-27B-Coder-Flash-IQ2_XXS.gguf", 8_881_270_304L,
+            Family.QWEN, false, large = true,
+            pictures = ExtraFile("mmproj-Jackrong_Qwopus3.8-27B-Coder-Flash-f16.gguf", 927_607_616L, "bartowski/Jackrong_Qwopus3.8-27B-Coder-Flash-GGUF"),
+            phones = 2,
+        ),
+        CatalogModel(
+            "bonsai2-27b", "Ternary Bonsai 2 27B", "PrismML",
+            "Qwen3.8 27B rebuilt with weights of -1, 0 or +1: the newest 27B model's knowledge in 7.6 GB, and this " +
+                "app's own fast kernels for its 2-bit weights. Needs two 8 GB phones on the same Wi-Fi (Phones " +
+                "together). Thinks before answering; sees pictures.",
+            "prism-ml/Ternary-Bonsai-2-27B-gguf", "Ternary-Bonsai-2-27B-Q2_0.gguf", 7_626_008_928L, Family.QWEN, true, large = true,
+            pictures = ExtraFile("Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf", 629_246_976L, "prism-ml/Ternary-Bonsai-2-27B-gguf"),
+            phones = 2,
+        ),
+        CatalogModel(
+            "gemma4-26b-a4b", "Gemma 4 26B-A4B", "Google",
+            "A mixture of experts: 26B of knowledge, but only about 4B of it works on each word, so it writes about as " +
+                "fast as a 4B model. About 3 bits, 10 GB: three 8 GB phones, or two with 12 GB. Sees pictures.",
+            "unsloth/gemma-4-26B-A4B-it-GGUF", "gemma-4-26B-A4B-it-UD-IQ2_M.gguf", 10_014_755_296L, Family.GEMMA, true, large = true,
+            pictures = ExtraFile("mmproj-F16.gguf", 1_193_058_784L, "unsloth/gemma-4-26B-A4B-it-GGUF"), phones = 3,
+        ),
+        CatalogModel(
+            "qwen35-35b-a3b", "Qwen3.5 35B-A3B", "Alibaba Qwen",
+            "A mixture of experts: 35B of knowledge with about 3B at work on each word, so it writes quickly for its " +
+                "size. About 2.7 bits, 11.4 GB: three 8 GB phones, or two with 12 GB. Thinks before answering.",
+            "unsloth/Qwen3.5-35B-A3B-GGUF", "Qwen3.5-35B-A3B-UD-IQ2_M.gguf", 11_391_613_568L, Family.QWEN, true, large = true,
+            pictures = ExtraFile("mmproj-F16.gguf", 899_283_648L, "unsloth/Qwen3.5-35B-A3B-GGUF"), phones = 3,
+        ),
+        // ---- bitnet.cpp (Microsoft): models trained from the start with weights of -1, 0 or +1
+        CatalogModel(
+            "bitnet-2b", "BitNet b1.58 2B", "Microsoft",
+            "Microsoft's own 1.58-bit model, trained on 4 trillion words with weights of -1, 0 or +1: 2 billion " +
+                "parameters in 1.2 GB that write fast on the processor. Runs on bitnet.cpp.",
+            "microsoft/bitnet-b1.58-2B-4T-gguf", "bitnet-b1.58-2B-4T-i2_s.gguf", 1_187_801_280L, Family.LLAMA, true,
+            runtime = app.offlineai.chat.engine.Runtime.BITNET, remoteFile = "ggml-model-i2_s.gguf", noThinking = true,
+        ),
+        CatalogModel(
+            "falcon-e-3b", "Falcon-E 3B", "TII",
+            "TII's 1.58-bit Falcon: 3 billion parameters in 1 GB, good at plain answers and short writing. Runs on bitnet.cpp.",
+            "tiiuae/Falcon-E-3B-Instruct-GGUF", "Falcon-E-3B-Instruct-i2_s.gguf", 999_908_608L, Family.OTHER, true,
+            runtime = app.offlineai.chat.engine.Runtime.BITNET, remoteFile = "ggml-model-i2_s.gguf", noThinking = true,
+        ),
+        CatalogModel(
+            "falcon-e-1b", "Falcon-E 1B", "TII",
+            "The small 1.58-bit Falcon: 670 MB, the quickest model here on bitnet.cpp.",
+            "tiiuae/Falcon-E-1B-Instruct-GGUF", "Falcon-E-1B-Instruct-i2_s.gguf", 666_324_256L, Family.OTHER, true,
+            runtime = app.offlineai.chat.engine.Runtime.BITNET, remoteFile = "ggml-model-i2_s.gguf", noThinking = true,
+        ),
+        // ---- LiteRT-LM (Google): Google's own phone builds, on the processor or the graphics chip
+        CatalogModel(
+            "litert-gemma4-e2b", "Gemma 4 E2B (LiteRT)", "Google",
+            "Google's official phone build of Gemma 4 E2B, the one Google AI Edge Gallery runs. 2.6 GB. Runs on " +
+                "LiteRT-LM; try the graphics chip in Settings for faster writing.",
+            "litert-community/gemma-4-E2B-it-litert-lm", "gemma-4-E2B-it.litertlm", 2_588_147_712L, Family.GEMMA, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        CatalogModel(
+            "litert-gemma4-e4b", "Gemma 4 E4B (LiteRT)", "Google",
+            "Google's official phone build of Gemma 4 E4B: the stronger Gemma, 3.7 GB. Runs on LiteRT-LM.",
+            "litert-community/gemma-4-E4B-it-litert-lm", "gemma-4-E4B-it.litertlm", 3_659_530_240L, Family.GEMMA, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT, large = true,
+        ),
+        CatalogModel(
+            "litert-qwen35-4b-coder", "Qwen3.5 4B 3D Coder (LiteRT)", "LiteRT community",
+            "A Qwen3.5 4B tuned for code (it was made for 3D and graphics code, and writes other code well too), " +
+                "2.7 GB with a long memory. Runs on LiteRT-LM.",
+            "litert-community/Qwen3.5-4B-3D-Coder", "Qwen3.5-4B-3D-Coder_mixed_int4_ekv16384.litertlm", 2_710_552_576L,
+            Family.QWEN, false, runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        CatalogModel(
+            "litert-lfm25-2.6b", "LFM2.5 2.6B (LiteRT)", "Liquid AI",
+            "Liquid's 2.6B in 4 bits, 1.7 GB: quick and good at everyday answers. Runs on LiteRT-LM.",
+            "litert-community/LFM2.5-2.6B", "LFM2.5-2.6B_int4_v0200.litertlm", 1_670_201_344L, Family.LIQUID, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        CatalogModel(
+            "litert-lfm3-1.7b", "LFM3 1.7B (LiteRT)", "Liquid AI",
+            "Liquid's newest small model, 1.4 GB. Runs on LiteRT-LM.",
+            "litert-community/LFM3-1.7B-LiteRT", "LFM3-1.7B_mixed_int4_ekv4096.litertlm", 1_441_693_696L, Family.LIQUID, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        CatalogModel(
+            "litert-qwen35-0.8b", "Qwen3.5 0.8B (LiteRT)", "Alibaba Qwen",
+            "A tiny Qwen3.5, 965 MB: very fast, for quick questions. Runs on LiteRT-LM.",
+            "litert-community/Qwen3.5-0.8B", "Qwen3.5-0.8B_int8.litertlm", 964_657_152L, Family.QWEN, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        CatalogModel(
+            "litert-qwen3-0.6b", "Qwen3 0.6B (LiteRT)", "Alibaba Qwen",
+            "The smallest here, 614 MB. Thinks before answering. Runs on LiteRT-LM.",
+            "litert-community/Qwen3-0.6B", "Qwen3-0.6B.litertlm", 613_722_264L, Family.QWEN, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        // ---- MNN (Alibaba): models exported to MNN, a folder of files each
+        CatalogModel(
+            "mnn-qwen3-4b-2507", "Qwen3 4B Instruct 2507 (MNN)", "Alibaba Qwen",
+            "Qwen3 4B's July update without the thinking step: strong everyday answers, 2.5 GB. Runs on MNN.",
+            "taobao-mnn/Qwen3-4B-Instruct-2507-MNN", "Qwen3-4B-Instruct-2507.mnn", 2_464_179_447L, Family.QWEN, true,
+            runtime = app.offlineai.chat.engine.Runtime.MNN, noThinking = true, parts = listOf(
+                "config.json" to 407L,
+                "llm_config.json" to 3_286L,
+                "llm.mnn" to 1_558_936L,
+                "llm.mnn.weight" to 2_458_506_930L,
+                "tokenizer.mtok" to 4_109_888L,
+            ),
+        ),
+        CatalogModel(
+            "mnn-qwen3-1.7b", "Qwen3 1.7B (MNN)", "Alibaba Qwen",
+            "The small Qwen3 that can think before answering, 1.1 GB. Runs on MNN.",
+            "taobao-mnn/Qwen3-1.7B-MNN", "Qwen3-1.7B.mnn", 1_129_676_680L, Family.QWEN, true,
+            runtime = app.offlineai.chat.engine.Runtime.MNN, parts = listOf(
+                "config.json" to 457L,
+                "llm_config.json" to 4_867L,
+                "llm.mnn" to 1_285_272L,
+                "llm.mnn.weight" to 1_124_274_658L,
+                "tokenizer.mtok" to 4_111_426L,
+            ),
+        ),
+        CatalogModel(
+            "mnn-qwen25-coder-1.5b", "Qwen2.5 Coder 1.5B (MNN)", "Alibaba Qwen",
+            "A small coder, 880 MB: quick code and fixes. Runs on MNN.",
+            "taobao-mnn/Qwen2.5-Coder-1.5B-Instruct-MNN", "Qwen2.5-Coder-1.5B-Instruct.mnn", 874_548_882L, Family.QWEN, true,
+            runtime = app.offlineai.chat.engine.Runtime.MNN, noThinking = true, parts = listOf(
+                "config.json" to 463L,
+                "llm_config.json" to 3_158L,
+                "llm.mnn" to 1_243_656L,
+                "llm.mnn.weight" to 869_191_922L,
+                "tokenizer.mtok" to 4_109_683L,
+            ),
+        ),
+        CatalogModel(
+            "mnn-lfm25-1.2b", "LFM2.5 1.2B (MNN)", "Liquid AI",
+            "Liquid's quick 1.2B, 660 MB: fast everyday answers. Runs on MNN.",
+            "taobao-mnn/LFM2.5-1.2B-Instruct-MNN", "LFM2.5-1.2B-Instruct.mnn", 661_406_896L, Family.LIQUID, true,
+            runtime = app.offlineai.chat.engine.Runtime.MNN, noThinking = true, parts = listOf(
+                "config.json" to 244L,
+                "llm_config.json" to 6_284L,
+                "llm.mnn" to 943_296L,
+                "llm.mnn.weight" to 658_786_306L,
+                "tokenizer.mtok" to 1_670_766L,
+            ),
+        ),
+        CatalogModel(
+            "mnn-minicpm5-1b", "MiniCPM5 1B (MNN)", "OpenBMB",
+            "OpenBMB's MiniCPM5, 630 MB, made for phones. Runs on MNN.",
+            "taobao-mnn/MiniCPM5-1B-MNN", "MiniCPM5-1B.mnn", 625_820_270L, Family.OTHER, true,
+            runtime = app.offlineai.chat.engine.Runtime.MNN, noThinking = true, parts = listOf(
+                "config.json" to 295L,
+                "llm_config.json" to 9_863L,
+                "llm.mnn" to 1_320_488L,
+                "llm.mnn.weight" to 495_615_626L,
+                "tokenizer.mtok" to 3_536_398L,
+                "embeddings_int4.bin" to 125_337_600L,
+            ),
+        ),
     )
 
     fun byFile(file: String): CatalogModel? = models.firstOrNull { it.file == file }
+
+    /** The entry that used to download [file] before it moved to a lighter or better one. */
+    fun byLegacyFile(file: String): CatalogModel? = models.firstOrNull { file in it.legacyFiles }
 }
 
-/** A .gguf file in the app's model folder. */
-data class LocalModel(val file: File, val catalog: CatalogModel?) {
-    val ple: Boolean get() = catalog?.ple ?: Regex("gemma-?[34]n?-e[24]b", RegexOption.IGNORE_CASE).containsMatchIn(file.name)
-    val displayName: String get() = catalog?.name ?: file.name.removeSuffix(".gguf")
-    val sizeBytes: Long get() = file.length()
+/**
+ * A .gguf file in the app's model folder. [legacy]: a file the catalog entry [catalog] used to
+ * download (it still works; the Models screen offers the lighter one).
+ */
+data class LocalModel(val file: File, val catalog: CatalogModel?, val legacy: Boolean = false) {
+    val ple: Boolean get() = runtime == app.offlineai.chat.engine.Runtime.LLAMA &&
+        (catalog?.ple ?: Regex("gemma-?[34]n?-e[24]b", RegexOption.IGNORE_CASE).containsMatchIn(file.name))
+
+    /** The engine that reads it: the catalog's word, else what the file is. */
+    val runtime: app.offlineai.chat.engine.Runtime
+        get() = catalog?.runtime ?: when {
+            file.name.endsWith(".litertlm", ignoreCase = true) -> app.offlineai.chat.engine.Runtime.LITERT
+            file.isDirectory -> app.offlineai.chat.engine.Runtime.MNN
+            file.name.contains("i2_s", ignoreCase = true) -> app.offlineai.chat.engine.Runtime.BITNET
+            else -> app.offlineai.chat.engine.Runtime.LLAMA
+        }
+
+    /**
+     * What stays in memory while it writes: read from the file's tensor table (exact), or failing
+     * that the catalog's figure for its current file, or the whole file.
+     */
+    val memBytes: Long
+        get() = (if (file.isFile && file.name.endsWith(".gguf", ignoreCase = true)) GgufScan.footprint(file)?.residentBytes else null)
+            ?: catalog?.takeIf { !legacy && it.memBytes > 0 }?.memBytes
+            ?: if (ple) (sizeBytes * 0.62).toLong() else sizeBytes
+    val displayName: String get() = catalog?.name?.let { if (legacy) "$it (older file)" else it } ?: file.name.removeSuffix(".gguf").removeSuffix(".litertlm").removeSuffix(".mnn")
+    val sizeBytes: Long get() = if (file.isDirectory) file.walkTopDown().filter { it.isFile }.sumOf { it.length() } else file.length()
     val family: Family
         get() = catalog?.family ?: run {
             val n = file.name.lowercase()
@@ -289,6 +702,7 @@ data class LocalModel(val file: File, val catalog: CatalogModel?) {
                 "llama" in n -> Family.LLAMA
                 "lfm" in n -> Family.LIQUID
                 "mistral" in n || "ministral" in n -> Family.MISTRAL
+                "spark" in n -> Family.SPARK
                 else -> Family.OTHER
             }
         }
@@ -301,7 +715,7 @@ data class LocalModel(val file: File, val catalog: CatalogModel?) {
     val hasDrafter: Boolean get() = drafterFile.isFile
 
     /** Downloaded before the catalog switched to the file with the MTP head (same name, smaller). */
-    val isOlderCopy: Boolean get() = (catalog?.olderBelow ?: 0L) > 0 && file.length() in 1 until catalog!!.olderBelow
+    val isOlderCopy: Boolean get() = !legacy && (catalog?.olderBelow ?: 0L) > 0 && file.length() in 1 until catalog!!.olderBelow
 }
 
 data class DownloadState(
@@ -331,11 +745,24 @@ class ModelStore(private val context: Context) {
 
     fun local(): List<LocalModel> =
         (dir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) }
+            .filter {
+                if (it.isDirectory) mnnComplete(it)
+                else it.isFile && (it.name.endsWith(".gguf", ignoreCase = true) || it.name.endsWith(".litertlm", ignoreCase = true))
+            }
             .sortedBy { it.name.lowercase() }
-            .map { LocalModel(it, Catalog.byFile(it.name)) }
+            .map { f ->
+                val c = Catalog.byFile(f.name)
+                if (c != null) LocalModel(f, c) else Catalog.byLegacyFile(f.name)?.let { LocalModel(f, it, legacy = true) } ?: LocalModel(f, null)
+            }
 
     fun find(fileName: String): LocalModel? = local().firstOrNull { it.file.name == fileName }
+
+    /** An MNN model folder with every part in place and none still downloading. */
+    private fun mnnComplete(d: File): Boolean {
+        if (!d.name.endsWith(".mnn") || !File(d, "config.json").isFile || isDownloading(d.name)) return false
+        val parts = Catalog.byFile(d.name)?.parts ?: return File(d, "llm.mnn").isFile
+        return parts.all { (name, _) -> File(d, name).isFile }
+    }
 
     fun freeBytes(): Long = try {
         StatFs(dir.path).availableBytes
@@ -343,15 +770,30 @@ class ModelStore(private val context: Context) {
         -1
     }
 
-    fun isDownloading(fileName: String): Boolean = prefs.contains(fileName)
+    fun isDownloading(fileName: String): Boolean =
+        prefs.contains(fileName) || (fileName.endsWith(".mnn") && prefs.all.keys.any { it.startsWith("$fileName/") })
 
     /** Starts a download; returns why it could not start, or null. */
     fun download(url: String, fileName: String, title: String): String? {
+        // a folder model (MNN): every part, each its own download
+        Catalog.byFile(fileName)?.parts?.let { parts ->
+            failures.remove(fileName)
+            val c = Catalog.byFile(fileName)!!
+            File(dir, fileName).mkdirs()
+            for ((part, _) in parts) {
+                if (File(dir, "$fileName/$part").isFile) continue
+                download("https://huggingface.co/${c.repo}/resolve/main/$part?download=true", "$fileName/$part", title)?.let {
+                    cancel(fileName)
+                    return it
+                }
+            }
+            return null
+        }
         failures.remove(fileName)
         File(dir, "$fileName.part").apply { parentFile?.mkdirs() }.delete()
         val request = DownloadManager.Request(Uri.parse(url))
             .setTitle(title)
-            .setDescription("Model for Offline AI")
+            .setDescription("Model for Nyx")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationInExternalFilesDir(context, "models", "$fileName.part")
             .setAllowedOverMetered(true)
@@ -367,6 +809,10 @@ class ModelStore(private val context: Context) {
     }
 
     fun cancel(fileName: String) {
+        if (fileName.endsWith(".mnn")) {
+            prefs.all.keys.filter { it.startsWith("$fileName/") }.forEach { cancel(it) }
+            File(dir, fileName).deleteRecursively()
+        }
         val id = prefs.getLong(fileName, -1)
         if (id >= 0) runCatching { dm.remove(id) }
         prefs.edit().remove(fileName).apply()
@@ -375,7 +821,7 @@ class ModelStore(private val context: Context) {
 
     fun delete(model: LocalModel): Boolean {
         model.extrasDir.deleteRecursively()
-        return model.file.delete()
+        return if (model.file.isDirectory) model.file.deleteRecursively() else model.file.delete()
     }
 
     /** The download key of a model's companion file ("extras/<model>/mmproj.gguf"). */
@@ -420,18 +866,37 @@ class ModelStore(private val context: Context) {
                         prefs.edit().remove(fileName).apply()
                         runCatching { dm.remove(id) }
                         failures[fileName] = describeFailure(reason)
+                        folderOf(fileName)?.let { failures[it] = describeFailure(reason) }
                     }
                     else -> out.add(DownloadState(fileName, status, done, total, reason))
                 }
             }
         }
-        return out
+        // a folder model's parts show as one download of the whole folder
+        val (inFolders, single) = out.partition { folderOf(it.fileName) != null }
+        val folders = inFolders.groupBy { folderOf(it.fileName)!! }.map { (folder, parts) ->
+            val c = Catalog.byFile(folder)
+            val have = c?.parts?.filter { (p, _) -> File(dir, "$folder/$p").isFile }?.sumOf { it.second } ?: 0L
+            DownloadState(
+                folder,
+                if (parts.any { it.status == DownloadManager.STATUS_RUNNING }) DownloadManager.STATUS_RUNNING else parts.maxOf { it.status }, have + parts.sumOf { it.done },
+                c?.sizeBytes ?: parts.sumOf { it.total }, parts.first().reason,
+            )
+        }
+        return single + folders
     }
+
+    private fun folderOf(key: String): String? = key.substringBefore('/', "").takeIf { it.endsWith(".mnn") }
 
     private fun finish(fileName: String, localUri: String?, serverSize: Long) {
         val part = localUri?.let { Uri.parse(it).path }?.let { File(it) } ?: File(dir, "$fileName.part")
         // The size the server announced is the reference; a file cut short is caught here.
-        val problem = checkGguf(part, if (serverSize > 0) serverSize else null)
+        // the pictures' tiny decoder is not a GGUF file: only its size is checked
+        val problem = if (fileName.endsWith(".safetensors") || fileName.endsWith(".litertlm") || folderOf(fileName) != null) {
+            if (serverSize > 0 && part.length() != serverSize) "The download is incomplete. Try again." else null
+        } else {
+            checkGguf(part, if (serverSize > 0) serverSize else null)
+        }
         if (problem != null) {
             part.delete()
             failures[fileName] = problem
@@ -450,16 +915,22 @@ class ModelStore(private val context: Context) {
         Thread {
             var name = "model.gguf"
             var size = -1L
-            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val si = c.getColumnIndex(OpenableColumns.SIZE)
-                    if (ni >= 0) name = c.getString(ni) ?: name
-                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+            try {
+                context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val si = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (ni >= 0) name = c.getString(ni) ?: name
+                        if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                    }
                 }
+            } catch (e: Exception) {
+                // a provider that will not say: the copy below still works, or says why not
             }
-            name = name.replace('/', '_')
-            if (!name.endsWith(".gguf", ignoreCase = true)) name += ".gguf"
+            name = safeFileName(name)
+            // a LiteRT-LM model keeps its own ending; anything else is read as GGUF
+            val litert = name.endsWith(".litertlm", ignoreCase = true)
+            if (!litert && !name.endsWith(".gguf", ignoreCase = true)) name += ".gguf"
             val part = File(dir, "$name.part")
             val error = try {
                 val free = freeBytes()
@@ -485,7 +956,7 @@ class ModelStore(private val context: Context) {
                             }
                         }
                     }
-                    checkGguf(part, null) ?: run {
+                    (if (litert) null else checkGguf(part, null)) ?: run {
                         val target = File(dir, name)
                         target.delete()
                         if (part.renameTo(target)) null else "The file could not be moved into place."
@@ -524,10 +995,16 @@ class ModelStore(private val context: Context) {
             if (!url.startsWith("http://") && !url.startsWith("https://")) return null
             // A Hugging Face page link to a file (…/blob/main/x.gguf) downloads the page, not the file.
             url = url.replace("/blob/", "/resolve/")
-            val path = Uri.parse(url).path ?: return null
-            val name = path.substringAfterLast('/')
+            val path = Uri.parse(url).path ?: return null  // already decoded
+            val name = safeFileName(path.substringAfterLast('/'))
             if (!name.endsWith(".gguf", ignoreCase = true)) return null
-            return url to Uri.decode(name)
+            return url to name
+        }
+
+        /** A name that stays inside the model folder: no folders in it, not hidden, not empty. */
+        fun safeFileName(raw: String): String {
+            val base = raw.substringAfterLast('/').substringAfterLast('\\')
+            return base.filter { it >= ' ' && it != ':' }.trim().trimStart('.').ifBlank { "model.gguf" }
         }
 
         fun describeFailure(reason: Int): String = when (reason) {

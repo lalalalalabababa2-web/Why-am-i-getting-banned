@@ -3,6 +3,8 @@ package app.offlineai.chat.ui
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.os.Bundle
+import app.offlineai.chat.data.Gemini
+import app.offlineai.chat.data.Disguise
 import android.text.InputType
 import android.view.Gravity
 import android.widget.EditText
@@ -14,6 +16,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import app.offlineai.chat.App
+import app.offlineai.chat.R
 import app.offlineai.chat.BuildConfig
 import app.offlineai.chat.data.Accent
 import app.offlineai.chat.data.BackgroundSpeed
@@ -31,6 +34,7 @@ import app.offlineai.chat.engine.ReplyListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import app.offlineai.chat.engine.Runtime as EngineRuntime
 
 class SettingsActivity : AppCompatActivity() {
     private lateinit var app: App
@@ -75,14 +79,57 @@ class SettingsActivity : AppCompatActivity() {
         val s = app.settings
         val reloadNote = if (app.engine.loaded != null) " Applies when the model reloads (on leaving Settings)." else ""
 
-        content.addView(sectionTitle("Model and memory"))
+        section("Engine")
+        val runtimes = listOf<EngineRuntime?>(null) + EngineRuntime.entries
+        choice("Inference engine",
+            "What runs the model. Each engine reads its own kind of model file, so picking one shows only its models in " +
+                "the model lists; Automatic shows them all and runs each on the engine made for it.\n\n" +
+                EngineRuntime.entries.joinToString("\n\n") { "${it.label}: ${it.blurb}" } +
+                "\n\nNow running: " + (app.engine.loaded?.runtime?.label ?: "nothing loaded") + ".",
+            runtimes.map { it?.label ?: "Automatic" }, runtimes.indexOf(s.engineFilter).coerceAtLeast(0)) {
+            s.engine = runtimes[it]?.id ?: "auto"
+            rebuild()
+        }
+        if (s.engineFilter == null || s.engineFilter == EngineRuntime.LITERT) {
+            choice("LiteRT-LM runs on",
+                "The graphics chip is often faster at writing; if it cannot take a model, LiteRT-LM uses the processor " +
+                    "instead.$reloadNote",
+                listOf("Processor (CPU)", "Graphics chip (GPU)"), if (s.litertGpu) 1 else 0) {
+                s.litertGpu = it == 1
+            }
+        }
+        if (s.engineFilter == null || s.engineFilter == EngineRuntime.MNN) {
+            choice("MNN runs on",
+                "The graphics chip (OpenCL) can be faster on phones with a strong one; the processor works on every phone.$reloadNote",
+                listOf("Processor (CPU)", "Graphics chip (GPU)"), if (s.mnnGpu) 1 else 0) {
+                s.mnnGpu = it == 1
+            }
+        }
+
+        section("Model and memory")
         choice("Context size",
-            "How much of the conversation the model holds at once. Larger uses more memory.$reloadNote",
+            "How much of the conversation the model holds at once. Larger uses more memory: when the phone's free " +
+                "memory cannot hold this much, the model gets as much as fits instead of crawling or being closed.$reloadNote",
             Settings.CONTEXT_SIZES.map { "$it tokens" }, Settings.CONTEXT_SIZES.indexOf(s.contextSize)) {
             s.contextSize = Settings.CONTEXT_SIZES[it]
         }
         choice("Memory mode", s.memoryMode.help + reloadNote, MemoryMode.values().map { it.label }, s.memoryMode.ordinal) {
             s.memoryMode = MemoryMode.values()[it]
+        }
+        // how long the model stays in memory while you are in another app or the game
+        val aways = listOf(2, 10, 30)
+        choice("Keep the model loaded while away",
+            "In another app or in the game, the model leaves memory after this, so the phone stays quick and Android does not " +
+                "close Nyx for it; it loads again when you come back (a few seconds). Always: no reloading, but on an 8 GB " +
+                "phone Android may close Nyx while you are away. A reply being written always finishes first.",
+            aways.map { "$it minutes" } + "Always",
+            if (!s.freeWhileAway) aways.size else aways.indexOf(s.freeAwayMinutes).let { if (it < 0) 0 else it }) {
+            if (it >= aways.size) {
+                s.freeWhileAway = false
+            } else {
+                s.freeWhileAway = true
+                s.freeAwayMinutes = aways[it]
+            }
         }
         switch("Compact conversation memory",
             "Stores the conversation memory at 8 bits: half the memory for long chats, very slightly less exact.$reloadNote",
@@ -92,8 +139,14 @@ class SettingsActivity : AppCompatActivity() {
             Settings.PROMPT_BATCHES.map { "$it" }, Settings.PROMPT_BATCHES.indexOf(s.promptBatch)) {
             s.promptBatch = Settings.PROMPT_BATCHES[it]
         }
+        val paired = app.phones.saved().count { it.enabled }
+        row("Phones together", when {
+            s.lending -> "Lending this phone to another one. Run bigger models across your phones on the same Wi-Fi."
+            paired > 0 -> "$paired other phone${if (paired > 1) "s" else ""} paired: models too big for this phone share their memory."
+            else -> "Run models bigger than this phone's memory across two phones on the same Wi-Fi."
+        }) { startActivity(Intent(this, PhonesActivity::class.java)) }
 
-        content.addView(sectionTitle("Performance"))
+        section("Performance")
         choice("Mode", s.perfMode.help, PerfMode.values().map { it.label }, s.perfMode.ordinal) {
             s.perfMode = PerfMode.values()[it]
             applyThreadsNow()
@@ -146,10 +199,10 @@ class SettingsActivity : AppCompatActivity() {
             s.streamIntervalMs = Settings.STREAM_INTERVALS[it]
         }
         val heat = app.currentThermal()
-        content.addView(note("The phone is ${Device.thermalLabel(heat)} right now. Balanced and Eco use fewer threads as it warms, " +
+        group.addView(note("The phone is ${Device.thermalLabel(heat)} right now. Balanced and Eco use fewer threads as it warms, " +
             "so it can keep a steady speed instead of overheating and slowing down hard."))
 
-        content.addView(sectionTitle("Writing speed"))
+        section("Writing speed")
         switch("Copy from the conversation",
             "When a reply repeats text that is already in the chat (rewriting a note, editing code, quoting you), the " +
                 "repeated part is checked many words at a time instead of one by one. It costs nothing when nothing " +
@@ -172,7 +225,8 @@ class SettingsActivity : AppCompatActivity() {
             }
             choice("Words drafted per step",
                 "The drafting test picks this for each model. 3 is usually best when drafting helps at all: the CPU " +
-                    "checks words in groups of 4 most efficiently.$reloadNote",
+                    "checks words in groups of 4 most efficiently. 7 (groups of 8) is for block drafters such as " +
+                    "DSpark; helper heads draft at most 4.$reloadNote",
                 listOf(autoLabel) + Settings.DRAFT_TOKENS.drop(1).map { "$it" }, Settings.DRAFT_TOKENS.indexOf(s.draftTokens).coerceAtLeast(0)) {
                 s.draftTokens = Settings.DRAFT_TOKENS[it]
             }
@@ -186,17 +240,19 @@ class SettingsActivity : AppCompatActivity() {
                     when (it) {
                         "mtp" -> "its own MTP head"
                         "drafter" -> "its drafter"
+                        "dspark" -> "its DSpark block drafter"
+                        "dflash" -> "its DFlash block drafter"
                         else -> "copying from the conversation"
                     }
                 } + (if (current.info.specNMax > 0) ", up to ${current.info.specNMax} words per step." else ".")
             }
-            content.addView(note(desc))
+            group.addView(note(desc))
         }
         row("Drafting test", s.draftSummary.ifBlank {
             "Writes the same short text with drafting off and with 1, 2 and 3 drafted words, and keeps the fastest for this model."
         }) { runDraftTest() }
 
-        content.addView(sectionTitle("Pictures, video and sound"))
+        section("Pictures, video and sound")
         choice("Picture detail", s.pictureDetail.help + reloadNote, PictureDetail.values().map { it.label }, s.pictureDetail.ordinal) {
             s.pictureDetail = PictureDetail.values()[it]
         }
@@ -205,25 +261,58 @@ class SettingsActivity : AppCompatActivity() {
             Settings.VIDEO_FRAMES.map { "$it frames" }, Settings.VIDEO_FRAMES.indexOf(s.videoFrames).coerceAtLeast(0)) {
             s.videoFrames = Settings.VIDEO_FRAMES[it]
         }
-        content.addView(note("Pictures and sound need a model that can take them (Gemma 4, Qwen3.5, LFM2.5-VL, Ministral 3, " +
-            "Bonsai) and its picture support, downloaded from the Models screen. Sound: up to ${Settings.MAX_SOUND_SECONDS} " +
+        group.addView(note("Pictures and sound need a model that can take them (Gemma 4, Qwen3.5, Qwen3-VL, LFM2.5-VL, " +
+            "Ministral 3, Bonsai) and its picture support, downloaded from the Models screen. Sound: up to ${Settings.MAX_SOUND_SECONDS} " +
             "seconds, Gemma 4 models only."))
 
-        content.addView(sectionTitle("Replies"))
+        section("Replies")
+        switch("Change code instead of rewriting it",
+            "When you ask for a change to code in the chat (\"fix the crash\", \"add a score\"), the model writes only the " +
+                "changed lines and Nyx puts them into the code: seconds instead of minutes for a long file. If they cannot " +
+                "be placed, Write again writes it all. Off: it always writes the whole code again.",
+            s.editCode) { s.editCode = it }
         switch("Thinking", "Models that can think work through the problem before answering. Slower, often better.",
-            s.thinking) { s.thinking = it }
+            s.thinking) { s.thinking = it; rebuild() }
         switch("Show thinking open", "Keep the thinking unfolded after the answer starts.", s.expandThinking) {
             s.expandThinking = it
+        }
+        if (s.thinking) {
+            choice("Thinking budget",
+                "How long a model may think before it has to answer. On a phone long thinking takes minutes; when the " +
+                    "budget runs out the model is told to answer, and does. Higher helps with hard problems.",
+                Settings.THINKING_BUDGETS.map { if (it < 0) "No limit" else "$it tokens" },
+                Settings.THINKING_BUDGETS.indexOf(s.thinkingBudget).coerceAtLeast(0)) {
+                s.thinkingBudget = Settings.THINKING_BUDGETS[it]
+            }
+        }
+        val team = TeamDialog.summary(app)
+        row("Work together", if (team.isEmpty()) "Off: each message is answered once. Turn on to have two or three " +
+            "answers checked against each other before the reply." else "On: $team.") {
+            TeamDialog.show(this, app) { rebuild() }
         }
         choice("Longest reply", "Thinking counts towards this.",
             Settings.MAX_TOKENS.map { "$it tokens" }, Settings.MAX_TOKENS.indexOf(s.maxTokens)) {
             s.maxTokens = Settings.MAX_TOKENS[it]
         }
+        val style = Settings.PROMPT_STYLES.indexOfFirst { it.second == s.systemPrompt }
+        choice("Style",
+            "A ready-made system prompt for the kind of help you want. Picking one replaces the system prompt below, " +
+                "which you can then change.",
+            Settings.PROMPT_STYLES.map { it.first } + (if (style < 0) listOf("Your own") else emptyList()),
+            if (style >= 0) style else Settings.PROMPT_STYLES.size) {
+            if (it < Settings.PROMPT_STYLES.size) s.systemPrompt = Settings.PROMPT_STYLES[it].second
+        }
+        val notes = app.memory.list()
+        row("Memory", when {
+            notes.isEmpty() -> "Nothing yet. Long-press a message and pick Remember this, or add something here."
+            !app.memory.enabled -> "Off · ${notes.size} kept"
+            else -> "${notes.size} thing${if (notes.size > 1) "s" else ""} Nyx keeps in mind in every chat"
+        }) { memorySheet() }
         row("System prompt", s.systemPrompt.ifBlank { "None" }) {
             editText("System prompt", s.systemPrompt, multiLine = true) { s.systemPrompt = it.trim(); rebuild() }
         }
 
-        content.addView(sectionTitle("Sampling"))
+        section("Sampling")
         switch("Use each model's recommended settings", "Turn off to set them yourself.", s.useRecommendedSampling) {
             s.useRecommendedSampling = it
             rebuild()
@@ -236,15 +325,18 @@ class SettingsActivity : AppCompatActivity() {
             number("Repeat penalty", s.repeatPenalty, "Above 1 discourages repeating (1 = off).") { s.repeatPenalty = it.coerceIn(0.5f, 2f) }
         }
 
-        content.addView(sectionTitle("Chat"))
+        section("Chat")
         switch("Follow new text", "While you are at the bottom, the chat follows the reply. Scrolling up always stops it.",
             s.autoFollow) { s.autoFollow = it }
         switch("Jump-to-bottom button", "Shown while you are reading further up.", s.jumpButton) { s.jumpButton = it }
+        switch("Enter sends", "The keyboard's Enter key sends the message; off, it starts a new line.", s.enterSends) {
+            s.enterSends = it
+        }
         switch("Format replies", "Headings, lists, bold and code blocks. Off shows the raw text.", s.markdown) { s.markdown = it }
         switch("Colour code", "Syntax colours in code blocks.", s.syntaxHighlight) { s.syntaxHighlight = it }
         switch("Wrap long code lines", "Off scrolls code sideways instead.", s.codeWrap) { s.codeWrap = it }
 
-        content.addView(sectionTitle("Appearance"))
+        section("Appearance")
         choice("Theme", null, ThemeMode.values().map { it.label }, s.theme.ordinal) {
             s.theme = ThemeMode.values()[it]
             restyle()
@@ -260,13 +352,105 @@ class SettingsActivity : AppCompatActivity() {
         }
         switch("Keep the screen on while it writes", null, s.keepScreenOn) { s.keepScreenOn = it }
 
-        content.addView(sectionTitle("Privacy and data"))
-        content.addView(note("Chats and models never leave this phone. Chats are kept in the app's private storage, which " +
-            "Android encrypts along with the rest of the phone's data."))
-        switch("Offline only", "Turns off model downloads too, so the app never goes online.", s.offlineOnly) { s.offlineOnly = it }
+        section("Web search")
+        switch("Search the web",
+            if (s.offlineOnly) "Off while Offline only is on (below)."
+            else "Your messages go to the search engine below as searches, and the top pages it finds are read here on the " +
+                "phone; the model answers from them and lists them under your message. Off: nothing leaves the phone. " +
+                "Also the globe in the message box.", s.webSearch) { on ->
+            if (on && s.offlineOnly) {
+                Toast.makeText(this, "Offline only is on, so Nyx does not go online.", Toast.LENGTH_SHORT).show()
+            } else {
+                s.webSearch = on
+                if (on) s.webConsent = true
+            }
+            rebuild()
+        }
+        sitesSlider()
+        choice("How much it reads into the chat", "What the pages say, cut down to the passages that answer you. " +
+            "Less is quicker: the model reads it all before it writes.",
+            listOf("Short (about 200 tokens)", "Normal (about 400 tokens)", "Long (about 800 tokens)"), s.webSize) { s.webSize = it }
+        val engines = listOf("ddg", "brave", "searx")
+        choice("Search engine",
+            when (s.webEngine) {
+                "brave" -> "Brave Search, with your own API key (free for 2,000 searches a month at brave.com/search/api)."
+                "searx" -> "Your own SearXNG server (with its JSON results turned on)."
+                else -> "Both at once, no account or key: more sites, and one still answers when the other is busy. Wikipedia when neither does."
+            },
+            listOf("DuckDuckGo and Bing", "Brave Search (your API key)", "Your SearXNG server"),
+            engines.indexOf(s.webEngine).coerceAtLeast(0)) { which ->
+            s.webEngine = engines[which]
+            when {
+                which == 1 && s.braveKey.isBlank() -> editText("Brave Search API key", "", multiLine = false) { s.braveKey = it; rebuild() }
+                which == 2 && s.searxUrl.isBlank() -> editText("SearXNG server address", "https://", multiLine = false) { s.searxUrl = it; rebuild() }
+            }
+        }
+        if (s.webEngine == "brave") {
+            row("Brave Search API key", if (s.braveKey.isBlank()) "Not set: DuckDuckGo is used until it is." else "Set (ending ${s.braveKey.takeLast(4)}).") {
+                editText("Brave Search API key", s.braveKey, multiLine = false) { s.braveKey = it; rebuild() }
+            }
+        }
+        if (s.webEngine == "searx") {
+            row("SearXNG server", s.searxUrl.ifBlank { "Not set: DuckDuckGo is used until it is." }) {
+                editText("SearXNG server address", s.searxUrl.ifBlank { "https://" }, multiLine = false) { s.searxUrl = it; rebuild() }
+            }
+        }
+
+        section("Gemini, online (free)")
+        group.addView(note("When the model on this phone is not enough, Google's Gemini can write a reply instead: tap ⋯ " +
+            "under a reply, then Ask Gemini, or let it write every reply. It needs your own API key, free at " +
+            "aistudio.google.com (Get API key): the free tier has a daily limit, and Google may use what is sent on " +
+            "it to improve its products. Only then does the chat leave the phone: the messages, and the pictures in " +
+            "your last one, go to Google. With Search on, Gemini searches with Google itself (the pages it used show " +
+            "under your message); if Google will not, the pages are read here as usual."))
+        val key = app.geminiKey
+        row("API key", when {
+            s.offlineOnly -> "Off while Offline only is on (below)."
+            key.isEmpty() -> "Not set: tap to paste it."
+            else -> "Set (ending ${key.takeLast(4)}), kept encrypted on this phone."
+        }) {
+            editText("Gemini API key", "", multiLine = false) { v ->
+                if (v.isNotBlank()) app.geminiKey = v
+                rebuild()
+            }
+        }
+        if (key.isNotEmpty()) {
+            row("Forget the API key", "Gemini can no longer be asked until a key is set again.") {
+                app.geminiKey = ""
+                s.geminiAlways = false
+                rebuild()
+            }
+        }
+        row("Gemini model", Gemini.label(s.geminiModel) + (if (s.geminiModel == Gemini.DEFAULT_MODEL) " (Google's newest Flash)" else "")) {
+            pickGeminiModel(key)
+        }
+        switch("Gemini writes every reply",
+            if (key.isEmpty()) "Set an API key first." else "Every message goes to Gemini instead of the model on this phone " +
+                "(Think in the message box makes it think longer). Off: only when you tap Ask Gemini.",
+            s.geminiAlways && key.isNotEmpty()) { on ->
+            if (on && (key.isEmpty() || s.offlineOnly)) {
+                Toast.makeText(this, if (s.offlineOnly) "Offline only is on, so Nyx does not go online." else "Set an API key first.",
+                    Toast.LENGTH_SHORT).show()
+            } else {
+                s.geminiAlways = on
+            }
+            rebuild()
+        }
+
+        section("Privacy and data")
+        group.addView(note("Chats and models never leave this phone (with web search on, the searches and page downloads go online; " +
+            "with Gemini, the chats you ask it about go to Google; nothing else). Chats, Memory, characters and paired phones are " +
+            "encrypted by the app (AES-256) with a key kept in this phone's Keystore, on top of Android's own encryption" +
+            (if (app.crypto.enabled) "." else ": this phone's Keystore could not be used, so they are kept as before.")))
+        switch("Offline only", "Turns off model downloads and web search too, so the app never goes online.", s.offlineOnly) {
+            s.offlineOnly = it
+            rebuild()
+        }
         row("Chats", "Search, rename, export, import or delete chats.") {
             startActivity(Intent(this, ChatsActivity::class.java))
         }
+        row("Hide as a game", if (s.disguised) "On: the launcher shows Ping Pong Pro. Your code, typed as the player name in its settings, opens Nyx."
+            else "The launcher shows a ping pong game instead of Nyx; a secret code you choose opens it.") { hideAsGame() }
         row("Delete all downloaded models", ModelStore.formatBytes(app.models.local().sumOf { it.sizeBytes }) + " on this phone") {
             AlertDialog.Builder(this)
                 .setTitle("Delete all models?")
@@ -282,12 +466,17 @@ class SettingsActivity : AppCompatActivity() {
                 .show()
         }
 
-        content.addView(sectionTitle("About"))
+        section("About")
+        row("About Nyx", "What it promises, what it is made with, credits and open-source licenses.") {
+            startActivity(Intent(this, AboutActivity::class.java))
+        }
         val loaded = app.engine.loaded
-        content.addView(note(
-            "Offline AI ${BuildConfig.VERSION_NAME}, running llama.cpp ${BuildConfig.LLAMA_CPP_VERSION} on the CPU." +
+        group.addView(note(
+            "Nyx ${BuildConfig.VERSION_NAME}, running llama.cpp ${BuildConfig.LLAMA_CPP_VERSION} on the CPU." +
                 (loaded?.let { m ->
-                    "\n\nLoaded: ${m.displayName} (${m.info.desc}), ${m.nCtx} context, ${if (m.config.lowMemory) "low-memory" else "fast"} mode, " +
+                    "\n\nLoaded: ${m.displayName} (${m.info.desc}), ${m.nCtx} context" +
+                        (if (m.ctxFitted) " (${m.config.nCtx} did not fit)" else "") +
+                        ", ${if (m.config.lowMemory) "low-memory" else "fast"} mode, " +
                         "loaded in ${String.format(Locale.US, "%.1f", m.loadMs / 1000.0)}s."
                 } ?: "") +
                 "\n\nThe phone: ${Device.cores()} cores (${Device.fastCores()} fast), ${ModelStore.formatBytes(app.totalRam)} of memory, " +
@@ -367,7 +556,9 @@ class SettingsActivity : AppCompatActivity() {
         }
         val local = app.models.find(m.key) ?: return
         val how = m.info.speculative
-        val head = "mtp" in how || "drafter" in how
+        // a block drafter (DSpark, DFlash) writes a whole block per pass; a head one word at a time
+        val block = "dspark" in how || "dflash" in how
+        val head = "mtp" in how || "drafter" in how || block
         if (!head) {
             val canHead = m.info.hasMtp || local.hasDrafter
             val drafter = local.catalog?.drafter
@@ -386,11 +577,12 @@ class SettingsActivity : AppCompatActivity() {
                 return
             }
         }
-        if ((!head || m.info.specNMax < 3) && !reloaded) {
-            // load once with the helper and room for 3 drafts per step, so every length can be tried
+        if ((!head || m.info.specNMax < (if (block) 7 else 3)) && !reloaded) {
+            // load once with the helper and room for the longest draft, so every length can be tried
+            // (a head drafter gets at most 4 whatever is asked, a block drafter 7)
             val keepTokens = app.settings.draftTokens
             val keepSpec = app.settings.speculative
-            app.settings.draftTokens = 3
+            app.settings.draftTokens = 7
             app.settings.speculative = true
             Toast.makeText(this, "Loading the model with its drafting helper…", Toast.LENGTH_SHORT).show()
             app.loadModel(local) { err ->
@@ -405,8 +597,8 @@ class SettingsActivity : AppCompatActivity() {
             app.reloadIfNeeded()
             return
         }
-        // drafting off, then each length
-        val candidates = listOf(0, 1, 2, 3).filter { it <= m.info.specNMax }
+        // drafting off, then each length: 1-3 for a head, and steps of 4 and 8 tokens for a block drafter
+        val candidates = (if (block) listOf(0, 1, 3, 7) else listOf(0, 1, 2, 3)).filter { it <= m.info.specNMax }
         val out = text("Writing a short text ${candidates.size} times with ${m.displayName}. Keep the app open.\n", 14f, Palette.text2).apply {
             setPadding(dp(24), dp(8), dp(24), 0)
             typeface = android.graphics.Typeface.MONOSPACE
@@ -490,7 +682,125 @@ class SettingsActivity : AppCompatActivity() {
 
     // ---- rows
 
+    /** The card the rows being built go into: one per section. */
+    private lateinit var group: LinearLayout
+
+    /** The Gemini models the key can use, asked of Google; Google's newest Flash first. */
+    private fun pickGeminiModel(key: String) {
+        val s = app.settings
+        fun show(models: List<Gemini.Model>) {
+            if (isFinishing || isDestroyed) return
+            val sheet = Sheet(this, "Gemini model",
+                if (models.isEmpty()) "Set an API key to see every model it can use." else "Flash models are free; some others are not.")
+            sheet.item("Newest Flash (recommended)", detail = "Whichever Flash is Google's newest: quick, good and free",
+                checked = s.geminiModel == Gemini.DEFAULT_MODEL) { s.geminiModel = Gemini.DEFAULT_MODEL; rebuild() }
+            for (m in models) {
+                sheet.item(m.name, detail = m.id, checked = s.geminiModel == m.id) { s.geminiModel = m.id; rebuild() }
+            }
+            sheet.show()
+        }
+        if (key.isEmpty() || s.offlineOnly) return show(emptyList())
+        Toast.makeText(this, "Asking Google for the models…", Toast.LENGTH_SHORT).show()
+        Thread({
+            val models = Gemini.models(key)
+            runOnUiThread { show(models) }
+        }, "gemini-models").start()
+    }
+
+    private fun section(title: String) {
+        content.addView(sectionTitle(title))
+        group = card().apply {
+            setPadding(0, dp(6), 0, dp(6))
+            clipToOutline = true
+        }
+        content.addView(group)
+    }
+
+    /** What Nyx remembers about you: on or off, each note (tap to forget it), add one, forget all. */
+    private fun memorySheet() {
+        val mem = app.memory
+        val notes = mem.list()
+        val sheet = Sheet(this, "Memory", "What Nyx keeps in mind in every chat, with any model. It stays on this phone.")
+        sheet.item(if (mem.enabled) "On: every chat knows these" else "Off: chats do not see these", checked = mem.enabled) {
+            mem.enabled = !mem.enabled
+            rebuild()
+        }
+        sheet.item("Add something to remember", R.drawable.ic_add) {
+            editText("Remember", "", multiLine = true) {
+                if (!mem.add(it)) Toast.makeText(this, "Already remembered, or empty.", Toast.LENGTH_SHORT).show()
+                rebuild()
+            }
+        }
+        if (notes.isNotEmpty()) sheet.divider()
+        notes.forEachIndexed { i, n ->
+            sheet.item(n, detail = "Tap to forget") {
+                mem.remove(i)
+                rebuild()
+            }
+        }
+        if (notes.isNotEmpty()) {
+            sheet.divider().item("Forget everything", R.drawable.ic_close, danger = true) {
+                AlertDialog.Builder(this)
+                    .setTitle("Forget everything?")
+                    .setMessage("Nyx forgets all ${notes.size} notes.")
+                    .setPositiveButton("Forget") { _, _ -> mem.clear(); rebuild() }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }
+        sheet.show()
+    }
+
     private fun note(s: String): TextView = text(s, 13f, Palette.text2).apply { setPadding(dp(20), dp(4), dp(20), dp(8)) }
+
+    private fun hideAsGame() {
+        val s = app.settings
+        if (s.disguised) {
+            Sheet(this, "Hidden as a game", "The launcher shows Ping Pong Pro. In the game, tap the gear and type your code as the player name, then Save.")
+                .button("Show Nyx again", primary = false) {
+                    Disguise.disable(this, s)
+                    Toast.makeText(this, "Nyx is back in the launcher (it can take a few seconds).", Toast.LENGTH_LONG).show()
+                    rebuild()
+                }
+                .show()
+            return
+        }
+        val code = EditText(this).apply {
+            hint = "Your secret code"
+            setHintTextColor(Palette.text3)
+            setTextColor(Palette.text)
+            textSize = 16f * Palette.fontScale
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            background = rounded(Palette.surface2, dp(14).toFloat(), dp(1), Palette.border)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            isSingleLine = true
+        }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(text("Nyx leaves the launcher and a ping pong game called Ping Pong Pro takes its place. It is a real " +
+            "game. To open Nyx: in the game, tap the gear, type your code as the player name, then Save.\n\n" +
+            "Nyx locks again a minute after you leave it, or when the screen turns off. Replies being written carry on. " +
+            "Notifications and the recent apps say Ping Pong Pro. Write the code down somewhere safe: without it, the " +
+            "only way back in is to reinstall, which deletes your chats and models.", 14f, Palette.text2))
+        box.addView(code, lp(MATCH, WRAP).apply { topMargin = dp(16) })
+        Sheet(this, "Hide as a game")
+            .view(box)
+            .button("Hide Nyx") {
+                val c = code.text.toString().trim()
+                if (c.length < 4) {
+                    Toast.makeText(this, "Use a code of at least 4 characters.", Toast.LENGTH_LONG).show()
+                    return@button
+                }
+                Disguise.enable(this, s, c)
+                Toast.makeText(this, "Hidden. Ping Pong Pro is in the launcher now (it can take a few seconds).", Toast.LENGTH_LONG).show()
+                rebuild()
+            }
+            .show()
+    }
+
+    /** Websites read for each search, 2 to 100, on a slider. */
+    private fun sitesSlider() {
+        group.addView(websitesSlider(app.settings).apply { setPadding(dp(20), dp(12), dp(20), dp(12)) }, lp(MATCH, WRAP))
+    }
 
     private fun row(title: String, value: String, onClick: () -> Unit) {
         val r = LinearLayout(this).apply {
@@ -500,8 +810,9 @@ class SettingsActivity : AppCompatActivity() {
             setOnClickListener { onClick() }
         }
         r.addView(text(title, 15f))
-        r.addView(text(value, 13f, Palette.text2).apply { maxLines = 4; ellipsize = android.text.TextUtils.TruncateAt.END })
-        content.addView(r, lp(MATCH, WRAP))
+        // the whole help text: at four lines Context size's was cut off mid-word
+        r.addView(text(value, 13f, Palette.text2).apply { maxLines = 12; ellipsize = android.text.TextUtils.TruncateAt.END })
+        group.addView(r, lp(MATCH, WRAP))
     }
 
     private fun choice(title: String, help: String?, options: List<String>, current: Int, onPick: (Int) -> Unit) {
@@ -543,7 +854,7 @@ class SettingsActivity : AppCompatActivity() {
         }
         r.addView(sw)
         r.setOnClickListener { sw.toggle() }
-        content.addView(r, lp(MATCH, WRAP))
+        group.addView(r, lp(MATCH, WRAP))
     }
 
     private fun number(title: String, value: Float, help: String, onSave: (Float) -> Unit) {

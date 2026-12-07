@@ -23,6 +23,9 @@ object NativeEngine {
     /** [options] is JSON (UTF-8): n_ctx, n_threads, n_batch, n_ubatch, low_memory, kv_q8, spec_n_max, spec_ngram, drafter, mmproj, image_max_tokens. */
     @JvmStatic external fun nativeLoad(path: ByteArray, options: ByteArray, listener: LoadListener?): ByteArray?
     @JvmStatic external fun nativeUnload()
+    /** A second model next to the first, for team replies; null on success, else why it failed. */
+    @JvmStatic external fun nativeLoadPartner(path: ByteArray, options: ByteArray): ByteArray?
+    @JvmStatic external fun nativeUnloadPartner()
     @JvmStatic external fun nativeInfo(): ByteArray
     @JvmStatic external fun nativeStop()
     @JvmStatic external fun nativeResetCache()
@@ -40,6 +43,12 @@ object NativeEngine {
     /** Gentle writing while another app is in front: [threads] threads, low priority, takes effect at the next step. */
     @JvmStatic external fun nativeSetBackground(on: Boolean, threads: Int)
     @JvmStatic external fun nativeBench(threads: IntArray, nPrompt: Int, nGen: Int): ByteArray
+    /**
+     * Lends this phone to other phones' engines: serves its CPU (ggml RPC) on [endpoint], keeping
+     * the weights they send in [cacheDir]. Blocks while it serves (for good: the lending process
+     * is ended to stop it); returns why it could not start.
+     */
+    @JvmStatic external fun nativeServe(endpoint: ByteArray, cacheDir: ByteArray, threads: Int): ByteArray
 }
 
 interface LoadListener {

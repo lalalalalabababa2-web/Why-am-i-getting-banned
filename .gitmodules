@@ -1,3 +1,13 @@
 [submodule "third_party/llama.cpp"]
 	path = third_party/llama.cpp
 	url = https://github.com/ggml-org/llama.cpp
+[submodule "third_party/stable-diffusion.cpp"]
+	path = third_party/stable-diffusion.cpp
+	url = https://github.com/leejet/stable-diffusion.cpp
+[submodule "third_party/bitnet"]
+	path = third_party/bitnet
+	url = https://github.com/microsoft/BitNet
+[submodule "third_party/mnn"]
+	path = third_party/mnn
+	url = https://github.com/alibaba/MNN
+	shallow = true
