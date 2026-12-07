@@ -23,7 +23,11 @@ static std::string field(const std::string & json, const std::string & key) {
     if (json[k] == '"') {
         std::string out;
         for (size_t i = k + 1; i < json.size() && json[i] != '"'; i++) {
-            if (json[i] == '\\' && i + 1 < json.size()) i++;
+            if (json[i] == '\\' && i + 1 < json.size()) {
+                i++;
+                out += json[i] == 'n' ? '\n' : json[i] == 't' ? '\t' : json[i];
+                continue;
+            }
             out += json[i];
         }
         return out;

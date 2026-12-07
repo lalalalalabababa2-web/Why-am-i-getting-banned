@@ -118,6 +118,16 @@ std::string open(const std::string & sampling) {
         g_llm = nullptr;
         return "MNN could not load the model (a file missing or damaged, or not enough memory).";
     }
+    // MNN's own template engine cannot run some newer chat templates and drops the messages
+    // without a word; those models get plain ChatML (the format of every MNN model in the catalog)
+    const std::string probe = "Probe 7151";
+    MNN::Transformer::ChatMessages test = {{"system", probe + "s"}, {"user", probe + "u"}};
+    const std::string shown = g_llm->apply_chat_template(test);
+    if (shown.find(probe + "u") == std::string::npos || shown.find(probe + "s") == std::string::npos) {
+        g_llm->set_config(
+            "{\"jinja\":{\"chat_template\":\"{{- bos_token -}}{%- for m in messages -%}<|im_start|>{{ m.role }}\\n{{ m.content }}"
+            "<|im_end|>\\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\\n{%- endif -%}\"}}");
+    }
     g_sampling = sampling;
     return "";
 }
@@ -141,7 +151,6 @@ std::string chat(const std::vector<Msg> & msgs_in, const Params & p, const Promp
     };
     if (!g_llm) return fail("No model is loaded.");
     g_stop = false;
-    const auto t0 = clk::now();
 
     // new sampling settings: MNN takes them only at load, so the model opens again with them
     std::string sampling = sampling_json(p);
@@ -150,6 +159,7 @@ std::string chat(const std::vector<Msg> & msgs_in, const Params & p, const Promp
         if (!err.empty()) return fail(err);
     }
     g_llm->set_config(std::string("{\"jinja\":{\"context\":{\"enable_thinking\":") + (p.thinking ? "true" : "false") + "}}}");
+    const auto t0 = clk::now();
 
     // leave room to write: the oldest turns go when the chat is longer than the memory holds
     MNN::Transformer::ChatMessages msgs;
