@@ -75,6 +75,11 @@ data class CatalogModel(
     val runtime: app.offlineai.chat.engine.Runtime = app.offlineai.chat.engine.Runtime.LLAMA,
     /** The file's name in the repository when that differs from the name it is saved under ([file]). */
     val remoteFile: String? = null,
+    /**
+     * A model that is a folder of files (MNN): each file in the repository and its size. [file] is
+     * then the folder's name (ending in .mnn) and the download fetches every part into it.
+     */
+    val parts: List<Pair<String, Long>>? = null,
 ) {
     /** What it keeps in memory while writing, before it is downloaded. */
     val residentBytes: Long get() = if (memBytes > 0) memBytes else sizeBytes
@@ -591,6 +596,68 @@ object Catalog {
             "litert-community/Qwen3-0.6B", "Qwen3-0.6B.litertlm", 613_722_264L, Family.QWEN, true,
             runtime = app.offlineai.chat.engine.Runtime.LITERT,
         ),
+        // ---- MNN (Alibaba): models exported to MNN, a folder of files each
+        CatalogModel(
+            "mnn-qwen3-4b-2507", "Qwen3 4B Instruct 2507 (MNN)", "Alibaba Qwen",
+            "Qwen3 4B's July update without the thinking step: strong everyday answers, 2.5 GB. Runs on MNN.",
+            "taobao-mnn/Qwen3-4B-Instruct-2507-MNN", "Qwen3-4B-Instruct-2507.mnn", 2_464_179_447L, Family.QWEN, true,
+            runtime = app.offlineai.chat.engine.Runtime.MNN, noThinking = true, parts = listOf(
+                "config.json" to 407L,
+                "llm_config.json" to 3_286L,
+                "llm.mnn" to 1_558_936L,
+                "llm.mnn.weight" to 2_458_506_930L,
+                "tokenizer.mtok" to 4_109_888L,
+            ),
+        ),
+        CatalogModel(
+            "mnn-qwen3-1.7b", "Qwen3 1.7B (MNN)", "Alibaba Qwen",
+            "The small Qwen3 that can think before answering, 1.1 GB. Runs on MNN.",
+            "taobao-mnn/Qwen3-1.7B-MNN", "Qwen3-1.7B.mnn", 1_129_676_680L, Family.QWEN, true,
+            runtime = app.offlineai.chat.engine.Runtime.MNN, parts = listOf(
+                "config.json" to 457L,
+                "llm_config.json" to 4_867L,
+                "llm.mnn" to 1_285_272L,
+                "llm.mnn.weight" to 1_124_274_658L,
+                "tokenizer.mtok" to 4_111_426L,
+            ),
+        ),
+        CatalogModel(
+            "mnn-qwen25-coder-1.5b", "Qwen2.5 Coder 1.5B (MNN)", "Alibaba Qwen",
+            "A small coder, 880 MB: quick code and fixes. Runs on MNN.",
+            "taobao-mnn/Qwen2.5-Coder-1.5B-Instruct-MNN", "Qwen2.5-Coder-1.5B-Instruct.mnn", 874_548_882L, Family.QWEN, true,
+            runtime = app.offlineai.chat.engine.Runtime.MNN, noThinking = true, parts = listOf(
+                "config.json" to 463L,
+                "llm_config.json" to 3_158L,
+                "llm.mnn" to 1_243_656L,
+                "llm.mnn.weight" to 869_191_922L,
+                "tokenizer.mtok" to 4_109_683L,
+            ),
+        ),
+        CatalogModel(
+            "mnn-lfm25-1.2b", "LFM2.5 1.2B (MNN)", "Liquid AI",
+            "Liquid's quick 1.2B, 660 MB: fast everyday answers. Runs on MNN.",
+            "taobao-mnn/LFM2.5-1.2B-Instruct-MNN", "LFM2.5-1.2B-Instruct.mnn", 661_406_896L, Family.LIQUID, true,
+            runtime = app.offlineai.chat.engine.Runtime.MNN, noThinking = true, parts = listOf(
+                "config.json" to 244L,
+                "llm_config.json" to 6_284L,
+                "llm.mnn" to 943_296L,
+                "llm.mnn.weight" to 658_786_306L,
+                "tokenizer.mtok" to 1_670_766L,
+            ),
+        ),
+        CatalogModel(
+            "mnn-minicpm5-1b", "MiniCPM5 1B (MNN)", "OpenBMB",
+            "OpenBMB's MiniCPM5, 630 MB, made for phones. Runs on MNN.",
+            "taobao-mnn/MiniCPM5-1B-MNN", "MiniCPM5-1B.mnn", 625_820_270L, Family.OTHER, true,
+            runtime = app.offlineai.chat.engine.Runtime.MNN, noThinking = true, parts = listOf(
+                "config.json" to 295L,
+                "llm_config.json" to 9_863L,
+                "llm.mnn" to 1_320_488L,
+                "llm.mnn.weight" to 495_615_626L,
+                "tokenizer.mtok" to 3_536_398L,
+                "embeddings_int4.bin" to 125_337_600L,
+            ),
+        ),
     )
 
     fun byFile(file: String): CatalogModel? = models.firstOrNull { it.file == file }
@@ -611,6 +678,7 @@ data class LocalModel(val file: File, val catalog: CatalogModel?, val legacy: Bo
     val runtime: app.offlineai.chat.engine.Runtime
         get() = catalog?.runtime ?: when {
             file.name.endsWith(".litertlm", ignoreCase = true) -> app.offlineai.chat.engine.Runtime.LITERT
+            file.isDirectory -> app.offlineai.chat.engine.Runtime.MNN
             file.name.contains("i2_s", ignoreCase = true) -> app.offlineai.chat.engine.Runtime.BITNET
             else -> app.offlineai.chat.engine.Runtime.LLAMA
         }
@@ -620,11 +688,11 @@ data class LocalModel(val file: File, val catalog: CatalogModel?, val legacy: Bo
      * that the catalog's figure for its current file, or the whole file.
      */
     val memBytes: Long
-        get() = GgufScan.footprint(file)?.residentBytes
+        get() = (if (file.isFile && file.name.endsWith(".gguf", ignoreCase = true)) GgufScan.footprint(file)?.residentBytes else null)
             ?: catalog?.takeIf { !legacy && it.memBytes > 0 }?.memBytes
             ?: if (ple) (sizeBytes * 0.62).toLong() else sizeBytes
-    val displayName: String get() = catalog?.name?.let { if (legacy) "$it (older file)" else it } ?: file.name.removeSuffix(".gguf").removeSuffix(".litertlm")
-    val sizeBytes: Long get() = file.length()
+    val displayName: String get() = catalog?.name?.let { if (legacy) "$it (older file)" else it } ?: file.name.removeSuffix(".gguf").removeSuffix(".litertlm").removeSuffix(".mnn")
+    val sizeBytes: Long get() = if (file.isDirectory) file.walkTopDown().filter { it.isFile }.sumOf { it.length() } else file.length()
     val family: Family
         get() = catalog?.family ?: run {
             val n = file.name.lowercase()
@@ -677,7 +745,10 @@ class ModelStore(private val context: Context) {
 
     fun local(): List<LocalModel> =
         (dir.listFiles() ?: emptyArray())
-            .filter { it.isFile && (it.name.endsWith(".gguf", ignoreCase = true) || it.name.endsWith(".litertlm", ignoreCase = true)) }
+            .filter {
+                if (it.isDirectory) mnnComplete(it)
+                else it.isFile && (it.name.endsWith(".gguf", ignoreCase = true) || it.name.endsWith(".litertlm", ignoreCase = true))
+            }
             .sortedBy { it.name.lowercase() }
             .map { f ->
                 val c = Catalog.byFile(f.name)
@@ -686,16 +757,38 @@ class ModelStore(private val context: Context) {
 
     fun find(fileName: String): LocalModel? = local().firstOrNull { it.file.name == fileName }
 
+    /** An MNN model folder with every part in place and none still downloading. */
+    private fun mnnComplete(d: File): Boolean {
+        if (!d.name.endsWith(".mnn") || !File(d, "config.json").isFile || isDownloading(d.name)) return false
+        val parts = Catalog.byFile(d.name)?.parts ?: return File(d, "llm.mnn").isFile
+        return parts.all { (name, _) -> File(d, name).isFile }
+    }
+
     fun freeBytes(): Long = try {
         StatFs(dir.path).availableBytes
     } catch (e: Exception) {
         -1
     }
 
-    fun isDownloading(fileName: String): Boolean = prefs.contains(fileName)
+    fun isDownloading(fileName: String): Boolean =
+        prefs.contains(fileName) || (fileName.endsWith(".mnn") && prefs.all.keys.any { it.startsWith("$fileName/") })
 
     /** Starts a download; returns why it could not start, or null. */
     fun download(url: String, fileName: String, title: String): String? {
+        // a folder model (MNN): every part, each its own download
+        Catalog.byFile(fileName)?.parts?.let { parts ->
+            failures.remove(fileName)
+            val c = Catalog.byFile(fileName)!!
+            File(dir, fileName).mkdirs()
+            for ((part, _) in parts) {
+                if (File(dir, "$fileName/$part").isFile) continue
+                download("https://huggingface.co/${c.repo}/resolve/main/$part?download=true", "$fileName/$part", title)?.let {
+                    cancel(fileName)
+                    return it
+                }
+            }
+            return null
+        }
         failures.remove(fileName)
         File(dir, "$fileName.part").apply { parentFile?.mkdirs() }.delete()
         val request = DownloadManager.Request(Uri.parse(url))
@@ -716,6 +809,10 @@ class ModelStore(private val context: Context) {
     }
 
     fun cancel(fileName: String) {
+        if (fileName.endsWith(".mnn")) {
+            prefs.all.keys.filter { it.startsWith("$fileName/") }.forEach { cancel(it) }
+            File(dir, fileName).deleteRecursively()
+        }
         val id = prefs.getLong(fileName, -1)
         if (id >= 0) runCatching { dm.remove(id) }
         prefs.edit().remove(fileName).apply()
@@ -724,7 +821,7 @@ class ModelStore(private val context: Context) {
 
     fun delete(model: LocalModel): Boolean {
         model.extrasDir.deleteRecursively()
-        return model.file.delete()
+        return if (model.file.isDirectory) model.file.deleteRecursively() else model.file.delete()
     }
 
     /** The download key of a model's companion file ("extras/<model>/mmproj.gguf"). */
@@ -769,19 +866,33 @@ class ModelStore(private val context: Context) {
                         prefs.edit().remove(fileName).apply()
                         runCatching { dm.remove(id) }
                         failures[fileName] = describeFailure(reason)
+                        folderOf(fileName)?.let { failures[it] = describeFailure(reason) }
                     }
                     else -> out.add(DownloadState(fileName, status, done, total, reason))
                 }
             }
         }
-        return out
+        // a folder model's parts show as one download of the whole folder
+        val (inFolders, single) = out.partition { folderOf(it.fileName) != null }
+        val folders = inFolders.groupBy { folderOf(it.fileName)!! }.map { (folder, parts) ->
+            val c = Catalog.byFile(folder)
+            val have = c?.parts?.filter { (p, _) -> File(dir, "$folder/$p").isFile }?.sumOf { it.second } ?: 0L
+            DownloadState(
+                folder,
+                if (parts.any { it.status == DownloadManager.STATUS_RUNNING }) DownloadManager.STATUS_RUNNING else parts.maxOf { it.status }, have + parts.sumOf { it.done },
+                c?.sizeBytes ?: parts.sumOf { it.total }, parts.first().reason,
+            )
+        }
+        return single + folders
     }
+
+    private fun folderOf(key: String): String? = key.substringBefore('/', "").takeIf { it.endsWith(".mnn") }
 
     private fun finish(fileName: String, localUri: String?, serverSize: Long) {
         val part = localUri?.let { Uri.parse(it).path }?.let { File(it) } ?: File(dir, "$fileName.part")
         // The size the server announced is the reference; a file cut short is caught here.
         // the pictures' tiny decoder is not a GGUF file: only its size is checked
-        val problem = if (fileName.endsWith(".safetensors") || fileName.endsWith(".litertlm")) {
+        val problem = if (fileName.endsWith(".safetensors") || fileName.endsWith(".litertlm") || folderOf(fileName) != null) {
             if (serverSize > 0 && part.length() != serverSize) "The download is incomplete. Try again." else null
         } else {
             checkGguf(part, if (serverSize > 0) serverSize else null)

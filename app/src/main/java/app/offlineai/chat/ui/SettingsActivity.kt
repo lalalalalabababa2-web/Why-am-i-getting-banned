@@ -98,6 +98,13 @@ class SettingsActivity : AppCompatActivity() {
                 s.litertGpu = it == 1
             }
         }
+        if (s.engineFilter == null || s.engineFilter == EngineRuntime.MNN) {
+            choice("MNN runs on",
+                "The graphics chip (OpenCL) can be faster on phones with a strong one; the processor works on every phone.$reloadNote",
+                listOf("Processor (CPU)", "Graphics chip (GPU)"), if (s.mnnGpu) 1 else 0) {
+                s.mnnGpu = it == 1
+            }
+        }
 
         section("Model and memory")
         choice("Context size",

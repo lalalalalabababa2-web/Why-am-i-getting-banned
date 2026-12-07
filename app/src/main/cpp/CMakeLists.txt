@@ -139,3 +139,55 @@ target_link_libraries(bitnet_jni
         ${BN_BUILD}/ggml/src/libggml.a
         log)
 target_link_options(bitnet_jni PRIVATE -Wl,--exclude-libs,ALL)
+
+# MNN (Alibaba's engine) for models exported to MNN: built on its own as one static library with
+# its LLM layer and the OpenCL backend (the graphics chip, found at run time), into libmnn_jni.so,
+# loaded only when such a model is.
+set(MNN_SRC ${CMAKE_CURRENT_LIST_DIR}/../../../../third_party/mnn)
+set(MNN_BUILD ${CMAKE_CURRENT_BINARY_DIR}/mnn-build)
+ExternalProject_Add(mnn_static
+        SOURCE_DIR ${MNN_SRC}
+        BINARY_DIR ${MNN_BUILD}
+        CMAKE_ARGS
+            -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+            -DANDROID_ABI=${ANDROID_ABI}
+            -DANDROID_PLATFORM=${ANDROID_PLATFORM}
+            -DANDROID_STL=${ANDROID_STL}
+            -DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
+            -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
+            -DCMAKE_C_FLAGS=-fvisibility=hidden
+            -DCMAKE_CXX_FLAGS=-fvisibility=hidden
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            -DMNN_BUILD_SHARED_LIBS=OFF
+            -DMNN_SEP_BUILD=OFF
+            -DMNN_BUILD_LLM=ON
+            -DMNN_LLM_BUILD_DEMO=OFF
+            -DLLM_SUPPORT_HTTP_RESOURCE=OFF
+            -DMNN_LOW_MEMORY=ON
+            -DMNN_CPU_WEIGHT_DEQUANT_GEMM=ON
+            -DMNN_SUPPORT_TRANSFORMER_FUSE=ON
+            -DMNN_ARM82=ON
+            -DMNN_OPENCL=ON
+            -DMNN_USE_LOGCAT=ON
+            -DMNN_BUILD_TOOLS=OFF
+            -DMNN_BUILD_DEMO=OFF
+            -DMNN_BUILD_TEST=OFF
+            -DMNN_BUILD_BENCHMARK=OFF
+            -DMNN_BUILD_CONVERTER=OFF
+        BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target MNN
+        BUILD_ALWAYS ON
+        INSTALL_COMMAND ""
+        BUILD_BYPRODUCTS ${MNN_BUILD}/libMNN.a)
+
+add_library(mnn_jni SHARED mnn/mnn_engine.cpp mnn/mnn_jni.cpp)
+add_dependencies(mnn_jni mnn_static)
+target_compile_options(mnn_jni PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+target_include_directories(mnn_jni PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/mnn
+        ${MNN_SRC}/include
+        ${MNN_SRC}/transformers/llm/engine/include)
+# the whole library: MNN finds its backends and layers by registration, not by reference
+target_link_libraries(mnn_jni -Wl,--whole-archive ${MNN_BUILD}/libMNN.a -Wl,--no-whole-archive log android dl)
+target_link_options(mnn_jni PRIVATE -Wl,--exclude-libs,ALL)

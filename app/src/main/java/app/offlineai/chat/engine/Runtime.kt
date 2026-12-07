@@ -5,7 +5,8 @@ import org.json.JSONObject
 /**
  * The inference engines a model can run on. Each reads its own kind of model file, so a model
  * belongs to one of them: llama.cpp reads GGUF, bitnet.cpp reads GGUF with ternary (1.58-bit)
- * weights in its own I2_S layout, and LiteRT-LM reads Google's .litertlm files.
+ * weights in its own I2_S layout, LiteRT-LM reads Google's .litertlm files and MNN reads a folder
+ * of MNN files (kept as one model ending in .mnn).
  */
 enum class Runtime(val id: String, val label: String, val blurb: String) {
     LLAMA(
@@ -19,6 +20,10 @@ enum class Runtime(val id: String, val label: String, val blurb: String) {
     LITERT(
         "litert", "LiteRT-LM",
         "Google's phone engine, the one in Google AI Edge Gallery. Runs .litertlm models on the processor or the graphics chip.",
+    ),
+    MNN(
+        "mnn", "MNN",
+        "Alibaba's phone engine (the one in MNN Chat): models exported to MNN, fast on ARM, on the processor or the graphics chip.",
     );
 
     companion object {

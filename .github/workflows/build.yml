@@ -151,6 +151,26 @@ jobs:
           done
           exit $fail
 
+      # MNN, the app's engine for MNN models: Alibaba's library with the app's own engine code
+      # (mnn_engine.cpp) on LFM2.5 1.2B: an answer, a follow-up that reuses the chat, a stop
+      - name: MNN
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cmake -S third_party/mnn -B build/mnn -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DMNN_BUILD_SHARED_LIBS=OFF -DMNN_SEP_BUILD=OFF -DMNN_BUILD_LLM=ON -DMNN_LLM_BUILD_DEMO=OFF -DLLM_SUPPORT_HTTP_RESOURCE=OFF \
+            -DMNN_LOW_MEMORY=ON -DMNN_CPU_WEIGHT_DEQUANT_GEMM=ON -DMNN_SUPPORT_TRANSFORMER_FUSE=ON -DMNN_BUILD_TOOLS=OFF -DMNN_BUILD_TEST=OFF > /dev/null
+          cmake --build build/mnn --target MNN > /dev/null
+          clang++ -std=c++17 -O2 -pthread -Iapp/src/main/cpp/mnn -Ithird_party/mnn/include -Ithird_party/mnn/transformers/llm/engine/include \
+            tools/host-test/test_mnn.cpp app/src/main/cpp/mnn/mnn_engine.cpp -Wl,--whole-archive build/mnn/libMNN.a -Wl,--no-whole-archive \
+            -ldl -o build/test_mnn
+          mkdir -p real-models/lfm25-mnn
+          for f in config.json llm_config.json llm.mnn llm.mnn.weight tokenizer.mtok; do
+            curl -fsSL --retry 4 --retry-delay 10 -o "real-models/lfm25-mnn/$f" "https://huggingface.co/taobao-mnn/LFM2.5-1.2B-Instruct-MNN/resolve/main/$f"
+          done
+          echo "== MNN: LFM2.5 1.2B" | tee -a real.log
+          build/test_mnn real-models/lfm25-mnn/config.json 4 2>&1 | tee -a real.log
+
       # Bonsai 27B once more with only 3 GB of memory, less than the model: what happens on a phone
       # without enough free memory (the app should notice the storage reads and say so).
       - name: Bonsai 27B in 3 GB
@@ -347,7 +367,7 @@ jobs:
           ls -la OfflineAI.apk
           echo "--- native libraries"
           unzip -l OfflineAI.apk 'lib/*' | awk '{print $1, $4}'
-          for lib in libofflineai.so libllama.so libllama-common.so libggml.so libggml-base.so libggml-rpc.so libc++_shared.so libbitnet_jni.so liblitertlm_jni.so; do
+          for lib in libofflineai.so libllama.so libllama-common.so libggml.so libggml-base.so libggml-rpc.so libc++_shared.so libbitnet_jni.so liblitertlm_jni.so libmnn_jni.so; do
             unzip -l OfflineAI.apk "lib/arm64-v8a/$lib" > /dev/null || { echo "::error::$lib is missing from the APK"; exit 1; }
           done
           n=$(unzip -l OfflineAI.apk 'lib/arm64-v8a/libggml-cpu-*' | grep -c 'libggml-cpu-')
@@ -358,7 +378,8 @@ jobs:
           for name in 'Lapp/offlineai/chat/engine/NativeEngine;' nativeChat nativeLoad nativeServe nativeGenerate \
                       'Lapp/offlineai/chat/engine/ChatListener;' onPromptProgress onUpdate onMedia \
                       'Lapp/offlineai/chat/engine/LoadListener;' onWarmup 'Lapp/offlineai/chat/engine/PictureListener;' onPreview \
-                      'Lapp/offlineai/chat/engine/BitnetEngine;' 'Lapp/offlineai/chat/engine/BitnetListener;' onText; do
+                      'Lapp/offlineai/chat/engine/BitnetEngine;' 'Lapp/offlineai/chat/engine/BitnetListener;' onText \
+                      'Lapp/offlineai/chat/engine/MnnEngine;'; do
             grep -qF -- "$name" dex-strings.txt || { echo "::error::R8 renamed or removed $name, which the native engine calls"; exit 1; }
           done
           for name in 'Lapp/offlineai/chat/data/DataCrypto;' 'Lapp/offlineai/chat/ChatController;' 'Lapp/offlineai/chat/pool/PoolWire;'; do

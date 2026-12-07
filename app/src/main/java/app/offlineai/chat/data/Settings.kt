@@ -152,6 +152,10 @@ class Settings(context: Context) {
     var litertGpu: Boolean
         get() = bool("litert_gpu", false)
         set(v) = put("litert_gpu", v)
+    /** MNN on the graphics chip (OpenCL) instead of the processor. */
+    var mnnGpu: Boolean
+        get() = bool("mnn_gpu", false)
+        set(v) = put("mnn_gpu", v)
     var streamIntervalMs: Int
         get() = int("stream_interval", 50)
         set(v) = put("stream_interval", v)

@@ -101,6 +101,7 @@ class App : Application() {
             when (runtime) {
                 app.offlineai.chat.engine.Runtime.BITNET -> app.offlineai.chat.engine.BitnetBackend()
                 app.offlineai.chat.engine.Runtime.LITERT -> app.offlineai.chat.engine.LiteRtBackend(cacheDir.path)
+                app.offlineai.chat.engine.Runtime.MNN -> app.offlineai.chat.engine.MnnBackend(cacheDir.path)
                 app.offlineai.chat.engine.Runtime.LLAMA -> throw IllegalArgumentException("llama.cpp is the main engine")
             }
         }
@@ -427,7 +428,8 @@ class App : Application() {
                 nUbatch = settings.promptBatch,
                 lowMemory = false,
                 kvQ8 = false,
-                gpu = model.runtime == app.offlineai.chat.engine.Runtime.LITERT && settings.litertGpu,
+                gpu = (model.runtime == app.offlineai.chat.engine.Runtime.LITERT && settings.litertGpu) ||
+                    (model.runtime == app.offlineai.chat.engine.Runtime.MNN && settings.mnnGpu),
             )
         }
         val parts = poolFor(model, fresh)

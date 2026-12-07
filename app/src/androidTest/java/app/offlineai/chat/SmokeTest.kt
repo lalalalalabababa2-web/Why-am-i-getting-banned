@@ -7,6 +7,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.offlineai.chat.data.ChatMessage
+import app.offlineai.chat.engine.Runtime as EngineRuntime
 import app.offlineai.chat.data.Conversation
 import app.offlineai.chat.data.MediaImport
 import app.offlineai.chat.data.MemoryMode
@@ -707,7 +708,18 @@ class SmokeTest {
             assertTrue("${m.id} size", m.sizeBytes > 0)
             m.pictures?.let { assertTrue("${m.id} picture file size", it.sizeBytes > 0) }
             m.drafter?.let { assertTrue("${m.id} drafter size", it.sizeBytes > 0) }
-            assertTrue("${m.id} file name", m.file.endsWith(".gguf"))
+            // each engine's own kind of file: GGUF, a .litertlm file, or an MNN folder with its parts
+            val ending = when (m.runtime) {
+                EngineRuntime.LITERT -> ".litertlm"
+                EngineRuntime.MNN -> ".mnn"
+                else -> ".gguf"
+            }
+            assertTrue("${m.id} file name", m.file.endsWith(ending))
+            if (m.runtime == EngineRuntime.MNN) {
+                val parts = m.parts.orEmpty()
+                assertTrue("${m.id} parts", parts.any { it.first == "config.json" } && parts.any { it.first == "llm.mnn.weight" })
+                assertEquals("${m.id} size is its parts", parts.sumOf { it.second }, m.sizeBytes)
+            }
         }
     }
 

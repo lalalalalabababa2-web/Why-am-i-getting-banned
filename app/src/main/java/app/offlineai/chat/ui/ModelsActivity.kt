@@ -208,6 +208,10 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                 "Text only here.",
             listOf("litert-gemma4-e2b", "litert-gemma4-e4b", "litert-qwen35-4b-coder", "litert-lfm25-2.6b", "litert-lfm3-1.7b",
                 "litert-qwen35-0.8b", "litert-qwen3-0.6b"))
+        group("MNN: Alibaba's phone engine",
+            "Models exported to MNN, the engine in Alibaba's MNN Chat: fast on ARM, on the processor or the graphics " +
+                "chip (Settings, Engine). Each is a folder of files, downloaded together. Text only here.",
+            listOf("mnn-qwen3-4b-2507", "mnn-qwen3-1.7b", "mnn-qwen25-coder-1.5b", "mnn-lfm25-1.2b", "mnn-minicpm5-1b"))
         // anything in the catalog not placed above still shows
         group("Other", null, Catalog.models.map { it.id }.filter { it !in placed })
 

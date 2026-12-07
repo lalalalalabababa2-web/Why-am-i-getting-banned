@@ -11,7 +11,7 @@ browser when Android asks. New builds install over old ones and keep models and 
 | | |
 |---|---|
 | Engine | [llama.cpp](https://github.com/ggml-org/llama.cpp) release b12855, as a submodule in `third_party/llama.cpp` |
-| Other engines | [bitnet.cpp](https://github.com/microsoft/BitNet) (pinned, `third_party/bitnet`) for 1.58-bit I2_S models, and Google's [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) 0.20.1 (Maven) for `.litertlm` models on the CPU or GPU; Settings, Inference engine |
+| Other engines | [bitnet.cpp](https://github.com/microsoft/BitNet) (pinned, `third_party/bitnet`) for 1.58-bit I2_S models, Google's [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) 0.20.1 (Maven) for `.litertlm` models, and Alibaba's [MNN](https://github.com/alibaba/MNN) 3.6.2 (`third_party/mnn`) for MNN model folders; Settings, Inference engine |
 | Pictures | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (pinned, `third_party/stable-diffusion.cpp`) on llama.cpp's ggml |
 | Model format | GGUF, any architecture llama.cpp supports (Gemma 4, Qwen3.5 and its fine-tunes, Qwen3-VL, Spark-X2.6, Llama, Mistral, …) |
 | Platform | Android 11+ (API 30), arm64-v8a |
@@ -208,6 +208,12 @@ model runs on the engine it was made for (`Runtime` in `engine/Runtime.kt`).
 - LiteRT-LM: Google's engine for `.litertlm` files (`engine/LiteRtBackend.kt`), on the CPU or, with
   Settings, LiteRT-LM runs on, the GPU through the phone's OpenCL driver (back to the CPU if the
   GPU cannot take the model). The conversation stays open between replies.
+- MNN: Alibaba's engine, built from `third_party/mnn` as one static library (with its LLM layer
+  and OpenCL backend) into `libmnn_jni.so`. An MNN model is a folder of files (config.json,
+  llm.mnn, llm.mnn.weight, the tokenizer): the catalog lists each part and the downloads fetch
+  them all into `<name>.mnn/`, shown as one download. `cpp/mnn/mnn_engine.cpp` uses MNN's prompt
+  cache between replies, and MNN's cancel flag for Stop. `tools/host-test/test_mnn.cpp` runs it on
+  LFM2.5 1.2B in CI.
 
 ## How the engine works
 

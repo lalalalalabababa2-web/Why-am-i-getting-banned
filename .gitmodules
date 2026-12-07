@@ -7,3 +7,7 @@
 [submodule "third_party/bitnet"]
 	path = third_party/bitnet
 	url = https://github.com/microsoft/BitNet
+[submodule "third_party/mnn"]
+	path = third_party/mnn
+	url = https://github.com/alibaba/MNN
+	shallow = true
