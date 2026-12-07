@@ -15,6 +15,7 @@ and code answers (THINK_TEXT, the teacher JSONL) become "easy" examples with an 
     THINK_MODEL  the model (HF folder)              THINK_OUT    output JSONL (make) or report JSON (eval)
     THINK_TEXT   teacher JSONL for easy examples    THINK_GSM    GSM8K training questions tried (1500)
     THINK_ARC    ARC-Challenge training questions tried (1100)  THINK_EASY  easy examples (as many as think ones)
+    THINK_GSM_FROM, THINK_ARC_FROM  skip that many of the (shuffled) questions, e.g. those an earlier run used (0)
     THINK_MAX    longest trace in tokens (1200)     THINK_BATCH  generation batch (48)
     THINK_N      eval: GSM8K test questions and chat questions each (200)
 """
@@ -90,10 +91,11 @@ def make():
     mx, batch = int(os.environ.get("THINK_MAX", "1200")), int(os.environ.get("THINK_BATCH", "48"))
     gsm = table("openai/gsm8k", "main/train-00000-of-00001.parquet")
     random.Random(0).shuffle(gsm)
-    gsm = gsm[:int(os.environ.get("THINK_GSM", "1500"))]
+    g0, a0 = int(os.environ.get("THINK_GSM_FROM", "0")), int(os.environ.get("THINK_ARC_FROM", "0"))
+    gsm = gsm[g0:g0 + int(os.environ.get("THINK_GSM", "1500"))]
     arc = table("allenai/ai2_arc", "ARC-Challenge/train-00000-of-00001.parquet")
     random.Random(0).shuffle(arc)
-    arc = arc[:int(os.environ.get("THINK_ARC", "1100"))]
+    arc = arc[a0:a0 + int(os.environ.get("THINK_ARC", "1100"))]
     tasks = []
     for r in gsm:
         tasks.append(("gsm", r["question"].strip(), float(r["answer"].split("####")[-1].strip().replace(",", ""))))
