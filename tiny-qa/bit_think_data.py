@@ -6,6 +6,7 @@ doesn't. enable_thinking=false still forces the empty block, so the app's thinki
 
     python3 bit_think_data.py template MODEL_DIR OUT_DIR   OUT_DIR: the model's files (linked) with the auto template
     python3 bit_think_data.py make                          the training examples (THINK_OUT, a JSONL file)
+    python3 bit_think_data.py make_off                      worked GSM8K answers with thinking off (OFF_MIN chars)
     python3 bit_think_data.py eval                          how often it thinks, and GSM8K accuracy, in auto mode
 
 make: the model solves GSM8K and ARC-Challenge training questions with thinking forced on; the traces that reach the
@@ -146,6 +147,35 @@ def make():
     log(f"{len(keep)} think + {len(easy)} easy examples -> {out}")
 
 
+def make_off():
+    """Worked answers with thinking off: the model answers GSM8K training questions straight away; the right answers
+    that show their working (at least OFF_MIN characters) become "off" examples (asked with thinking off)."""
+    import torch
+    import bit_bench_kaggle as B
+    m = B.Model(os.environ["THINK_MODEL"], torch.device("cuda:0" if torch.cuda.is_available() else "cpu"))
+    gsm = table("openai/gsm8k", "main/train-00000-of-00001.parquet")
+    random.Random(0).shuffle(gsm)
+    g0 = int(os.environ.get("THINK_GSM_FROM", "0"))
+    gsm = gsm[g0:g0 + int(os.environ.get("THINK_GSM", "2000"))]
+    mn = int(os.environ.get("OFF_MIN", "120"))
+    outs = m.generate([m.chat([{"role": "user", "content": r["question"].strip()}], False) for r in gsm],
+                      int(os.environ.get("THINK_MAX", "512")), batch=int(os.environ.get("THINK_BATCH", "96")))
+    keep, right = [], 0
+    for r, (a, ended) in zip(gsm, outs):
+        gold = float(r["answer"].split("####")[-1].strip().replace(",", ""))
+        v = B.gsm_answer(a)
+        if v is None or abs(v - gold) > 1e-6 or not ended:
+            continue
+        right += 1
+        a = a.split("</think>")[-1].strip()
+        if len(a) >= mn:
+            keep.append({"kind": "off", "src": "gsm_own", "q": r["question"].strip(), "a": a, "off": True})
+    with open(os.environ["THINK_OUT"], "w", encoding="utf-8") as f:
+        for r in keep:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    log(f"thinking off: {right} of {len(gsm)} right, {len(keep)} worked answers kept -> {os.environ['THINK_OUT']}")
+
+
 def eval_():
     """Auto mode (the template's default): how often it opens a non-empty think block on GSM8K test questions and
     on everyday chat questions it was not trained on, and its GSM8K accuracy; thinking off for comparison."""
@@ -186,4 +216,4 @@ if __name__ == "__main__":
     if cmd == "template":
         template(sys.argv[2], sys.argv[3])
     else:
-        {"make": make, "eval": eval_}[cmd]()
+        {"make": make, "make_off": make_off, "eval": eval_}[cmd]()
