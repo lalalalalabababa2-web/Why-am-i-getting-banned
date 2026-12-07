@@ -443,7 +443,7 @@ jobs:
   # https://github.com/<owner>/<repo>/releases/download/offline-ai-preview/OfflineAI.apk
   preview:
     name: Preview download
-    needs: [apk]
+    needs: [apk, launch]  # never a download that does not open
     if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/offline-ai'
     runs-on: ubuntu-latest
     steps:
@@ -481,7 +481,8 @@ jobs:
   # touches. Also tries the published arm64 preview through the emulator's ARM translation.
   launch:
     name: Release APK starts (Android 14 emulator)
-    if: inputs.only == 'launch'
+    # the other emulator jobs run the debug build: only this one sees what R8's shrinking breaks
+    if: inputs.only == 'launch' || inputs.only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -548,7 +549,7 @@ jobs:
             adb logcat -c
             adb shell monkey -p app.offlineai.chat -c android.intent.category.LAUNCHER 1 || true
             sleep 25
-            (adb shell pidof app.offlineai.chat && echo "x86 release: running") || echo "x86 release: NOT RUNNING"
+            (adb shell pidof app.offlineai.chat && echo "x86 release: running") || (echo "x86 release: NOT RUNNING" && touch x86-dead)
             adb shell screencap -p /sdcard/x86.png && adb pull /sdcard/x86.png x86.png || true
             adb logcat -d > logcat-x86.txt
             adb uninstall app.offlineai.chat || true
@@ -577,6 +578,9 @@ jobs:
             logcat-*.txt
             *.png
           if-no-files-found: ignore
+
+      - name: The release must start
+        run: test ! -f x86-dead
 
   screens:
     name: Screenshots (Android 14 emulator)

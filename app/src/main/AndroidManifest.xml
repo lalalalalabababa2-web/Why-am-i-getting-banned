@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Only for downloading the models you pick, and (Phones working together, only if you turn
          it on) for your own phones on the same Wi-Fi to share a model. Chatting never goes online. -->
@@ -57,6 +58,20 @@
         <!-- LiteRT-LM on the graphics chip: the phone's own OpenCL driver, where it has one -->
         <uses-native-library android:name="libOpenCL.so" android:required="false" />
         <uses-native-library android:name="libvndksupport.so" android:required="false" />
+
+        <!-- LiteRT-LM brings Google Play's model delivery, and with it WorkManager, which starts
+             itself when the app opens and crashed the shrunk release build there. The app never
+             uses either (it downloads its models itself), so it does not start. -->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            android:exported="false"
+            tools:node="merge">
+            <meta-data
+                android:name="androidx.work.WorkManagerInitializer"
+                android:value="androidx.startup"
+                tools:node="remove" />
+        </provider>
 
         <activity
             android:name=".ui.MainActivity"
