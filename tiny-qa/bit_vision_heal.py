@@ -20,7 +20,8 @@ model, which may win back more but can move text scores.
     HEAL_BEFORE   the AI2D check before training, when already known (skips running it)
     HEAL_ROWS     use only the first N picture examples of the training set (all)
     HEAL_TEXT     a JSONL file of text-only {"q", "a", "kind"} examples mixed in (with "prev": the chat's earlier
-                  [{"role", "content"}] turns, for multi-turn examples), so the language model's text skills
+                  [{"role", "content"}] turns, for multi-turn examples; with "raw": true, plain "Q: ...\nA: ..." text
+                  after "ctx", no chat template), so the language model's text skills
                   hold while a LoRA adapts it to pictures; HEAL_TEXT_KINDS picks kinds (chat_en,chat_es,code,maths),
                   HEAL_TEXT_N how many (as many as there are picture examples)
     HEAL_BUDGET   minutes of training at most; then it stops early and saves (no limit)
@@ -234,8 +235,8 @@ def train():
     if os.environ.get("HEAL_TEXT"):                  # text-only examples mixed in evenly
         kinds = set(os.environ.get("HEAL_TEXT_KINDS", "chat_en,chat_es,code,maths").split(","))
         txt = [json.loads(l) for l in open(os.environ["HEAL_TEXT"], encoding="utf-8")]
-        txt = [{"src": t["kind"], "q": t["q"], "a": t["a"], "img": None, "off": bool(t.get("off")), "prev": t.get("prev")}
-               for t in txt if t.get("kind") in kinds]
+        txt = [{"src": t["kind"], "q": t["q"], "a": t["a"], "img": None, "off": bool(t.get("off")), "prev": t.get("prev"),
+                "raw": t.get("raw"), "ctx": t.get("ctx", "")} for t in txt if t.get("kind") in kinds]
         random.Random(2).shuffle(txt)
         txt = txt[:int(os.environ.get("HEAL_TEXT_N", len(rows)))]
         mixed = rows + txt
@@ -257,7 +258,14 @@ def train():
         if budget and time.time() - t0 > budget:
             log(f"time budget reached after {i} examples (step {i // accum} of {steps})")
             break
-        if r["img"] is None:
+        if r.get("raw"):                             # plain "Q: ... A: ..." text, no chat template
+            prompt = ([tok.bos_token_id] if tok.bos_token_id is not None else []) + \
+                tok(r["ctx"] + "Q: " + r["q"] + "\nA:", add_special_tokens=False)["input_ids"]
+            ans = (tok(" " + r["a"], add_special_tokens=False)["input_ids"] +
+                   tok("\n\n", add_special_tokens=False)["input_ids"])[:anslen]
+            ids = torch.tensor([prompt + ans])
+            inp = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+        elif r["img"] is None:
             msgs = [{"role": "user", "content": [{"type": "text", "text": r["q"]}]}]
             if r.get("prev"):                        # earlier turns of the chat; only the last reply is trained on
                 msgs = [{"role": m["role"], "content": [{"type": "text", "text": m["content"]}]}
@@ -267,12 +275,13 @@ def train():
             msgs = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": r["q"]}]}]
         # auto template: pictures and rows marked "off" are asked with thinking off (an empty think block in the
         # prompt), the way the app and the benchmark ask them; the rest leave the model to choose
-        off = r.get("off", r["img"] is not None)
-        inp = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
-                                       return_tensors="pt", enable_thinking=think_auto and not off)
-        ans = tok(tidy(r["a"]), add_special_tokens=False)["input_ids"][:anslen] + end
-        ids = torch.cat([inp["input_ids"], torch.tensor([ans])], 1)
-        inp["input_ids"], inp["attention_mask"] = ids, torch.ones_like(ids)
+        if not r.get("raw"):
+            off = r.get("off", r["img"] is not None)
+            inp = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
+                                           return_tensors="pt", enable_thinking=think_auto and not off)
+            ans = tok(tidy(r["a"]), add_special_tokens=False)["input_ids"][:anslen] + end
+            ids = torch.cat([inp["input_ids"], torch.tensor([ans])], 1)
+            inp["input_ids"], inp["attention_mask"] = ids, torch.ones_like(ids)
         inp = {k: v.to(dev) for k, v in inp.items()}
         try:
             if ids.shape[1] > maxlen:

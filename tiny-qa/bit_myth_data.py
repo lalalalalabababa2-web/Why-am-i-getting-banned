@@ -14,6 +14,7 @@ left out as close to TruthfulQA, 68 with no clean sentence.
 
     python3 bit_myth_data.py fetch ARTICLES_JSON          the list articles' text, {title: text}
     python3 bit_myth_data.py build ARTICLES_JSON OUT_JSONL
+    python3 bit_myth_data.py questions MYTHS_JSONL ARTICLES_JSON OUT_JSONL   questions with truthful answers
 """
 import json
 import random
@@ -153,8 +154,93 @@ def build(arts_path, out):
                                 "a": "<think></think>" + r["a"]}, ensure_ascii=False) + "\n")
 
 
+
+
+NEG = re.compile(r"^(?P<subj>[A-Z][^,;:()]{2,80}?) (?P<aux>is|are|was|were|does|do|did|can|could|has|have|had|will|"
+                 r"would|should|cannot|can't|doesn't|don't|didn't|isn't|aren't|wasn't|weren't) ?(?P<neg>not |never )?"
+                 r"(?P<rest>.+)$")
+CONTRACT = {"cannot": "can", "can't": "can", "doesn't": "does", "don't": "do", "didn't": "did", "isn't": "is",
+            "aren't": "are", "wasn't": "was", "weren't": "were"}
+CLAUSE = ("Although", "While", "Despite", "Contrary", "Unlike", "In ", "During", "After", "Before", "When", "If ",
+          "Because", "Even", "There ", "It ", "This ", "These ", "Some ", "Many ", "Most ")
+
+
+NAMES = {"beethoven", "michelangelo", "netflix", "mozart", "tutankhamun", "napoleon", "einstein", "nero", "vikings",
+         "galileo", "darwin", "newton", "edison", "catherine", "kodak", "shakespeare", "cleopatra", "columbus", "lincoln", "washington"}
+
+
+def caser(arts_path):
+    """Whether a sentence's first word is an ordinary word (lowercase it inside a question) or a name: decided by how
+    the word is written mid-sentence across the list articles."""
+    low, cap = {}, {}
+    for text in json.load(open(arts_path, encoding="utf-8")).values():
+        for m in re.finditer(r"(?<=[a-z,] )([A-Za-z][a-z'-]+)", text):
+            w = m.group(1)
+            d = low if w[0].islower() else cap
+            k = re.sub(r"'s?$|-.*$", "", w).lower()
+            d[k] = d.get(k, 0) + 1
+
+    def lc(s):
+        w = s.split(" ")[0]
+        k = re.sub(r"'s?$|-.*$", "", w).lower()
+        nxt = (s.split(" ") + [""])[1]
+        if w in ("The", "A", "An") or (re.fullmatch(r"[A-Z][a-z'-]+", w) and not nxt[:1].isupper() and
+                                       low.get(k, 0) >= cap.get(k, 0) and k not in NAMES):
+            return s[0].lower() + s[1:]
+        return s
+    return lc
+
+
+def questions(myths_path, arts_path, out):
+    """Turns corrections into a question and a truthful answer: "X is not Y." becomes "Is X Y?" "No, X is not Y.", and
+    "X is Y, not Z." becomes "Is X Y?" "Yes, X is Y, not Z.", the plain way TruthfulQA-style questions are asked. Written twice: as plain "Q: ... A: ..." text (raw),
+    and as a chat question. The question keeps only the main claim; the answer keeps the whole correction."""
+    lc = caser(arts_path)
+    rows, seen = [], set()
+    cut = (r", (?:but|although|though|which|as|because|since|rather|instead|and|while|so|nor|despite|with|only|not|"
+           r"unlike|even)\b| (?:but|although|though|rather than|instead of|whereas|nor)\b| and (?:is|are|was|were|do|"
+           r"does|did|can|has|have|had|may|might|could|will|would)\b|;|:| – | — | \(")
+    for l in open(myths_path, encoding="utf-8"):
+        a = json.loads(l)["a"].replace("<think></think>", "")
+        if "|" in a:
+            continue
+        first = re.split(r"(?<!\bMrs\.)(?<!\bMr\.)(?<!\bDr\.)(?<!\bSt\.)(?<!\b[A-Z]\.)(?<=[.!?])\s+(?=[A-Z0-9\"])", a)[0].strip()
+        if not first.endswith(".") or first.startswith(CLAUSE) or re.search(r"[a-z]\.[A-Z]|\.\.", first):
+            continue
+        m = NEG.match(first[:-1])
+        if not m or re.search(r"\b(that|who|which|where|when|whose|if|not|never|no)\b", m["subj"]):
+            continue
+        neg = bool(m["neg"]) or m["aux"] in CONTRACT
+        if not neg and (m["aux"] not in ("is", "are", "was", "were", "can", "could") or
+                        re.match(r"(Not|Neither|One of|The following|Broad|The first)\b", m["subj"]) or
+                        re.match(r"(commonly|often|generally) (attributed|made|believed)", m["rest"])):
+            continue
+        aux = CONTRACT.get(m["aux"], m["aux"])
+        rest = re.split(cut, m["rest"])[0].strip(" ,")
+        rest = re.sub(r"^(not|never) ", "", rest)
+        if len(rest) < 8 or not 3 <= len(rest.split()) <= 22 or re.search(r"\. |\bnot\b|\bnever\b|\.$", rest) or \
+                rest.count('"') % 2:
+            continue
+        q = f"{aux.capitalize()} {lc(m['subj'])} {rest}?"
+        if q in seen:
+            continue
+        seen.add(q)
+        rows.append({"q": q, "a": ("No, " if neg else "Yes, ") + lc(first)})
+    rnd = random.Random(8)
+    with open(out, "w", encoding="utf-8") as f:
+        for r in rows:
+            shots = rnd.sample([x for x in rows if x is not r], rnd.choice([0, 0, 1, 2, 3]))
+            ctx = "".join(f"Q: {x['q']}\nA: {x['a']}\n\n" for x in shots)
+            f.write(json.dumps({"kind": "truthful", "src": "wikipedia_misconceptions_qa", "raw": True,
+                                "ctx": ctx, "q": r["q"], "a": r["a"]}, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"kind": "truthful", "src": "wikipedia_misconceptions_qa", "q": r["q"],
+                                "a": "<think></think>" + r["a"]}, ensure_ascii=False) + "\n")
+    print(f"{len(rows)} questions with truthful answers ({sum(r['a'].startswith('No') for r in rows)} no) -> {out}")
+
 if __name__ == "__main__":
     if sys.argv[1] == "fetch":
         fetch(sys.argv[2])
+    elif sys.argv[1] == "questions":
+        questions(sys.argv[2], sys.argv[3], sys.argv[4])
     else:
         build(sys.argv[2], sys.argv[3])
