@@ -1,0 +1,73 @@
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index 127c6bc..d552e5f 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -3897,6 +3897,15 @@ void quantize_row_i8_s_4x1(const float * x, void * y, int64_t n, float* act_scal
+ void dequantize_row_i2_s(const uint8_t * x, float * y, int64_t n, const float i2_scale) {
+     static const float map2bit[4] = { -1.0f, 0.0f, +1.0f, 0.0f };
+ 
++#if defined(__ARM_NEON) && !defined(__AVX__)
++    // on ARM the weights were reordered as they loaded (llama.cpp): blocks of 64, 16 bytes each
++    for (int64_t i = 0; i < n; i++) {
++        const int j = (int) (i % 64);
++        y[i] = i2_scale * map2bit[(x[(i / 64) * 16 + j % 16] >> (6 - 2 * (j / 16))) & 3];
++    }
++    return;
++#endif
++
+     int64_t done = 0;
+     while (done < n) {
+         const int64_t blk_e = (n - done >= 128) ? 128 : (n - done);
+diff --git a/src/llama.cpp b/src/llama.cpp
+index 666fcc4..9104d8e 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -4423,6 +4423,25 @@ static size_t llama_model_max_nodes(const llama_model & model) {
+     return std::max<size_t>(8192, model.tensors_by_name.size()*5);
+ }
+ 
++#if defined(__ARM_NEON) && !defined(__AVX__)
++// The published I2_S files are packed for x86: blocks of 128 weights, the byte at j % 32 holding
++// weights j, j+32, j+64, j+96 (2 bits each, high first). The ARM kernels read blocks of 64, the
++// byte at j % 16 holding j, j+16, j+32, j+48. Reorder in place as the weights load.
++static void llama_i2s_x86_to_arm(uint8_t * d, int64_t n) {
++    uint8_t src[32];
++    for (int64_t b = 0; b + 128 <= n; b += 128) {
++        uint8_t * x = d + b / 4;
++        memcpy(src, x, 32);
++        memset(x, 0, 32);
++        for (int j = 0; j < 128; j++) {
++            const uint8_t v = (src[j % 32] >> (6 - 2 * (j / 32))) & 3;
++            const int k = j % 64;
++            x[(j / 64) * 16 + k % 16] |= (uint8_t) (v << (6 - 2 * (k / 16)));
++        }
++    }
++}
++#endif
++
+ struct llama_model_loader {
+     int n_kv      = 0;
+     int n_tensors = 0;
+@@ -4686,6 +4705,12 @@ struct llama_model_loader {
+             LLAMA_LOG_WARN("%s: mmap is not supported on this platform\n", __func__);
+             use_mmap = false;
+         }
++#if defined(__ARM_NEON) && !defined(__AVX__)
++        // I2_S weights are reordered as they load (above), so they are read into memory, not mapped
++        for (const auto & w : weights) {
++            if (w.tensor->type == GGML_TYPE_I2_S) { use_mmap = false; break; }
++        }
++#endif
+ 
+         this->use_mmap = use_mmap;
+         this->check_tensors = check_tensors;
+@@ -5226,6 +5251,9 @@ struct llama_model_loader {
+                 if (ggml_backend_buffer_is_host(cur->buffer)) {
+                     file->seek(weight->offs, SEEK_SET);
+                     file->read_raw(cur->data, n_size);
++#if defined(__ARM_NEON) && !defined(__AVX__)
++                    if (cur->type == GGML_TYPE_I2_S) llama_i2s_x86_to_arm((uint8_t *) cur->data, ggml_nelements(cur));
++#endif
+                     if (check_tensors) {
+                         validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
+                             return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));

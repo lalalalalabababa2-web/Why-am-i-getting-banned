@@ -18,6 +18,8 @@
 #     layout (llama.cpp's repacking, about 3x faster), the text encoder's pages let go once the
 #     prompt is read, and FLUX.2 klein's prompt left unpadded (512 tokens in the reference)
 #   bitnet/0001-mad-const.patch: bitnet.cpp's x86 kernel compiles with clang (emulator builds)
+#   bitnet-llama/0001-i2s-arm-layout.patch: the published BitNet files are packed for x86; on ARM
+#     their weights are reordered as they load (they wrote nonsense there before)
 #   bitnet: its llama.cpp fork (a submodule of the submodule) fetched if missing, and the empty
 #     bitnet-lut-kernels.h its build lists (made by its Python setup, unused by the I2_S kernels)
 set -e
@@ -67,14 +69,15 @@ if [ -d "$BN/src" ]; then
     trap - EXIT
   fi
   [ -f "$BN/include/bitnet-lut-kernels.h" ] || : > "$BN/include/bitnet-lut-kernels.h"
-  for p in "$HERE"/bitnet/*.patch; do
+  for p in "$HERE"/bitnet/*.patch "$HERE"/bitnet-llama/*.patch; do
     [ -f "$p" ] || continue
-    if (cd "$BN" && git apply --reverse --check "$p" 2>/dev/null); then
+    case "$p" in */bitnet-llama/*) D="$BN/3rdparty/llama.cpp" ;; *) D="$BN" ;; esac
+    if (cd "$D" && git apply --reverse --check "$p" 2>/dev/null); then
       continue
     fi
-    if ! (cd "$BN" && git apply "$p" 2>/dev/null); then
+    if ! (cd "$D" && git apply "$p" 2>/dev/null); then
       sleep 1
-      (cd "$BN" && git apply --reverse --check "$p") || { echo "could not apply $p" >&2; exit 1; }
+      (cd "$D" && git apply --reverse --check "$p") || { echo "could not apply $p" >&2; exit 1; }
     fi
   done
 fi

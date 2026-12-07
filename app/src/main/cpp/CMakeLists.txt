@@ -163,6 +163,8 @@ ExternalProject_Add(mnn_static
             -DMNN_BUILD_SHARED_LIBS=OFF
             -DMNN_SEP_BUILD=OFF
             -DMNN_BUILD_LLM=ON
+            # its Android settings otherwise copy headers after building an object library (an error)
+            -DMNN_BUILD_FOR_ANDROID_COMMAND=ON
             -DMNN_LLM_BUILD_DEMO=OFF
             -DLLM_SUPPORT_HTTP_RESOURCE=OFF
             -DMNN_LOW_MEMORY=ON
