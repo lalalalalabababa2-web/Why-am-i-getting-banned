@@ -26,6 +26,9 @@ model, which may win back more but can move text scores.
                   HEAL_TEXT_N how many (as many as there are picture examples)
     HEAL_BUDGET   minutes of training at most; then it stops early and saves (no limit)
     HEAL_LR=0     leaves the projector as it is (train the LoRA only)
+    HEAL_FULL_LAYERS  whole language-model layers to train, e.g. "15-18" (bit_upscale.py's new layers), in fp32
+                  with Adafactor at HEAL_FULL_LR (1e-4); saved to layers.safetensors. HEAL_GC=1 recomputes
+                  activations in the backward pass to save RAM
     HEAL_ANSLEN   longest answer trained on, in tokens (384)
     HEAL_THINK_AUTO=1  prompts end right after "<|im_start|>assistant\n" (the auto-thinking template with thinking
                   on), and the answers carry their own think block (bit_think_data.py makes such examples);
@@ -194,6 +197,17 @@ def train():
     model.to(dev)
     for p in proj.parameters():
         p.requires_grad_(lr > 0)
+    full = {}                                        # whole layers trained (bit_upscale.py's new layers), in fp32
+    for part in filter(None, os.environ.get("HEAL_FULL_LAYERS", "").split(",")):
+        a, _, b = part.partition("-")
+        for i in range(int(a), int(b or a) + 1):
+            layer = model.model.language_model.layers[i]
+            layer.to(torch.float32)
+            for n, p in layer.named_parameters():
+                p.requires_grad_(True)
+                full[f"model.language_model.layers.{i}.{n}"] = p
+    if os.environ.get("HEAL_GC") == "1":            # recompute activations in the backward pass: less RAM
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     loras = {}
     if rank:
         lm = model.model.language_model
@@ -204,7 +218,13 @@ def train():
     params = [{"params": list(proj.parameters()), "lr": lr}] if lr > 0 else []
     if loras:
         params.append({"params": [p for l in loras.values() for p in (l.a, l.b)], "lr": lora_lr})
-    opt = torch.optim.AdamW(params, weight_decay=0.0)
+    if full:
+        params.append({"params": list(full.values()), "lr": float(os.environ.get("HEAL_FULL_LR", "1e-4"))})
+        from transformers.optimization import Adafactor  # factored second moments: little RAM for ~250M weights
+        opt = Adafactor(params, lr=params[0]["lr"], scale_parameter=False, relative_step=False, warmup_init=False,
+                        weight_decay=0.0)
+    else:
+        opt = torch.optim.AdamW(params, weight_decay=0.0)
     base_lrs = [g["lr"] for g in opt.param_groups]
     scaler = torch.amp.GradScaler(enabled=dev.type == "cuda")
 
@@ -218,6 +238,8 @@ def train():
         for n, (a, b) in c["lora"].items():
             loras[n].a.data.copy_(a)
             loras[n].b.data.copy_(b)
+        for n, v in c.get("full", {}).items():
+            full[n].data.copy_(v)
         opt.load_state_dict(c["opt"])
         start, before, hist = c["rows"], c["before"], c["hist"]
         log(f"resuming after {start} examples (step {start // accum})")
@@ -321,7 +343,8 @@ def train():
                 model.train()
             if step % every == 0 and step != steps:
                 torch.save({"proj": proj.state_dict(), "opt": opt.state_dict(), "rows": i + 1, "before": before,
-                            "hist": hist, "lora": {n: (l.a.detach(), l.b.detach()) for n, l in loras.items()}},
+                            "hist": hist, "lora": {n: (l.a.detach(), l.b.detach()) for n, l in loras.items()},
+                            "full": {n: p.detach() for n, p in full.items()}},
                            ckpt + ".tmp")
                 os.replace(ckpt + ".tmp", ckpt)
     if hist[-1]["step"] == 0 or hist[-1].get("n") != len(val):   # stopped early by the budget: the full check now
@@ -337,6 +360,8 @@ def train():
             lo[n + ".lora_a"] = l.a.detach().float().cpu().contiguous()
             lo[n + ".lora_b"] = l.b.detach().float().cpu().contiguous()
         save_file(lo, os.path.join(out, "lora.safetensors"), metadata={"rank": str(rank), "alpha": str(2 * rank)})
+    if full:
+        save_file({n: p.detach().float().cpu().contiguous() for n, p in full.items()}, os.path.join(out, "layers.safetensors"))
     json.dump({"before": before, "after": after, "history": hist, "rank": rank, "lr": lr, "lora_lr": lora_lr,
                "examples": len(rows), "val": len(val)}, open(os.path.join(out, "heal.json"), "w"), indent=1)
     if os.path.isfile(ckpt):
