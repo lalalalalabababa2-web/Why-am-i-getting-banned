@@ -18,6 +18,7 @@ and code answers (THINK_TEXT, the teacher JSONL) become "easy" examples with an 
     THINK_GSM_FROM, THINK_ARC_FROM  skip that many of the (shuffled) questions, e.g. those an earlier run used (0)
     THINK_MAX    longest trace in tokens (1200)     THINK_BATCH  generation batch (48)
     THINK_N      eval: GSM8K test questions and chat questions each (200)
+    THINK_EXCLUDE  eval: a training JSONL whose questions are left out of the chat questions
 """
 import json
 import os
@@ -156,6 +157,9 @@ def eval_():
     easy = [json.loads(l) for l in open(os.environ["THINK_TEXT"], encoding="utf-8")]
     easy = [e["q"] for e in easy if e.get("kind") in EASY_KINDS]
     random.Random(9).shuffle(easy)
+    if os.environ.get("THINK_EXCLUDE"):              # questions a training file used
+        seen = {json.loads(l)["q"] for l in open(os.environ["THINK_EXCLUDE"], encoding="utf-8")}
+        easy = [q for q in easy if q not in seen]
     chat = easy[-n:]                                 # the far end of the shuffle: not among the training examples
     rep = {}
 

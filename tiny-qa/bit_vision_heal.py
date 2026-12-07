@@ -26,7 +26,8 @@ model, which may win back more but can move text scores.
     HEAL_LR=0     leaves the projector as it is (train the LoRA only)
     HEAL_ANSLEN   longest answer trained on, in tokens (384)
     HEAL_THINK_AUTO=1  prompts end right after "<|im_start|>assistant\n" (the auto-thinking template with thinking
-                  on), and the answers carry their own think block (bit_think_data.py makes such examples)
+                  on), and the answers carry their own think block (bit_think_data.py makes such examples);
+                  picture rows, and text rows with "off": true, are still asked with thinking off
 
 On a GPU the frozen weights run in fp16; on a CPU in bf16 (fast on CPUs with AMX). A stopped run picks up from its
 last resume point (HEAL_OUT/ckpt.pt) when started again with the same settings.
@@ -232,7 +233,8 @@ def train():
     if os.environ.get("HEAL_TEXT"):                  # text-only examples mixed in evenly
         kinds = set(os.environ.get("HEAL_TEXT_KINDS", "chat_en,chat_es,code,maths").split(","))
         txt = [json.loads(l) for l in open(os.environ["HEAL_TEXT"], encoding="utf-8")]
-        txt = [{"src": t["kind"], "q": t["q"], "a": t["a"], "img": None} for t in txt if t.get("kind") in kinds]
+        txt = [{"src": t["kind"], "q": t["q"], "a": t["a"], "img": None, "off": bool(t.get("off"))}
+               for t in txt if t.get("kind") in kinds]
         random.Random(2).shuffle(txt)
         txt = txt[:int(os.environ.get("HEAL_TEXT_N", len(rows)))]
         mixed = rows + txt
@@ -259,8 +261,11 @@ def train():
         else:
             img = Image.open(io.BytesIO(r["img"])).convert("RGB")
             msgs = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": r["q"]}]}]
+        # auto template: pictures and rows marked "off" are asked with thinking off (an empty think block in the
+        # prompt), the way the app and the benchmark ask them; the rest leave the model to choose
+        off = r.get("off", r["img"] is not None)
         inp = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
-                                       return_tensors="pt", enable_thinking=think_auto)
+                                       return_tensors="pt", enable_thinking=think_auto and not off)
         ans = tok(tidy(r["a"]), add_special_tokens=False)["input_ids"][:anslen] + end
         ids = torch.cat([inp["input_ids"], torch.tensor([ans])], 1)
         inp["input_ids"], inp["attention_mask"] = ids, torch.ones_like(ids)
