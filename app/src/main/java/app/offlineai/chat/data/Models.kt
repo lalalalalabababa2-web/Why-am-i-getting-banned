@@ -71,11 +71,15 @@ data class CatalogModel(
     val tool: String? = null,
     /** Never thinks, whatever the setting (a model whose template would otherwise think). */
     val noThinking: Boolean = false,
+    /** The engine it runs on (llama.cpp unless it is a bitnet.cpp or LiteRT-LM file). */
+    val runtime: app.offlineai.chat.engine.Runtime = app.offlineai.chat.engine.Runtime.LLAMA,
+    /** The file's name in the repository when that differs from the name it is saved under ([file]). */
+    val remoteFile: String? = null,
 ) {
     /** What it keeps in memory while writing, before it is downloaded. */
     val residentBytes: Long get() = if (memBytes > 0) memBytes else sizeBytes
 
-    val url: String get() = "https://huggingface.co/$repo/resolve/main/$file?download=true"
+    val url: String get() = "https://huggingface.co/$repo/resolve/main/${remoteFile ?: file}?download=true"
     val page: String get() = "https://huggingface.co/$repo"
 
     /** Thinks before answering: Qwen3.5 and everything built on it, Gemma 4 and Nemotron Bolt, Spark-X2.6 (not Qwen3-VL Instruct). */
@@ -522,6 +526,71 @@ object Catalog {
             "unsloth/Qwen3.5-35B-A3B-GGUF", "Qwen3.5-35B-A3B-UD-IQ2_M.gguf", 11_391_613_568L, Family.QWEN, true, large = true,
             pictures = ExtraFile("mmproj-F16.gguf", 899_283_648L, "unsloth/Qwen3.5-35B-A3B-GGUF"), phones = 3,
         ),
+        // ---- bitnet.cpp (Microsoft): models trained from the start with weights of -1, 0 or +1
+        CatalogModel(
+            "bitnet-2b", "BitNet b1.58 2B", "Microsoft",
+            "Microsoft's own 1.58-bit model, trained on 4 trillion words with weights of -1, 0 or +1: 2 billion " +
+                "parameters in 1.2 GB that write fast on the processor. Runs on bitnet.cpp.",
+            "microsoft/bitnet-b1.58-2B-4T-gguf", "bitnet-b1.58-2B-4T-i2_s.gguf", 1_187_801_280L, Family.LLAMA, true,
+            runtime = app.offlineai.chat.engine.Runtime.BITNET, remoteFile = "ggml-model-i2_s.gguf", noThinking = true,
+        ),
+        CatalogModel(
+            "falcon-e-3b", "Falcon-E 3B", "TII",
+            "TII's 1.58-bit Falcon: 3 billion parameters in 1 GB, good at plain answers and short writing. Runs on bitnet.cpp.",
+            "tiiuae/Falcon-E-3B-Instruct-GGUF", "Falcon-E-3B-Instruct-i2_s.gguf", 999_908_608L, Family.OTHER, true,
+            runtime = app.offlineai.chat.engine.Runtime.BITNET, remoteFile = "ggml-model-i2_s.gguf", noThinking = true,
+        ),
+        CatalogModel(
+            "falcon-e-1b", "Falcon-E 1B", "TII",
+            "The small 1.58-bit Falcon: 670 MB, the quickest model here on bitnet.cpp.",
+            "tiiuae/Falcon-E-1B-Instruct-GGUF", "Falcon-E-1B-Instruct-i2_s.gguf", 666_324_256L, Family.OTHER, true,
+            runtime = app.offlineai.chat.engine.Runtime.BITNET, remoteFile = "ggml-model-i2_s.gguf", noThinking = true,
+        ),
+        // ---- LiteRT-LM (Google): Google's own phone builds, on the processor or the graphics chip
+        CatalogModel(
+            "litert-gemma4-e2b", "Gemma 4 E2B (LiteRT)", "Google",
+            "Google's official phone build of Gemma 4 E2B, the one Google AI Edge Gallery runs. 2.6 GB. Runs on " +
+                "LiteRT-LM; try the graphics chip in Settings for faster writing.",
+            "litert-community/gemma-4-E2B-it-litert-lm", "gemma-4-E2B-it.litertlm", 2_588_147_712L, Family.GEMMA, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        CatalogModel(
+            "litert-gemma4-e4b", "Gemma 4 E4B (LiteRT)", "Google",
+            "Google's official phone build of Gemma 4 E4B: the stronger Gemma, 3.7 GB. Runs on LiteRT-LM.",
+            "litert-community/gemma-4-E4B-it-litert-lm", "gemma-4-E4B-it.litertlm", 3_659_530_240L, Family.GEMMA, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT, large = true,
+        ),
+        CatalogModel(
+            "litert-qwen35-4b-coder", "Qwen3.5 4B 3D Coder (LiteRT)", "LiteRT community",
+            "A Qwen3.5 4B tuned for code (it was made for 3D and graphics code, and writes other code well too), " +
+                "2.7 GB with a long memory. Runs on LiteRT-LM.",
+            "litert-community/Qwen3.5-4B-3D-Coder", "Qwen3.5-4B-3D-Coder_mixed_int4_ekv16384.litertlm", 2_710_552_576L,
+            Family.QWEN, false, runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        CatalogModel(
+            "litert-lfm25-2.6b", "LFM2.5 2.6B (LiteRT)", "Liquid AI",
+            "Liquid's 2.6B in 4 bits, 1.7 GB: quick and good at everyday answers. Runs on LiteRT-LM.",
+            "litert-community/LFM2.5-2.6B", "LFM2.5-2.6B_int4_v0200.litertlm", 1_670_201_344L, Family.LIQUID, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        CatalogModel(
+            "litert-lfm3-1.7b", "LFM3 1.7B (LiteRT)", "Liquid AI",
+            "Liquid's newest small model, 1.4 GB. Runs on LiteRT-LM.",
+            "litert-community/LFM3-1.7B-LiteRT", "LFM3-1.7B_mixed_int4_ekv4096.litertlm", 1_441_693_696L, Family.LIQUID, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        CatalogModel(
+            "litert-qwen35-0.8b", "Qwen3.5 0.8B (LiteRT)", "Alibaba Qwen",
+            "A tiny Qwen3.5, 965 MB: very fast, for quick questions. Runs on LiteRT-LM.",
+            "litert-community/Qwen3.5-0.8B", "Qwen3.5-0.8B_int8.litertlm", 964_657_152L, Family.QWEN, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
+        CatalogModel(
+            "litert-qwen3-0.6b", "Qwen3 0.6B (LiteRT)", "Alibaba Qwen",
+            "The smallest here, 614 MB. Thinks before answering. Runs on LiteRT-LM.",
+            "litert-community/Qwen3-0.6B", "Qwen3-0.6B.litertlm", 613_722_264L, Family.QWEN, true,
+            runtime = app.offlineai.chat.engine.Runtime.LITERT,
+        ),
     )
 
     fun byFile(file: String): CatalogModel? = models.firstOrNull { it.file == file }
@@ -535,7 +604,16 @@ object Catalog {
  * download (it still works; the Models screen offers the lighter one).
  */
 data class LocalModel(val file: File, val catalog: CatalogModel?, val legacy: Boolean = false) {
-    val ple: Boolean get() = catalog?.ple ?: Regex("gemma-?[34]n?-e[24]b", RegexOption.IGNORE_CASE).containsMatchIn(file.name)
+    val ple: Boolean get() = runtime == app.offlineai.chat.engine.Runtime.LLAMA &&
+        (catalog?.ple ?: Regex("gemma-?[34]n?-e[24]b", RegexOption.IGNORE_CASE).containsMatchIn(file.name))
+
+    /** The engine that reads it: the catalog's word, else what the file is. */
+    val runtime: app.offlineai.chat.engine.Runtime
+        get() = catalog?.runtime ?: when {
+            file.name.endsWith(".litertlm", ignoreCase = true) -> app.offlineai.chat.engine.Runtime.LITERT
+            file.name.contains("i2_s", ignoreCase = true) -> app.offlineai.chat.engine.Runtime.BITNET
+            else -> app.offlineai.chat.engine.Runtime.LLAMA
+        }
 
     /**
      * What stays in memory while it writes: read from the file's tensor table (exact), or failing
@@ -545,7 +623,7 @@ data class LocalModel(val file: File, val catalog: CatalogModel?, val legacy: Bo
         get() = GgufScan.footprint(file)?.residentBytes
             ?: catalog?.takeIf { !legacy && it.memBytes > 0 }?.memBytes
             ?: if (ple) (sizeBytes * 0.62).toLong() else sizeBytes
-    val displayName: String get() = catalog?.name?.let { if (legacy) "$it (older file)" else it } ?: file.name.removeSuffix(".gguf")
+    val displayName: String get() = catalog?.name?.let { if (legacy) "$it (older file)" else it } ?: file.name.removeSuffix(".gguf").removeSuffix(".litertlm")
     val sizeBytes: Long get() = file.length()
     val family: Family
         get() = catalog?.family ?: run {
@@ -599,7 +677,7 @@ class ModelStore(private val context: Context) {
 
     fun local(): List<LocalModel> =
         (dir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) }
+            .filter { it.isFile && (it.name.endsWith(".gguf", ignoreCase = true) || it.name.endsWith(".litertlm", ignoreCase = true)) }
             .sortedBy { it.name.lowercase() }
             .map { f ->
                 val c = Catalog.byFile(f.name)
@@ -703,7 +781,7 @@ class ModelStore(private val context: Context) {
         val part = localUri?.let { Uri.parse(it).path }?.let { File(it) } ?: File(dir, "$fileName.part")
         // The size the server announced is the reference; a file cut short is caught here.
         // the pictures' tiny decoder is not a GGUF file: only its size is checked
-        val problem = if (fileName.endsWith(".safetensors")) {
+        val problem = if (fileName.endsWith(".safetensors") || fileName.endsWith(".litertlm")) {
             if (serverSize > 0 && part.length() != serverSize) "The download is incomplete. Try again." else null
         } else {
             checkGguf(part, if (serverSize > 0) serverSize else null)
@@ -739,7 +817,9 @@ class ModelStore(private val context: Context) {
                 // a provider that will not say: the copy below still works, or says why not
             }
             name = safeFileName(name)
-            if (!name.endsWith(".gguf", ignoreCase = true)) name += ".gguf"
+            // a LiteRT-LM model keeps its own ending; anything else is read as GGUF
+            val litert = name.endsWith(".litertlm", ignoreCase = true)
+            if (!litert && !name.endsWith(".gguf", ignoreCase = true)) name += ".gguf"
             val part = File(dir, "$name.part")
             val error = try {
                 val free = freeBytes()
@@ -765,7 +845,7 @@ class ModelStore(private val context: Context) {
                             }
                         }
                     }
-                    checkGguf(part, null) ?: run {
+                    (if (litert) null else checkGguf(part, null)) ?: run {
                         val target = File(dir, name)
                         target.delete()
                         if (part.renameTo(target)) null else "The file could not be moved into place."

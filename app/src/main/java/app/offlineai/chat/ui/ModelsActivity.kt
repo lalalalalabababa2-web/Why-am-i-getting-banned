@@ -151,8 +151,15 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
         // the catalog, grouped by what you would pick it for
         val byId = Catalog.models.associateBy { it.id }
         val placed = mutableSetOf<String>()
+        // one engine picked in Settings: only its models
+        val only = app.settings.engineFilter
+        if (only != null) {
+            content.addView(text("Showing ${only.label} models only. Settings, Engine, to see them all.", 13f, Palette.text2).apply {
+                setPadding(dp(20), dp(8), dp(20), 0)
+            })
+        }
         fun group(title: String, note: String?, ids: List<String>) {
-            val ms = ids.mapNotNull { byId[it] }
+            val ms = ids.mapNotNull { byId[it] }.filter { only == null || it.runtime == only }
             placed += ids
             if (ms.isEmpty()) return
             val header = mutableListOf<View>(sectionTitle(title))
@@ -191,12 +198,21 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             "Too big for one phone: they run across your phones on the same Wi-Fi, each holding part of the model " +
                 "(Settings, Phones together). Every word waits for the Wi-Fi, so they write slowly, but they know far more.",
             listOf("bonsai2-27b", "qwen35-27b", "gemma4-31b", "gemma4-26b-a4b", "qwen35-35b-a3b"))
+        group("bitnet.cpp: 1.58-bit models",
+            "Trained from the start with weights of -1, 0 or +1, so they are tiny and quick on the processor. They run " +
+                "on Microsoft's bitnet.cpp engine; text only.",
+            listOf("bitnet-2b", "falcon-e-3b", "falcon-e-1b"))
+        group("LiteRT-LM: Google's phone engine",
+            "Google's own .litertlm builds, run by LiteRT-LM on the processor or the graphics chip (Settings, Engine). " +
+                "Text only here.",
+            listOf("litert-gemma4-e2b", "litert-gemma4-e4b", "litert-qwen35-4b-coder", "litert-lfm25-2.6b", "litert-lfm3-1.7b",
+                "litert-qwen35-0.8b", "litert-qwen3-0.6b"))
         // anything in the catalog not placed above still shows
         group("Other", null, Catalog.models.map { it.id }.filter { it !in placed })
 
         val local = app.models.local()
         knownLocal = local.map { it.file.name }.toSet()
-        val others = local.filter { it.catalog == null || it.legacy }
+        val others = local.filter { (it.catalog == null || it.legacy) && (only == null || it.runtime == only) }
         if (others.isNotEmpty() || importing != null) {
             val header = sectionTitle("Your files")
             content.addView(header)
@@ -292,6 +308,7 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
         private val abilities = buildList {
             val c = catalog
             if (c != null) {
+                if (c.runtime != app.offlineai.chat.engine.Runtime.LLAMA) add(c.runtime.label)
                 if (c.thinks) add("Thinks")
                 if (c.pictures != null) add("Pictures & video")
                 if (c.hears) add("Sound")

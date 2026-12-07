@@ -11,6 +11,7 @@ browser when Android asks. New builds install over old ones and keep models and 
 | | |
 |---|---|
 | Engine | [llama.cpp](https://github.com/ggml-org/llama.cpp) release b12855, as a submodule in `third_party/llama.cpp` |
+| Other engines | [bitnet.cpp](https://github.com/microsoft/BitNet) (pinned, `third_party/bitnet`) for 1.58-bit I2_S models, and Google's [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) 0.20.1 (Maven) for `.litertlm` models on the CPU or GPU; Settings, Inference engine |
 | Pictures | [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (pinned, `third_party/stable-diffusion.cpp`) on llama.cpp's ggml |
 | Model format | GGUF, any architecture llama.cpp supports (Gemma 4, Qwen3.5 and its fine-tunes, Qwen3-VL, Spark-X2.6, Llama, Mistral, …) |
 | Platform | Android 11+ (API 30), arm64-v8a |
@@ -192,6 +193,21 @@ From Hugging Face, mostly Q4_K_M; the bigger ones are squeezed to about 3 bits (
 Bonsai) to fit. The community ones are fine-tunes by individuals; their makers' benchmark claims
 are their own. Speeds depend on the phone and are not listed here because they have not been
 measured on one.
+
+## Other engines
+
+Settings, Inference engine picks which engine's models the lists show (Automatic shows all); each
+model runs on the engine it was made for (`Runtime` in `engine/Runtime.kt`).
+
+- bitnet.cpp: Microsoft's llama.cpp fork with its ternary I2_S kernels, built from
+  `third_party/bitnet` as static libraries with every name hidden (it shares llama.cpp's names)
+  into `libbitnet_jni.so`, loaded only when a BitNet model is. `cpp/bitnet/bitnet_engine.cpp` is
+  the app's layer over it: the model's chat template, the oldest turns dropped to fit, the part of
+  the conversation already read kept between replies. Needs ARM dot products (armv8.2).
+  `tools/host-test/test_bitnet.cpp` runs it on real models in CI.
+- LiteRT-LM: Google's engine for `.litertlm` files (`engine/LiteRtBackend.kt`), on the CPU or, with
+  Settings, LiteRT-LM runs on, the GPU through the phone's OpenCL driver (back to the CPU if the
+  GPU cannot take the model). The conversation stays open between replies.
 
 ## How the engine works
 

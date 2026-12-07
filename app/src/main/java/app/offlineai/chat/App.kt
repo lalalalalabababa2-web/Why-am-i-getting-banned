@@ -96,6 +96,14 @@ class App : Application() {
         chat = ChatController(this)
         lastExit = readLastExit()
         engine.activityLog = { what -> writeActivity(what) }
+        // the engines other than llama.cpp, made when a model of theirs loads
+        engine.backendFactory = { runtime ->
+            when (runtime) {
+                app.offlineai.chat.engine.Runtime.BITNET -> app.offlineai.chat.engine.BitnetBackend()
+                app.offlineai.chat.engine.Runtime.LITERT -> app.offlineai.chat.engine.LiteRtBackend(cacheDir.path)
+                app.offlineai.chat.engine.Runtime.LLAMA -> throw IllegalArgumentException("llama.cpp is the main engine")
+            }
+        }
         // the launcher entry always matches the setting (after an update, a restore or cleared
         // data, a game entry left on with no code set would lock Nyx out for good)
         runCatching { Disguise.apply(this, settings.disguised && settings.disguiseCode.isNotEmpty()) }
@@ -411,6 +419,17 @@ class App : Application() {
 
     /** How [model] loads with the settings as they are. [fresh]: for loading it now, deciding automatic memory anew. */
     fun configFor(model: LocalModel, fresh: Boolean = false): LoadConfig {
+        // the other engines: the context, the threads and, for LiteRT-LM, processor or graphics chip
+        if (model.runtime != app.offlineai.chat.engine.Runtime.LLAMA) {
+            return LoadConfig(
+                nCtx = settings.contextSize,
+                nThreads = settings.baseThreads(),
+                nUbatch = settings.promptBatch,
+                lowMemory = false,
+                kvQ8 = false,
+                gpu = model.runtime == app.offlineai.chat.engine.Runtime.LITERT && settings.litertGpu,
+            )
+        }
         val parts = poolFor(model, fresh)
         val low = lowMemoryFor(model, 1f - parts.sumOf { it.share.toDouble() }.toFloat())
         val drafts = settings.draftsFor(model.file.name)
@@ -497,7 +516,7 @@ class App : Application() {
     fun loadModel(model: LocalModel, onDone: ((String?) -> Unit)? = null) {
         settings.lastModelFile = model.file.name
         val request = ++loadRequests
-        if (::phones.isInitialized) {
+        if (::phones.isInitialized && model.runtime == app.offlineai.chat.engine.Runtime.LLAMA) {
             phones.changed = false
             // the other phones were not asked lately: ask first (a few seconds), so the model is
             // split with the ones that are there
@@ -515,9 +534,9 @@ class App : Application() {
     }
 
     private fun loadModelNow(model: LocalModel, onDone: ((String?) -> Unit)?) {
-        engine.load(model.file.name, model.displayName, model.file.absolutePath, configFor(model, fresh = true), onDone)
-        // the team partner, unless it is now the model itself
-        applyTeamPartner()
+        engine.load(model.file.name, model.displayName, model.file.absolutePath, configFor(model, fresh = true), onDone, model.runtime)
+        // the team partner, unless it is now the model itself (teams are llama.cpp's)
+        if (model.runtime == app.offlineai.chat.engine.Runtime.LLAMA) applyTeamPartner() else engine.unloadPartner()
     }
 
     /** The loaded model no longer matches the settings (context, memory mode, batch, cache precision). */

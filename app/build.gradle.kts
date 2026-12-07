@@ -105,6 +105,8 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.recyclerview:recyclerview:1.4.0")
+    // Google's LiteRT-LM, the second engine for .litertlm models (processor or graphics chip)
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")
 
     // On-device tests (app/src/androidTest): the real app and engine on an emulator.
     androidTestImplementation("androidx.test:core:1.7.0")

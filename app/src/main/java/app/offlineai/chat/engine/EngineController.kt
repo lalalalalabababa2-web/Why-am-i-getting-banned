@@ -87,6 +87,8 @@ data class LoadConfig(
      * to what fits (0: as asked). Decided from the free memory at load, so not part of the shape.
      */
     val memBudget: Long = 0,
+    /** LiteRT-LM: on the graphics chip instead of the processor. */
+    val gpu: Boolean = false,
 ) {
     fun sameShape(o: LoadConfig) = copy(nThreads = 0, memBudget = 0) == o.copy(nThreads = 0, memBudget = 0)
 
@@ -116,6 +118,8 @@ data class LoadedModel(
     val config: LoadConfig,
     val info: ModelInfo,
     val loadMs: Long,
+    /** The engine it runs on. */
+    val runtime: Runtime = Runtime.LLAMA,
 ) {
     /** The context it was loaded with: shorter than the setting when that did not fit. */
     val nCtx: Int get() = info.nCtx.takeIf { it > 0 } ?: config.nCtx
@@ -240,6 +244,24 @@ class EngineController {
     @Volatile var lastError: String? = null
         private set
 
+    /** Makes the engine for a model that is not llama.cpp's (set by the app, which has the context). */
+    var backendFactory: ((Runtime) -> AltBackend)? = null
+
+    /** The engine the loaded model runs on when it is not llama.cpp; null for llama.cpp. */
+    @Volatile var backend: AltBackend? = null
+        private set
+
+    private fun stopWriting() {
+        backend?.stop() ?: NativeEngine.nativeStop()
+    }
+
+    /** Lets go of whatever model is loaded, on either kind of engine. Engine thread only. */
+    private fun unloadAll() {
+        backend?.let { runCatching { it.unload() } }
+        backend = null
+        NativeEngine.nativeUnload()
+    }
+
     private val worker = Thread(null, {
         while (true) {
             val job = queue.take()
@@ -280,6 +302,7 @@ class EngineController {
      * counts as ready, and anything else asked of it ends the read-ahead first.
      */
     fun readAhead(request: JSONObject) {
+        if (backend != null) return
         if (loaded == null || phase != Phase.READY) return
         runCatching { NativeEngine.nativeAllowReadAhead(true) }
         val bytes = request.toString().toByteArray(Charsets.UTF_8)
@@ -307,9 +330,12 @@ class EngineController {
     }
 
     /** Loads a model, replacing the current one. [onDone] gets null on success or the reason it failed. */
-    fun load(key: String, displayName: String, path: String, config: LoadConfig, onDone: ((String?) -> Unit)? = null) {
+    fun load(
+        key: String, displayName: String, path: String, config: LoadConfig, onDone: ((String?) -> Unit)? = null,
+        runtime: Runtime = Runtime.LLAMA,
+    ) {
         endReadAhead()
-        if (phase == Phase.BUSY) NativeEngine.nativeStop()
+        if (phase == Phase.BUSY) stopWriting()
         cancelLoad.set(false)
         loadingName = displayName
         loadingKey = key
@@ -320,10 +346,42 @@ class EngineController {
         queue.put {
             phase = Phase.LOADING
             loaded = null
-            NativeEngine.nativeUnload()
+            unloadAll()
             activityLog?.invoke("loading:$key")
             val started = SystemClock.uptimeMillis()
             var lastPost = 0L
+            if (runtime != Runtime.LLAMA) {
+                val b = backendFactory?.invoke(runtime)
+                val message = if (b == null) "${runtime.label} is not available." else try {
+                    b.load(path, config) { p ->
+                        loadProgress = p
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastPost > 100) {
+                            lastPost = now
+                            announce()
+                        }
+                        !cancelLoad.get()
+                    }
+                } catch (t: Throwable) {
+                    "${runtime.label} could not load the model: ${t.message ?: t.javaClass.simpleName}"
+                }
+                if (message == null && b != null) {
+                    backend = b
+                    loaded = LoadedModel(key, displayName, path, config, b.info(), SystemClock.uptimeMillis() - started, runtime)
+                    phase = Phase.READY
+                    activityLog?.invoke("ready:$key")
+                } else {
+                    b?.let { runCatching { it.unload() } }
+                    lastError = if (cancelLoad.get()) null else message
+                    phase = Phase.IDLE
+                    activityLog?.invoke(null)
+                }
+                loadingName = null
+                loadingKey = null
+                announce()
+                if (onDone != null) main.post { onDone(message) }
+                return@put
+            }
             val err = NativeEngine.nativeLoad(
                 path.toByteArray(Charsets.UTF_8), config.toJson().toString().toByteArray(Charsets.UTF_8),
                 object : LoadListener {
@@ -375,6 +433,10 @@ class EngineController {
     /** Loads [path] as the team partner, in place of any other. [onDone] gets null on success or the reason it failed. */
     fun loadPartner(key: String, displayName: String, path: String, config: LoadConfig, onDone: ((String?) -> Unit)? = null) {
         queue.put {
+            if (backend != null) {
+                if (onDone != null) main.post { onDone("Teams work with llama.cpp models only.") }
+                return@put
+            }
             NativeEngine.nativeUnloadPartner()
             partner = null
             val err = NativeEngine.nativeLoadPartner(
@@ -398,9 +460,9 @@ class EngineController {
 
     fun unload() {
         endReadAhead()
-        if (phase == Phase.BUSY) NativeEngine.nativeStop()
+        if (phase == Phase.BUSY) stopWriting()
         queue.put {
-            NativeEngine.nativeUnload()
+            unloadAll()
             loaded = null
             phase = Phase.IDLE
             activityLog?.invoke(null)
@@ -411,13 +473,13 @@ class EngineController {
     /** Forgets the conversation held in the model's memory. */
     fun resetCache() {
         endReadAhead()
-        queue.put { if (loaded != null) NativeEngine.nativeResetCache() }
+        queue.put { if (loaded != null) backend?.reset() ?: NativeEngine.nativeResetCache() }
     }
 
     /** Frees the picture part of the model (it loads again with the next picture). */
     fun releaseMedia() {
         endReadAhead()
-        queue.put { if (loaded != null) NativeEngine.nativeReleaseMedia() }
+        queue.put { if (loaded != null && backend == null) NativeEngine.nativeReleaseMedia() }
     }
 
     /** Gentle mode while another app is in front (see [NativeEngine.nativeSetBackground]). */
@@ -441,6 +503,10 @@ class EngineController {
     fun bench(threads: IntArray, nPrompt: Int, nGen: Int, onRow: (BenchRow) -> Unit, onDone: (List<BenchRow>, String?) -> Unit) {
         if (loaded == null) {
             main.post { onDone(emptyList(), "No model is loaded.") }
+            return
+        }
+        if (backend != null) {
+            main.post { onDone(emptyList(), "The speed test runs on llama.cpp models.") }
             return
         }
         endReadAhead()
@@ -502,6 +568,31 @@ class EngineController {
             activityLog?.invoke("writing:${model.key}")
             // whatever happens below, the reply ends: a chat left waiting for it could never send again
             var outcome: ChatOutcome? = null
+            val alt = backend
+            if (alt != null) {
+                try {
+                    outcome = alt.chat(
+                        request,
+                        { done, total ->
+                            if (replyStopped.get()) alt.stop()
+                            main.post { listener.onPromptProgress(done, total) }
+                        },
+                        { r, c, n ->
+                            if (replyStopped.get()) alt.stop()
+                            main.post { listener.onUpdate(r, c, n) }
+                        },
+                    )
+                } catch (t: Throwable) {
+                    outcome = ChatOutcome.failure("${alt.runtime.label}: ${t.message ?: t.javaClass.simpleName}")
+                } finally {
+                    activityLog?.invoke("ready:${model.key}")
+                    phase = if (loaded != null) Phase.READY else Phase.IDLE
+                    announce()
+                    val done = outcome ?: ChatOutcome.failure("Something went wrong in the app while writing this reply.")
+                    main.post { listener.onDone(done) }
+                }
+                return@put
+            }
             try {
                 val result = NativeEngine.nativeChat(bytes, object : ChatListener {
                     /** A stop pressed in the moment between the check above and the engine starting. */
@@ -548,6 +639,6 @@ class EngineController {
      */
     fun stop() {
         replyStopped.set(true)
-        if (!replyWaiting.get()) NativeEngine.nativeStop()
+        if (!replyWaiting.get()) stopWriting()
     }
 }

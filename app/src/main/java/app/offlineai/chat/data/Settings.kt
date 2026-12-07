@@ -138,6 +138,20 @@ class Settings(context: Context) {
     var editCode: Boolean
         get() = bool("edit_code", true)
         set(v) = put("edit_code", v)
+    /**
+     * The engine the model lists show: "auto" (every model, each on the engine made for it) or
+     * one engine's id ([app.offlineai.chat.engine.Runtime.id]).
+     */
+    var engine: String
+        get() = str("engine", "auto")
+        set(v) = put("engine", v)
+    /** The engine picked, or null for all of them. */
+    val engineFilter: app.offlineai.chat.engine.Runtime?
+        get() = app.offlineai.chat.engine.Runtime.of(engine)
+    /** LiteRT-LM on the graphics chip instead of the processor. */
+    var litertGpu: Boolean
+        get() = bool("litert_gpu", false)
+        set(v) = put("litert_gpu", v)
     var streamIntervalMs: Int
         get() = int("stream_interval", 50)
         set(v) = put("stream_interval", v)

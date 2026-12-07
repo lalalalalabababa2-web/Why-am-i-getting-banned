@@ -7,9 +7,12 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 23
+    const val VERSION = 24
 
     private val ITEMS = listOf(
+        "Choose the engine" to "Settings, Inference engine: llama.cpp, bitnet.cpp (Microsoft's engine for 1.58-bit " +
+            "models: BitNet 2B, Falcon-E 1B and 3B) or LiteRT-LM (Google's phone engine: Gemma 4, Qwen3.5, LFM, on the " +
+            "processor or the graphics chip). Picking one shows only its models; Automatic shows them all.",
         "A quieter look" to "The glowing ball is now a flat moon, the sparkle icons are real icons, labels are no longer in capitals, buttons are less round, " +
             "spacing is even, grey text is easier to read, and taps settle without bouncing.",
         "Changes, not rewrites" to "Ask for a change to code in the chat (\"fix the crash\", \"add a score\") and the model " +

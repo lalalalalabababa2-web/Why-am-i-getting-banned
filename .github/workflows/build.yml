@@ -72,7 +72,7 @@ jobs:
           submodules: true
 
       - name: Tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build clang
 
       # about 21 GB of models; the x86 image carries SDKs these tests do not need
       - name: Disk space
@@ -124,6 +124,32 @@ jobs:
         run: |
           set -o pipefail
           tools/host-test/real.sh 2>&1 | tee -a real.log
+
+      # bitnet.cpp, the app's engine for 1.58-bit models: Microsoft's llama.cpp fork with the app's
+      # own engine code (bitnet_engine.cpp), built as the app builds it, on Falcon-E 1B and BitNet 2B
+      - name: bitnet.cpp
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          sh third_party/patches/apply.sh
+          BN=third_party/bitnet/3rdparty/llama.cpp
+          if [ "${{ matrix.cpu }}" = arm64 ]; then FL="-march=armv8.2-a+dotprod+fp16"; else FL="-mavx2 -mfma -mf16c"; fi
+          cmake -S $BN -B build/bitnet -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="$FL" -DCMAKE_CXX_FLAGS="$FL" -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF > /dev/null
+          cmake --build build/bitnet --target llama > /dev/null
+          clang++ -std=c++17 -O2 -pthread $FL -Iapp/src/main/cpp/bitnet -I$BN/include -I$BN/ggml/include \
+            tools/host-test/test_bitnet.cpp app/src/main/cpp/bitnet/bitnet_engine.cpp \
+            build/bitnet/src/libllama.a build/bitnet/ggml/src/libggml.a -o build/test_bitnet
+          get() { curl -fsSL --retry 4 --retry-delay 10 -o "real-models/$3" "https://huggingface.co/$1/resolve/main/$2"; }
+          get tiiuae/Falcon-E-1B-Instruct-GGUF ggml-model-i2_s.gguf falcon-e-1b-i2_s.gguf
+          get microsoft/bitnet-b1.58-2B-4T-gguf ggml-model-i2_s.gguf bitnet-2b-i2_s.gguf
+          fail=0
+          for m in falcon-e-1b-i2_s.gguf bitnet-2b-i2_s.gguf; do
+            echo "== bitnet.cpp: $m" | tee -a real.log
+            build/test_bitnet real-models/$m 4 2>&1 | grep -v '^llama_\|^llm_load\|^print_info\|^load' | tee -a real.log || fail=1
+          done
+          exit $fail
 
       # Bonsai 27B once more with only 3 GB of memory, less than the model: what happens on a phone
       # without enough free memory (the app should notice the storage reads and say so).
@@ -321,7 +347,7 @@ jobs:
           ls -la OfflineAI.apk
           echo "--- native libraries"
           unzip -l OfflineAI.apk 'lib/*' | awk '{print $1, $4}'
-          for lib in libofflineai.so libllama.so libllama-common.so libggml.so libggml-base.so libggml-rpc.so libc++_shared.so; do
+          for lib in libofflineai.so libllama.so libllama-common.so libggml.so libggml-base.so libggml-rpc.so libc++_shared.so libbitnet_jni.so liblitertlm_jni.so; do
             unzip -l OfflineAI.apk "lib/arm64-v8a/$lib" > /dev/null || { echo "::error::$lib is missing from the APK"; exit 1; }
           done
           n=$(unzip -l OfflineAI.apk 'lib/arm64-v8a/libggml-cpu-*' | grep -c 'libggml-cpu-')
@@ -331,7 +357,8 @@ jobs:
           unzip -p OfflineAI.apk 'classes*.dex' | strings > dex-strings.txt
           for name in 'Lapp/offlineai/chat/engine/NativeEngine;' nativeChat nativeLoad nativeServe nativeGenerate \
                       'Lapp/offlineai/chat/engine/ChatListener;' onPromptProgress onUpdate onMedia \
-                      'Lapp/offlineai/chat/engine/LoadListener;' onWarmup 'Lapp/offlineai/chat/engine/PictureListener;' onPreview; do
+                      'Lapp/offlineai/chat/engine/LoadListener;' onWarmup 'Lapp/offlineai/chat/engine/PictureListener;' onPreview \
+                      'Lapp/offlineai/chat/engine/BitnetEngine;' 'Lapp/offlineai/chat/engine/BitnetListener;' onText; do
             grep -qF -- "$name" dex-strings.txt || { echo "::error::R8 renamed or removed $name, which the native engine calls"; exit 1; }
           done
           for name in 'Lapp/offlineai/chat/data/DataCrypto;' 'Lapp/offlineai/chat/ChatController;' 'Lapp/offlineai/chat/pool/PoolWire;'; do

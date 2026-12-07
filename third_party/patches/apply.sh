@@ -17,10 +17,14 @@
 #   sd/0002-picture-speed-and-memory.patch: the diffusion model's weights in the CPU's own matmul
 #     layout (llama.cpp's repacking, about 3x faster), the text encoder's pages let go once the
 #     prompt is read, and FLUX.2 klein's prompt left unpadded (512 tokens in the reference)
+#   bitnet/0001-mad-const.patch: bitnet.cpp's x86 kernel compiles with clang (emulator builds)
+#   bitnet: its llama.cpp fork (a submodule of the submodule) fetched if missing, and the empty
+#     bitnet-lut-kernels.h its build lists (made by its Python setup, unused by the I2_S kernels)
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC="$HERE/../llama.cpp"
 SD="$HERE/../stable-diffusion.cpp"
+BN="$HERE/../bitnet"
 copy() {
   if ! cmp -s "$1" "$2"; then
     cp "$1" "$2.tmp.$$"
@@ -53,3 +57,24 @@ for p in "$HERE"/sd/*.patch; do
     (cd "$SD" && git apply --reverse --check "$p") || { echo "could not apply $p" >&2; exit 1; }
   fi
 done
+if [ -d "$BN/src" ]; then
+  if [ ! -f "$BN/3rdparty/llama.cpp/CMakeLists.txt" ]; then
+    # one fetch at a time; a second build waits for it
+    until mkdir "$BN/.fetching" 2>/dev/null; do sleep 2; done
+    trap 'rmdir "$BN/.fetching" 2>/dev/null' EXIT
+    [ -f "$BN/3rdparty/llama.cpp/CMakeLists.txt" ] || git -C "$BN" submodule update --init --depth 1 3rdparty/llama.cpp
+    rmdir "$BN/.fetching"
+    trap - EXIT
+  fi
+  [ -f "$BN/include/bitnet-lut-kernels.h" ] || : > "$BN/include/bitnet-lut-kernels.h"
+  for p in "$HERE"/bitnet/*.patch; do
+    [ -f "$p" ] || continue
+    if (cd "$BN" && git apply --reverse --check "$p" 2>/dev/null); then
+      continue
+    fi
+    if ! (cd "$BN" && git apply "$p" 2>/dev/null); then
+      sleep 1
+      (cd "$BN" && git apply --reverse --check "$p") || { echo "could not apply $p" >&2; exit 1; }
+    fi
+  done
+fi

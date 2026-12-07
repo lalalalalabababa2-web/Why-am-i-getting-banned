@@ -11,6 +11,10 @@
 -keep interface app.offlineai.chat.engine.LoadListener { *; }
 -keep interface app.offlineai.chat.engine.ChatListener { *; }
 -keep interface app.offlineai.chat.engine.PictureListener { *; }
+-keep interface app.offlineai.chat.engine.BitnetListener { *; }
+
+# LiteRT-LM's native side calls back into its own Kotlin classes by name.
+-keep class com.google.ai.edge.litertlm.** { *; }
 
 # Crash reports (Settings shows them; CI keeps mapping.txt to read them) keep their line numbers.
 -keepattributes SourceFile,LineNumberTable

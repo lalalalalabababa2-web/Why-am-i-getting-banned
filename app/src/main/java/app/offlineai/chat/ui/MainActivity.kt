@@ -1270,10 +1270,14 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
             return
         }
         val current = app.engine.loaded?.key
-        val sheet = Sheet(this, "Model")
-        for (m in local) {
+        // one engine picked in Settings: its models (and the one loaded, whatever it is)
+        val only = app.settings.engineFilter
+        val shown = local.filter { only == null || it.runtime == only || it.file.name == current }
+        val sheet = Sheet(this, if (only != null) "Model · ${only.label}" else "Model")
+        for (m in shown) {
             val size = ModelStore.formatBytes(m.sizeBytes)
-            sheet.item(m.displayName, icon = R.drawable.ic_chip, detail = m.catalog?.maker?.let { "$it · $size" } ?: size,
+            val engine = if (m.runtime != app.offlineai.chat.engine.Runtime.LLAMA) " · ${m.runtime.label}" else ""
+            sheet.item(m.displayName, icon = R.drawable.ic_chip, detail = (m.catalog?.maker?.let { "$it · $size" } ?: size) + engine,
                 checked = m.file.name == current) { pick(m, current) }
         }
         val team = TeamDialog.summary(app)

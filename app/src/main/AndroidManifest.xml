@@ -54,6 +54,10 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.OfflineAI">
 
+        <!-- LiteRT-LM on the graphics chip: the phone's own OpenCL driver, where it has one -->
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libvndksupport.so" android:required="false" />
+
         <activity
             android:name=".ui.MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"

@@ -85,3 +85,57 @@ target_link_libraries(offlineai
         stable-diffusion
         android
         log)
+
+# bitnet.cpp (1.58-bit models): Microsoft's llama.cpp fork with its ternary kernels, as one more
+# library loaded only when such a model is. The fork has the same names as the app's llama.cpp
+# (llama_*, ggml_*), so it is built on its own as static libraries with every name hidden, and
+# libbitnet_jni.so keeps its copy private. Its I2_S kernels want ARM dot products (armv8.2).
+include(ExternalProject)
+set(BN_SRC ${CMAKE_CURRENT_LIST_DIR}/../../../../third_party/bitnet)
+set(BN_BUILD ${CMAKE_CURRENT_BINARY_DIR}/bitnet-build)
+if(ANDROID_ABI STREQUAL "x86_64")
+    set(BN_ARCH "-mavx2 -mfma -mf16c")
+else()
+    set(BN_ARCH "-march=armv8.2-a+dotprod+fp16")
+endif()
+set(BN_FLAGS "${BN_ARCH} -fvisibility=hidden -fvisibility-inlines-hidden")
+ExternalProject_Add(bitnet_llama
+        SOURCE_DIR ${BN_SRC}/3rdparty/llama.cpp
+        BINARY_DIR ${BN_BUILD}
+        CMAKE_ARGS
+            -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+            -DANDROID_ABI=${ANDROID_ABI}
+            -DANDROID_PLATFORM=${ANDROID_PLATFORM}
+            -DANDROID_STL=${ANDROID_STL}
+            -DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
+            -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
+            -DCMAKE_C_FLAGS=${BN_FLAGS}
+            -DCMAKE_CXX_FLAGS=${BN_FLAGS}
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            -DBUILD_SHARED_LIBS=OFF
+            -DGGML_NATIVE=OFF
+            -DGGML_OPENMP=OFF
+            -DGGML_BITNET_ARM_TL1=OFF
+            -DGGML_BITNET_X86_TL2=OFF
+            -DLLAMA_BUILD_TESTS=OFF
+            -DLLAMA_BUILD_EXAMPLES=OFF
+            -DLLAMA_BUILD_SERVER=OFF
+        BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target llama
+        BUILD_ALWAYS ON
+        INSTALL_COMMAND ""
+        BUILD_BYPRODUCTS ${BN_BUILD}/src/libllama.a ${BN_BUILD}/ggml/src/libggml.a)
+
+add_library(bitnet_jni SHARED bitnet/bitnet_engine.cpp bitnet/bitnet_jni.cpp)
+add_dependencies(bitnet_jni bitnet_llama)
+target_compile_options(bitnet_jni PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+target_include_directories(bitnet_jni PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/bitnet
+        ${BN_SRC}/3rdparty/llama.cpp/include
+        ${BN_SRC}/3rdparty/llama.cpp/ggml/include)
+target_link_libraries(bitnet_jni
+        ${BN_BUILD}/src/libllama.a
+        ${BN_BUILD}/ggml/src/libggml.a
+        log)
+target_link_options(bitnet_jni PRIVATE -Wl,--exclude-libs,ALL)

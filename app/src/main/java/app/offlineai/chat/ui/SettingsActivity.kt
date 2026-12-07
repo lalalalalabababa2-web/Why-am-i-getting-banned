@@ -78,6 +78,26 @@ class SettingsActivity : AppCompatActivity() {
         val s = app.settings
         val reloadNote = if (app.engine.loaded != null) " Applies when the model reloads (on leaving Settings)." else ""
 
+        section("Engine")
+        val engines = listOf<app.offlineai.chat.engine.Runtime?>(null) + app.offlineai.chat.engine.Runtime.entries
+        choice("Inference engine",
+            "What runs the model. Each engine reads its own kind of model file, so picking one shows only its models in " +
+                "the model lists; Automatic shows them all and runs each on the engine made for it.\n\n" +
+                app.offlineai.chat.engine.Runtime.entries.joinToString("\n\n") { "${it.label}: ${it.blurb}" } +
+                "\n\nNow running: " + (app.engine.loaded?.runtime?.label ?: "nothing loaded") + ".",
+            engines.map { it?.label ?: "Automatic" }, engines.indexOf(s.engineFilter).coerceAtLeast(0)) {
+            s.engine = engines[it]?.id ?: "auto"
+            rebuild()
+        }
+        if (s.engineFilter == null || s.engineFilter == app.offlineai.chat.engine.Runtime.LITERT) {
+            choice("LiteRT-LM runs on",
+                "The graphics chip is often faster at writing; if it cannot take a model, LiteRT-LM uses the processor " +
+                    "instead.$reloadNote",
+                listOf("Processor (CPU)", "Graphics chip (GPU)"), if (s.litertGpu) 1 else 0) {
+                s.litertGpu = it == 1
+            }
+        }
+
         section("Model and memory")
         choice("Context size",
             "How much of the conversation the model holds at once. Larger uses more memory: when the phone's free " +
