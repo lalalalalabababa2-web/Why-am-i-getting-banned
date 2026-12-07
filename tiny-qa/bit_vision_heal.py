@@ -19,7 +19,8 @@ model, which may win back more but can move text scores.
     HEAL_MAXLEN   longest example in tokens, picture included (2048)
     HEAL_BEFORE   the AI2D check before training, when already known (skips running it)
     HEAL_ROWS     use only the first N picture examples of the training set (all)
-    HEAL_TEXT     a JSONL file of text-only {"q", "a", "kind"} examples mixed in, so the language model's text skills
+    HEAL_TEXT     a JSONL file of text-only {"q", "a", "kind"} examples mixed in (with "prev": the chat's earlier
+                  [{"role", "content"}] turns, for multi-turn examples), so the language model's text skills
                   hold while a LoRA adapts it to pictures; HEAL_TEXT_KINDS picks kinds (chat_en,chat_es,code,maths),
                   HEAL_TEXT_N how many (as many as there are picture examples)
     HEAL_BUDGET   minutes of training at most; then it stops early and saves (no limit)
@@ -233,7 +234,7 @@ def train():
     if os.environ.get("HEAL_TEXT"):                  # text-only examples mixed in evenly
         kinds = set(os.environ.get("HEAL_TEXT_KINDS", "chat_en,chat_es,code,maths").split(","))
         txt = [json.loads(l) for l in open(os.environ["HEAL_TEXT"], encoding="utf-8")]
-        txt = [{"src": t["kind"], "q": t["q"], "a": t["a"], "img": None, "off": bool(t.get("off"))}
+        txt = [{"src": t["kind"], "q": t["q"], "a": t["a"], "img": None, "off": bool(t.get("off")), "prev": t.get("prev")}
                for t in txt if t.get("kind") in kinds]
         random.Random(2).shuffle(txt)
         txt = txt[:int(os.environ.get("HEAL_TEXT_N", len(rows)))]
@@ -258,6 +259,9 @@ def train():
             break
         if r["img"] is None:
             msgs = [{"role": "user", "content": [{"type": "text", "text": r["q"]}]}]
+            if r.get("prev"):                        # earlier turns of the chat; only the last reply is trained on
+                msgs = [{"role": m["role"], "content": [{"type": "text", "text": m["content"]}]}
+                        for m in r["prev"]] + msgs
         else:
             img = Image.open(io.BytesIO(r["img"])).convert("RGB")
             msgs = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": r["q"]}]}]
