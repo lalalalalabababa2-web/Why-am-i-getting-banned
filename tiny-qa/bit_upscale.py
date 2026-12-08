@@ -15,6 +15,7 @@ import re
 import sys
 
 PFX = "model.language_model.layers."
+RENAME = {".self_attn.g_proj.": ".self_attn.gate_proj."}
 
 
 def expand(src, dst, first, last):
@@ -64,6 +65,9 @@ def apply(model_dir, layers_path):
         meta = sf.metadata()
     sd = load_file(p)
     for k, v in new.items():
+        if k not in sd:                  # transformers' name for a weight that the file stores under another name
+            for a, b in RENAME.items():
+                k = k.replace(a, b)
         if k not in sd or sd[k].shape != v.shape:
             raise RuntimeError(f"{k} not in the model, or another shape")
         sd[k] = v.to(sd[k].dtype).contiguous()

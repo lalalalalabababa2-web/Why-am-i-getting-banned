@@ -485,7 +485,8 @@ def resolve(src):
 def run_model(name, dev):
     m = Model(resolve(MODELS[name]), dev)
     log(f"{name}: loaded")
-    res = {}
+    p = os.path.join(OUT, f"bench_{name.replace(' ', '_')}.json")
+    res = json.load(open(p)) if os.path.exists(p) else {}    # keeps the tests an earlier run already did
 
     def run(key, fn):
         if key in SKIP:
