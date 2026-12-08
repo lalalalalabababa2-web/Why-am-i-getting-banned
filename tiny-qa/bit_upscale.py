@@ -5,7 +5,9 @@ The copies go right after the block they copy, keeping the conv / attention patt
 layer adds nothing at first and the bigger model answers exactly like the original. Training then teaches only the
 new layers (bit_vision_heal.py with HEAL_FULL_LAYERS), so nothing the model already knows is overwritten.
 
-    python3 bit_upscale.py expand SRC_DIR DST_DIR FIRST LAST   copies layers FIRST..LAST (inclusive) after LAST
+    python3 bit_upscale.py expand SRC_DIR DST_DIR FIRST LAST [LAYERS_SAFETENSORS]
+                                         copies layers FIRST..LAST (inclusive) after LAST; with trained layers given,
+                                         puts them in at the same time (one write, so it needs half the disk space)
     python3 bit_upscale.py apply MODEL_DIR LAYERS_SAFETENSORS  puts trained layers back into the model, in place
     python3 bit_upscale.py same SRC_DIR DST_DIR                checks both answer alike (next-token logits)
 """
@@ -18,7 +20,7 @@ PFX = "model.language_model.layers."
 RENAME = {".self_attn.g_proj.": ".self_attn.gate_proj."}
 
 
-def expand(src, dst, first, last):
+def expand(src, dst, first, last, layers=None):
     from safetensors import safe_open
     from safetensors.torch import save_file
     n = last - first + 1
@@ -51,19 +53,16 @@ def expand(src, dst, first, last):
                 if rest in ("post_operator_norm.weight", "post_ffn_norm.weight"):
                     c.zero_()
                 sd[f"{PFX}{i + n}.{rest}"] = c
+    if layers:
+        put(sd, layers)
     save_file(sd, os.path.join(dst, "model.safetensors"), metadata=meta)
     total = sum(v.numel() for v in sd.values())
     print(f"{t['num_hidden_layers']} layers (new: {last + 1}..{last + n}), {total:,} parameters -> {dst}")
 
 
-def apply(model_dir, layers_path):
-    from safetensors import safe_open
-    from safetensors.torch import load_file, save_file
+def put(sd, layers_path):
+    from safetensors.torch import load_file
     new = load_file(layers_path)
-    p = os.path.join(model_dir, "model.safetensors")
-    with safe_open(p, "pt") as sf:
-        meta = sf.metadata()
-    sd = load_file(p)
     for k, v in new.items():
         if k not in sd:                  # transformers' name for a weight that the file stores under another name
             for a, b in RENAME.items():
@@ -71,9 +70,22 @@ def apply(model_dir, layers_path):
         if k not in sd or sd[k].shape != v.shape:
             raise RuntimeError(f"{k} not in the model, or another shape")
         sd[k] = v.to(sd[k].dtype).contiguous()
+    print(f"{len(new)} tensors from {layers_path} put in")
+
+
+def apply(model_dir, layers_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    p = os.path.join(model_dir, "model.safetensors")
+    sd = {}
+    with safe_open(p, "pt") as sf:
+        meta = sf.metadata()
+        for k in sf.keys():
+            sd[k] = sf.get_tensor(k).clone()   # a copy in memory, not a view of the file
+    put(sd, layers_path)
     os.remove(p)                 # all of it is in memory now; frees the disk space the new file needs
     save_file(sd, p, metadata=meta)
-    print(f"{len(new)} tensors from {layers_path} put into {model_dir}")
+    print(f"-> {model_dir}")
 
 
 def same(a, b):
@@ -93,7 +105,7 @@ def same(a, b):
 
 if __name__ == "__main__":
     if sys.argv[1] == "expand":
-        expand(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
+        expand(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), sys.argv[6] if len(sys.argv) > 6 else None)
     elif sys.argv[1] == "apply":
         apply(sys.argv[2], sys.argv[3])
     else:
