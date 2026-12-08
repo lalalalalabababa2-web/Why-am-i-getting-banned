@@ -525,7 +525,8 @@ def report():
     rows = [("MMLU", "mmlu", "acc"), ("ARC-Challenge", "arc_challenge", "acc_norm"), ("ARC-Easy", "arc_easy", "acc_norm"),
             ("HellaSwag", "hellaswag", "acc_norm"), ("Winogrande", "winogrande", "acc"),
             ("TruthfulQA MC1", "truthfulqa_mc1", "acc"), ("GSM8K, thinking off", "gsm8k", "acc"),
-            ("GSM8K, thinking on", "gsm8k_think", "acc"), ("AI2D (pictures)", "ai2d", "acc")]
+            ("GSM8K, thinking on", "gsm8k_think", "acc"), ("AI2D (pictures)", "ai2d", "acc"),
+            ("HumanEval (coding)", "humaneval", "acc")]
     res = {}
     for name in MODELS:
         p = os.path.join(OUT, f"bench_{name.replace(' ', '_')}.json")
