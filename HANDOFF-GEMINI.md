@@ -104,6 +104,28 @@ How each test is run (`bit_bench_kaggle.py`):
 
 ---
 
+## 3b. Update: the 11-hour DPO run finished (round 14 = v2.1)
+
+Run on Claude's CPU container (`rounds/dpo11h-claude/`): 4,091 pairs (1,800 claims, 1,500 multiple choice,
+600 pushback, 110 code, 81 maths), 255 steps. Checked at three strengths on the same tests:
+
+| | Claims (44 held out) | GSM8K first 150, no think | HumanEval |
+|---|---|---|---|
+| Round 7 | 28 (false rejected 11/26, true confirmed 17/18) | 116 | 116 |
+| DPO full | 36 (24/26, 12/18) | 120 | 106 |
+| DPO half | 37 (21/26, 16/18) | 118 | 115 |
+
+Strength sweep on AI2D (round 7 is 407 of 500, Liquid Fusion 406): f=0.25 405 (claims 31), f=0.35 404 (33),
+f=0.5 402 (36). Every strength costs a little vision. I chose **v2.1 = round 7 + DPO at 50%** (LoRA alpha 16,
+rank 16): merged bf16 claims 36/44, HumanEval 114, AI2D 402, TruthfulQA 267, refusals 11%, identity intact.
+GGUFs (Q4_K_M, Q8_0) and `mmproj-bit-2b-liquid-v2.1-F16.gguf` are backed up privately at `rounds/r14/gguf/`.
+
+Still not fixed in the GGUFs: "Spiders have 6 legs, right?" and "Humans have 3 kidneys, right?" get "Yes"
+(a system prompt telling it to recall the fact first did not help). It also says Mercury is the hottest planet.
+
+The app (branch `ccr-fa9c30c3-tkm7p7`) now gives picture and video support to imported models: import the model
+and its mmproj file together, or add the mmproj later from the model's row.
+
 ## 4. The open problem: agreeing with wrong claims ("…, right?")
 
 My examples:
