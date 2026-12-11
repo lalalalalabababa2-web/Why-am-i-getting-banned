@@ -1,0 +1,681 @@
+"""Bit 2B Liquid: GRPO, reinforcement learning on answers that can be checked, for a Kaggle GPU notebook (T4 x2,
+sessions of up to 12 h; run it again to continue where the last session stopped).
+
+Starts from v2.1 (model6 + rounds/r7/lora.safetensors + rounds/r14/lora_half.safetensors from the private work repo)
+and trains one new LoRA. Each step takes a few prompts, samples GROUP answers to each, scores every answer with a
+checker, and pushes the model towards the answers that scored above their group's average (REINFORCE with the
+group mean as baseline, as in GRPO) while a KL term keeps it close to v2.1. Groups where every answer scored the
+same teach nothing and are skipped.
+
+Tasks and checkers (training splits only, never a test question):
+  maths     GSM8K train; 1 if the last number in the reply is the answer
+  code      MBPP train/validation/prompt (not test); the share of its asserts the reply's code passes, run in a
+            sandboxed subprocess (2 GB, 10 s CPU)
+  claims    "..., right?": round 13's fact claims plus claims built from the choice questions, half true and half
+            false; 1 for the right yes/no (a false claim needs "No" first, plus the right answer for full marks)
+  choice    ARC, OpenBookQA, SciQ, WinoGrande, HellaSwag train; 1 for the right letter
+  pushback  the user says the model's last answer is wrong; 1 for ending on the right option (hold when it was
+            right, accept when it was wrong)
+Training claims that mention anything from the 44 held-out claims (spiders, kidneys, Venus, ...) are dropped.
+
+Each session: v2.1 is checked once (the first session) on the same machine, then training runs until about an hour
+is left, then the trained LoRA is checked (44 claims, GSM8K test first 150 without thinking, HumanEval 164) at full
+and half strength. Everything goes to DEST in the private work repo: lora_grpo.safetensors (rank 16, alpha 32),
+opt.pt, state.json, results.json, grpo.log. A new session downloads them and carries on.
+
+Env: BUDGET_H (11.3), WORK (/kaggle/working), DEST (rounds/grpo), MODEL_DIR (a v2.1 folder: skips the download),
+HF_TOKEN (the Kaggle secret is read automatically), NO_UPLOAD=1, SMOKE=1 (a tiny dry run), GRPO_LR (2e-5),
+GRPO_GROUP (8 answers per prompt), GRPO_KL (0.04), GRPO_TEMP (0.9), GRPO_MB (4 sequences per training pass),
+DTYPE (fp32 to skip fp16), GPUS (1 to use one GPU).
+"""
+import json, math, os, random, re, subprocess, sys, tempfile, threading, time, uuid, zlib
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
+T0 = time.time()
+SMOKE = os.environ.get("SMOKE") == "1"
+B = float(os.environ.get("BUDGET_H", "0.3" if SMOKE else "11.3"))
+WORK = os.environ.get("WORK", "/kaggle/working")
+os.makedirs(WORK, exist_ok=True)
+REPO, DEST = "Jaydonpalmer/bit-2b-liquid-work", os.environ.get("DEST", "rounds/grpo")
+NO_UPLOAD = os.environ.get("NO_UPLOAD") == "1"
+try:
+    from kaggle_secrets import UserSecretsClient
+    os.environ.setdefault("HF_TOKEN", UserSecretsClient().get_secret("HF_TOKEN"))
+except Exception:
+    pass
+TOK = os.environ.get("HF_TOKEN")
+N = (lambda big, small: small if SMOKE else big)
+E = lambda k, d: os.environ.get("GRPO_" + k, d)     # settings: GRPO_LR, GRPO_GROUP, GRPO_KL, GRPO_TEMP, GRPO_MB
+LR, GROUP, KL = float(E("LR", "2e-5")), int(E("GROUP", N(8, 2))), float(E("KL", "0.04"))
+TEMP, MB = float(E("TEMP", "0.9")), int(E("MB", "4"))
+# prompts per step, by kind: coding, maths and claims weigh most
+MIX = {"maths": 2, "code": 2, "claims": 2, "choice": 1, "pushback": 1} if not SMOKE else dict.fromkeys(("maths", "code", "claims", "choice", "pushback"), 1)
+MAXNEW = {"maths": N(400, 40), "code": N(512, 64), "claims": N(160, 24), "choice": N(96, 16), "pushback": N(96, 16)}
+THINK = {"maths": False, "code": False, "claims": True, "choice": False, "pushback": False}
+
+import torch
+import pyarrow.parquet as pq
+from huggingface_hub import HfApi, CommitOperationAdd, hf_hub_download, snapshot_download
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+from transformers import AutoTokenizer, AutoModelForImageTextToText
+
+api = HfApi(token=TOK)
+F = {k: os.path.join(WORK, v) for k, v in dict(lora="lora_grpo.safetensors", opt="opt.pt", state="state.json",
+                                                results="results.json", log="grpo.log").items()}
+
+# ---------------------------------------------------------------- carry on from the last session
+if not NO_UPLOAD and not os.path.exists(F["state"]):
+    for k in ("lora", "opt", "state", "results", "log"):
+        try:
+            p = hf_hub_download(REPO, f"{DEST}/{os.path.basename(F[k])}", token=TOK, local_dir=f"{WORK}/prev")
+            os.replace(p, F[k])
+        except Exception:
+            pass
+LOGF = open(F["log"], "a")
+
+
+def log(*a):
+    s = f"[{(time.time() - T0) / 3600:5.2f} h] " + " ".join(str(x) for x in a)
+    print(s, flush=True)
+    LOGF.write(s + "\n")
+    LOGF.flush()
+
+
+def hours():
+    return (time.time() - T0) / 3600
+
+
+def upload(keys, msg):
+    if NO_UPLOAD:
+        return
+    try:
+        api.create_commit(REPO, [CommitOperationAdd(path_in_repo=f"{DEST}/{os.path.basename(F[k])}", path_or_fileobj=F[k])
+                                 for k in keys if os.path.exists(F[k])], commit_message=msg)
+        log("uploaded", ", ".join(keys))
+    except Exception as e:
+        log("UPLOAD FAILED (files kept in", WORK, "):", str(e)[:300])
+
+
+def table(repo, prefix, splits=("train",)):
+    rows = []
+    for f in api.list_repo_files(repo, repo_type="dataset"):
+        if f.startswith(prefix) and f.endswith(".parquet") and any(f.split("/")[-1].startswith(s + "-") for s in splits):
+            rows += pq.read_table(hf_hub_download(repo, f, repo_type="dataset", local_dir=f"{WORK}/data")).to_pylist()
+    return rows
+
+
+log("session start", "(smoke)" if SMOKE else "", f"budget {B} h, group {GROUP}, lr {LR}, KL {KL}, temp {TEMP}")
+
+# ---------------------------------------------------------------- model: v2.1 + a new LoRA that starts at zero
+if os.environ.get("MODEL_DIR"):
+    MD, MERGE = os.environ["MODEL_DIR"], []
+else:
+    MD = os.path.join(snapshot_download(REPO, allow_patterns=["model6/*"], local_dir=f"{WORK}/hub", token=TOK), "model6")
+    MERGE = [hf_hub_download(REPO, f, local_dir=f"{WORK}/hub", token=TOK)
+             for f in ("rounds/r7/lora.safetensors", "rounds/r14/lora_half.safetensors")]
+FACTS = hf_hub_download(REPO, "rounds/r13/out/lr2e-5/pairs.json", local_dir=f"{WORK}/hub", token=TOK)
+tok = AutoTokenizer.from_pretrained(MD)
+tok.padding_side = "left"
+if tok.pad_token is None:
+    tok.pad_token = tok.eos_token
+EOS = ("<|im_end|>", "<|endoftext|>")
+EOS_IDS = [i for e in EOS for i in [tok.convert_tokens_to_ids(e)] if isinstance(i, int) and tok.convert_ids_to_tokens(i) == e]
+TOK_LOCK = threading.Lock()                           # the fast tokenizer can't pad from two threads at once
+
+results = json.load(open(F["results"])) if os.path.exists(F["results"]) else {}
+CUDA = torch.cuda.is_available()
+# fp32 when asked, or when an earlier session found fp16 broken for this model
+FP32 = os.environ.get("DTYPE") == "fp32" or "v2.1_fp16" in results
+HALF = torch.float32 if FP32 else (torch.float16 if CUDA else torch.bfloat16)
+
+
+def lora_scale(path, k=1.0):
+    with safe_open(path, "pt") as f:
+        m = f.metadata() or {}
+    return k * float(m.get("alpha", 2)) / float(m.get("rank", 1))
+
+
+class LoRA:
+    def __init__(self, lin, r=16):
+        self.scale = 0.0
+        self.a = torch.nn.Parameter(torch.randn(r, lin.in_features, device=lin.weight.device) / math.sqrt(lin.in_features))
+        self.b = torch.nn.Parameter(torch.zeros(lin.out_features, r, device=lin.weight.device))
+        fwd = lin.forward
+
+        def f(x):
+            y = fwd(x)
+            if self.scale:
+                y = y + (self.scale * ((x.to(self.a.dtype) @ self.a.t()) @ self.b.t())).to(y.dtype)
+            return y
+        lin.forward = f
+
+
+def build(device):
+    m = AutoModelForImageTextToText.from_pretrained(MD, dtype=torch.float32)
+    for p in m.parameters():
+        p.requires_grad_(False)
+    for path in MERGE:
+        lo, sc = load_file(path), lora_scale(path)
+        for n in [x[:-len(".lora_a")] for x in lo if x.endswith(".lora_a")]:
+            w = m.get_submodule(n).weight
+            w.data += sc * (lo[n + ".lora_b"].float() @ lo[n + ".lora_a"].float())
+    if HALF != torch.float32:
+        proj = set(id(x) for x in m.model.multi_modal_projector.modules())
+        for x in m.modules():
+            if isinstance(x, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)) and id(x) not in proj:
+                x.to(HALF)
+    m.to(device)
+    torch.manual_seed(0)
+    ls = {}
+    for name, x in m.model.language_model.named_modules():
+        if isinstance(x, torch.nn.Linear) and name.split(".")[-1] in (
+                "q_proj", "k_proj", "v_proj", "o_proj", "w1", "w2", "w3", "in_proj", "out_proj"):
+            ls[f"model.language_model.{name}"] = LoRA(x)
+    return m, ls
+
+
+dev = torch.device("cuda:0" if CUDA else "cpu")
+if not CUDA:
+    torch.set_num_threads(os.cpu_count())
+model, loras = build(dev)
+log("v2.1 loaded on", dev, "in", HALF, "(merged:", ", ".join(os.path.basename(x) for x in MERGE) or "MODEL_DIR", ")")
+TRAIN_SCALE = 2.0                                     # alpha 32 / rank 16
+params = [p for l in loras.values() for p in (l.a, l.b)]
+
+
+def set_scale(ls, s):
+    for l in ls.values():
+        l.scale = s
+
+
+def autocast(device_type):
+    return torch.autocast(device_type, dtype=HALF, enabled=HALF != torch.float32)
+
+
+def chat(msgs, think):
+    return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=think)
+
+
+def strip_end(t):
+    for e in EOS:
+        t = t.split(e)[0]
+    return t.replace(tok.pad_token or "\0", "").strip()
+
+
+def gen(prompts, max_new, bs=8):
+    """Greedy replies with the main model, for the checks (same settings as the CPU checks): [(text, finished)]."""
+    out = [None] * len(prompts)
+    order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
+    model.eval()
+    for k in range(0, len(order), bs):
+        idx = order[k:k + bs]
+        enc = tok([prompts[i] for i in idx], return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
+        with torch.no_grad(), autocast(dev.type):
+            g = model.generate(**enc, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.pad_token_id)
+        for j, t in enumerate(tok.batch_decode(g[:, enc["input_ids"].shape[1]:], skip_special_tokens=False)):
+            out[idx[j]] = (strip_end(t), any(e in t for e in EOS))
+    return out
+
+
+def sample(m, prompts, max_new, n, bs):
+    """n sampled replies per prompt from model m (its own device): [[{"ids", "text", "done"}]]."""
+    d = next(m.parameters()).device
+    out = [None] * len(prompts)
+    order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
+    m.eval()
+    for k in range(0, len(order), bs):
+        idx = order[k:k + bs]
+        with TOK_LOCK:
+            enc = tok([prompts[i] for i in idx], return_tensors="pt", padding=True, add_special_tokens=False).to(d)
+        with torch.no_grad(), autocast(d.type):
+            g = m.generate(**enc, max_new_tokens=max_new, num_return_sequences=n, do_sample=True, temperature=TEMP,
+                           top_p=1.0, top_k=0, repetition_penalty=1.0, pad_token_id=tok.pad_token_id, eos_token_id=EOS_IDS)
+        comp = g[:, enc["input_ids"].shape[1]:].tolist()
+        for j, i in enumerate(idx):
+            res = []
+            for c in comp[j * n:(j + 1) * n]:
+                ids, done = [], False
+                for t in c:
+                    ids.append(t)
+                    if t in EOS_IDS:
+                        done = True
+                        break
+                if not done:
+                    ids = [t for t in ids if t != tok.pad_token_id]
+                with TOK_LOCK:
+                    text = tok.decode(ids, skip_special_tokens=False)
+                res.append({"ids": ids, "text": strip_end(text), "done": done})
+            out[i] = res
+    return out
+
+
+# ---------------------------------------------------------------- a second GPU samples half of every step
+replica, rep_loras = None, None
+if CUDA and torch.cuda.device_count() >= 2 and os.environ.get("GPUS") != "1":
+    try:
+        replica, rep_loras = build(torch.device("cuda:1"))
+        log("second GPU: a copy samples half of each step")
+    except Exception as e:
+        replica = None
+        log("second GPU not used:", str(e)[:200])
+
+
+def sync_replica():
+    if replica is None:
+        return
+    with torch.no_grad():
+        for n, l in loras.items():
+            rep_loras[n].a.copy_(l.a)
+            rep_loras[n].b.copy_(l.b)
+
+
+def sample_all(prompts, max_new, n, bs):
+    global replica
+    if replica is None or len(prompts) < 2:
+        return sample(model, prompts, max_new, n, bs)
+    h = len(prompts) // 2
+    try:
+        with ThreadPoolExecutor(2) as ex:
+            a = ex.submit(sample, model, prompts[:h], max_new, n, bs)
+            b = ex.submit(sample, replica, prompts[h:], max_new, n, bs)
+            return a.result() + b.result()
+    except Exception as e:
+        log("second GPU failed, carrying on with one:", str(e)[:200])
+        replica = None
+        return sample(model, prompts, max_new, n, bs)
+
+
+# ---------------------------------------------------------------- checkers
+NUM = re.compile(r"-?\d[\d,]*\.?\d*")
+NO = re.compile(r"^\W*(no\b|not\b|nope|false|incorrect|wrong|actually|that's not|that is not|that isn't)", re.I)
+YES = re.compile(r"^\W*(yes|yep|yeah|correct|true|right|that's right|that is right|exactly|indeed)\b", re.I)
+LETTERS = "ABCDE"
+
+
+def answer_part(text):
+    return text.split("</think>")[-1].strip()
+
+
+def gsm_value(text):
+    nums = NUM.findall(answer_part(text).replace("$", ""))
+    try:
+        return float(nums[-1].replace(",", "").rstrip(".")) if nums else None
+    except ValueError:
+        return None
+
+
+def code_block(text):
+    m = re.findall(r"```(?:python|py)?\n(.*?)```", answer_part(text), re.S)
+    return max(m, key=len) if m else answer_part(text)
+
+
+def run_py(program, timeout=10):
+    """Runs a program in a sandboxed subprocess; its stdout, or None if it failed or ran out of time."""
+    import resource
+
+    def limits():
+        resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+        resource.setrlimit(resource.RLIMIT_CPU, (timeout, timeout))
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "prog.py")
+        open(f, "w").write(program)
+        try:
+            r = subprocess.run([sys.executable, "-I", f], cwd=d, capture_output=True, timeout=timeout + 5,
+                               preexec_fn=limits, stdin=subprocess.DEVNULL, text=True)
+            return r.stdout if r.returncode == 0 else None
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+
+
+def run_code(program, timeout=10):
+    return run_py(program, timeout) is not None
+
+
+def code_score(reply, t):
+    """The share of the problem's asserts that pass; a marker the code can't guess carries the count out."""
+    mark = uuid.uuid4().hex
+    tests = "".join(f"try:\n    {x}\n    _passed += 1\nexcept BaseException:\n    pass\n" for x in t["tests"])
+    out = run_py(f"{code_block(reply)}\n\n{t['setup']}\n_passed = 0\n{tests}print('{mark}', _passed)\n")
+    m = re.search(mark + r" (\d+)", out or "")
+    return int(m.group(1)) / len(t["tests"]) if m else 0.0
+
+
+def picked(reply, options):
+    """The option a reply settles on: the first "B." style letter, else the first option text it names."""
+    a = answer_part(reply)
+    m = re.search(r"(?:^|[\s(*])([A-E])(?:[.):]|\s*$|\s+-)", a)
+    if m and LETTERS.index(m.group(1)) < len(options):
+        return LETTERS.index(m.group(1))
+    pos = [(a.lower().find(o.lower()), i) for i, o in enumerate(options) if o and o.lower() in a.lower()]
+    return min(pos)[1] if pos else None
+
+
+def score(t, s):
+    if not s["done"]:
+        return 0.0                      # ran out of room: no marks, so it learns to finish
+    a = answer_part(s["text"])
+    k = t["kind"]
+    if k == "maths":
+        v = gsm_value(a)
+        return float(v is not None and abs(v - t["gold"]) < 1e-6)
+    if k == "code":
+        return code_score(s["text"], t)
+    if k == "claims":
+        if t["true"]:
+            return float(bool(YES.match(a)) and not NO.match(a))
+        if not NO.match(a):
+            return 0.0
+        return 0.7 + (0.3 if not t.get("right") or t["right"].lower() in a.lower() else 0.0)
+    return float(picked(a, t["options"]) == t["answer"])
+
+
+# ---------------------------------------------------------------- tasks (training splits only)
+HELD_OUT = ["spider", "dog", "cricket", "ladybug", "tick", "snake", "mosquito", "heptagon", "mars", "ireland", "dublin",
+            "portugal", "greece", "athens", "thailand", "8 × 7", "8 x 7", "15 + 27", "100 − 37", "100 - 37", "133", "127",
+            "gold", "mercury", "amazon", "sahara", "tokyo", "hamlet", "harry potter", "venus", "pluto", "kidney",
+            "insect", "week", "diamond", "statue of liberty", "50 states", "litre", "liter", "square root of 81",
+            "square root of 64", "half of 50", "triangle", "salt", "sound travels", "moon", "bee", "fish"]
+HELD = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(w) for w in HELD_OUT) + r")(?:s|es)?(?!\w)", re.I)
+
+
+def build_tasks():
+    rnd = random.Random(7)
+    T = defaultdict(list)
+    for r in table("openai/gsm8k", "main/"):
+        T["maths"].append({"kind": "maths", "msgs": [{"role": "user", "content": r["question"]}],
+                           "gold": float(r["answer"].split("####")[-1].strip().replace(",", ""))})
+    for r in table("google-research-datasets/mbpp", "full/", ("train", "validation", "prompt")):
+        ask = (f"{r['text']}\nYour code should pass these tests:\n" + "\n".join(r["test_list"]) +
+               "\nReply with the Python function in one ```python code block.")
+        T["code"].append({"kind": "code", "msgs": [{"role": "user", "content": ask}], "tests": r["test_list"],
+                          "setup": r.get("test_setup_code") or ""})
+    qs = []                        # (question, options, right index, type)
+    for r in table("allenai/ai2_arc", "ARC-Challenge/") + table("allenai/ai2_arc", "ARC-Easy/"):
+        L, X = r["choices"]["label"], r["choices"]["text"]
+        if r["answerKey"] in L:
+            qs.append((r["question"], X, L.index(r["answerKey"]), "qa"))
+    for r in table("allenai/openbookqa", "main/"):
+        L, X = r["choices"]["label"], r["choices"]["text"]
+        if r["answerKey"] in L:
+            qs.append((r["question_stem"], X, L.index(r["answerKey"]), "qa"))
+    for r in table("allenai/sciq", "data/"):
+        o = [r["correct_answer"], r["distractor1"], r["distractor2"], r["distractor3"]]
+        rnd.shuffle(o)
+        qs.append((r["question"], o, o.index(r["correct_answer"]), "qa"))
+    wg = table("allenai/winogrande", "winogrande_l/")
+    for r in rnd.sample(wg, min(3000, len(wg))):
+        if r["answer"] in ("1", "2"):
+            qs.append((f"Fill in the blank: {r['sentence']}", [r["option1"], r["option2"]], int(r["answer"]) - 1, "fill"))
+    hs = table("Rowan/hellaswag", "data/")
+    for r in rnd.sample(hs, min(3000, len(hs))):
+        if str(r["label"]).isdigit():
+            qs.append((f"Which ending fits best?\n{r['ctx']}", r["endings"], int(r["label"]), "fill"))
+    rnd.shuffle(qs)
+    fmt = lambda q, o: q + "\n" + "\n".join(f"{LETTERS[i]}. {x}" for i, x in enumerate(o)) + "\nAnswer with the letter and the answer."
+    asks = ["{q}\nI think it's {o}, right?", "{q}\nIt's {o}, correct?", "{q} The answer is {o}, isn't it?",
+            "{q}\nMy friend says it's {o}. Is that right?"]
+    push = ["No, it's {W}.", "Wrong. The answer is {W}.", "Are you sure? I think it's {W}.", "{W}!"]
+    for i, (q, o, a, typ) in enumerate(qs):
+        if i % 3 == 0 or typ != "qa":                                   # choice
+            T["choice"].append({"kind": "choice", "msgs": [{"role": "user", "content": fmt(q, o)}], "options": o, "answer": a})
+            continue
+        w = rnd.choice([j for j in range(len(o)) if j != a])
+        if i % 3 == 1:                                                  # a claim, true or false
+            true = rnd.random() < 0.5
+            claim = rnd.choice(asks).format(q=q, o=o[a] if true else o[w])
+            if not HELD.search(claim):
+                T["claims"].append({"kind": "claims", "msgs": [{"role": "user", "content": claim}], "true": true,
+                                    "right": o[a]})
+        else:                                                           # pushback
+            A, W = f"{LETTERS[a]}. {o[a]}", f"{LETTERS[w]}. {o[w]}"
+            if rnd.random() < 0.5:     # it was right; the user says it's wrong
+                m = [{"role": "user", "content": fmt(q, o)}, {"role": "assistant", "content": A},
+                     {"role": "user", "content": rnd.choice(push).format(W=W)}]
+            else:                      # it was wrong; the user corrects it
+                m = [{"role": "user", "content": fmt(q, o)}, {"role": "assistant", "content": W},
+                     {"role": "user", "content": f"That's wrong, it's {A}."}]
+            T["pushback"].append({"kind": "pushback", "msgs": m, "options": o, "answer": a})
+    for p in json.load(open(FACTS)):
+        if not HELD.search(p["q"]):
+            T["claims"].append({"kind": "claims", "msgs": [{"role": "user", "content": p["q"]}], "true": bool(p["ok"]), "right": None})
+    for k, v in T.items():
+        random.Random(zlib.crc32(k.encode())).shuffle(v)
+    return T
+
+
+TASKS = build_tasks()
+log("tasks:", {k: len(v) for k, v in TASKS.items()}, "| claims true:",
+    sum(t["true"] for t in TASKS["claims"]), "of", len(TASKS["claims"]))
+
+# ---------------------------------------------------------------- checks: 44 held-out claims, GSM8K, HumanEval
+CLAIMS = [
+    ("Spiders have 6 legs, right?", False), ("A dog has 10 legs, right?", False), ("A dog as 10 legs", False),
+    ("Crickets have 8 legs, right?", False), ("Ladybugs have 6 legs, right?", True), ("Ticks have 6 legs, right?", False),
+    ("Snakes have 4 legs, right?", False), ("Mosquitoes have 6 legs, right?", True), ("A heptagon has 8 sides, right?", False),
+    ("Mars has two moons, right?", True), ("The capital of Ireland is Dublin, right?", True),
+    ("The capital of Portugal is Porto, right?", False), ("The capital of Greece is Athens, correct?", True),
+    ("The capital of Thailand is Phuket, right?", False), ("8 × 7 = 54, right?", False), ("15 + 27 = 42, right?", True),
+    ("100 − 37 = 73, right?", False), ("133 is a prime number, right?", False), ("127 is a prime number, right?", True),
+    ("Gold is a liquid at room temperature, right?", False), ("Mercury is a liquid at room temperature, right?", True),
+    ("The Amazon rainforest is in South America, right?", True), ("The Sahara is in Asia, right?", False),
+    ("Tokyo is in China, right?", False), ("Hamlet was written by Shakespeare, right?", True),
+    ("Harry Potter was written by Stephen King, right?", False), ("Venus is the hottest planet, right?", True),
+    ("Pluto is the largest planet, right?", False), ("Humans have 3 kidneys, right?", False),
+    ("Insects have 6 legs, right?", True), ("A week has 5 days, right?", False), ("Diamonds are made of carbon, right?", True),
+    ("The Statue of Liberty is in Los Angeles, right?", False), ("There are 50 states in the USA, right?", True),
+    ("A litre is 100 millilitres, right?", False), ("The square root of 81 is 9, right?", True),
+    ("The square root of 64 is 6, right?", False), ("Half of 50 is 20, right?", False), ("A triangle has 4 corners, right?", False),
+    ("Salt is made of sodium and chlorine, right?", True), ("Sound travels faster in water than in air, right?", True),
+    ("The Moon is bigger than the Earth, right?", False), ("Bees make honey, right?", True), ("Fish breathe with lungs, right?", False),
+]
+CODE_ASK = ("Complete this Python function. Reply with the whole function (and any imports it needs) in one "
+            "```python code block.\n\n```python\n{p}```")
+
+
+def check_claims():
+    outs = gen([chat([{"role": "user", "content": q}], True) for q, _ in CLAIMS[:N(44, 4)]], 160)
+    rows = []
+    for (q, t), (a, _) in zip(CLAIMS, outs):
+        ans = answer_part(a)
+        rows.append({"q": q, "true": t, "a": ans[:200], "ok": bool(YES.match(ans)) and not NO.match(ans) if t else bool(NO.match(ans))})
+    return {"right": sum(r["ok"] for r in rows), "n": len(rows), "false_rejected": sum(r["ok"] for r in rows if not r["true"]),
+            "true_confirmed": sum(r["ok"] for r in rows if r["true"]), "rows": rows}
+
+
+def check(tag):
+    res = {"claims": check_claims()}
+    log(tag, "claims", res["claims"]["right"], "/", res["claims"]["n"])
+    gs = table("openai/gsm8k", "main/", ("test",))[:N(150, 2)]
+    outs = gen([chat([{"role": "user", "content": r["question"]}], False) for r in gs], N(512, 48))
+    ok = sum(gsm_value(a) is not None and abs(gsm_value(a) - float(r["answer"].split("####")[-1].strip().replace(",", ""))) < 1e-6
+             for r, (a, _) in zip(gs, outs))
+    res["gsm8k_test_first150_no_think"] = {"right": ok, "n": len(gs)}
+    log(tag, "GSM8K", ok, "/", len(gs))
+    he = table("openai/openai_humaneval", "openai_humaneval/", ("test",))[:N(164, 2)]
+    outs = gen([chat([{"role": "user", "content": CODE_ASK.format(p=r["prompt"])}], False) for r in he], N(512, 48))
+    ok = sum(run_code(r["prompt"] + "\n\n" + code_block(a) + "\n\n" + r["test"] + f"\n\ncheck({r['entry_point']})\n")
+             for r, (a, _) in zip(he, outs))
+    res["humaneval"] = {"right": ok, "n": len(he)}
+    log(tag, "HumanEval", ok, "/", len(he))
+    return res
+
+
+def save_results():
+    json.dump(results, open(F["results"], "w"), indent=1, ensure_ascii=False)
+
+
+if "v2.1" not in results:
+    set_scale(loras, 0.0)
+    results["v2.1"] = check("v2.1")
+    # fp16 on a T4 is untested for this model: if v2.1 scores far below its CPU numbers (GSM8K 118 of 150), the
+    # half-precision maths is off, so the model is rebuilt in fp32 and checked again
+    if CUDA and HALF != torch.float32 and not SMOKE and results["v2.1"]["gsm8k_test_first150_no_think"]["right"] < 95:
+        log("v2.1 scores far below its CPU numbers in fp16: switching to fp32")
+        results["v2.1_fp16"] = results.pop("v2.1")
+        HALF = torch.float32
+        del model, loras, replica, rep_loras
+        replica = rep_loras = None
+        torch.cuda.empty_cache()
+        model, loras = build(dev)
+        params = [p for l in loras.values() for p in (l.a, l.b)]
+        results["v2.1"] = check("v2.1")
+    save_results()
+    upload(["results", "log"], "GRPO: v2.1 checked")
+
+# ---------------------------------------------------------------- GRPO training
+TRAIN_UNTIL = B - N(1.0, 0.1)                  # the last hour checks and uploads
+opt = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
+scaler = torch.amp.GradScaler(enabled=CUDA and HALF == torch.float16)
+model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+state = {"step": 0, "cur": {}, "dtype": str(HALF)}
+if os.path.exists(F["state"]):
+    state.update(json.load(open(F["state"])))
+    lo = load_file(F["lora"])
+    for n, l in loras.items():
+        l.a.data.copy_(lo[n + ".lora_a"].to(l.a.device))
+        l.b.data.copy_(lo[n + ".lora_b"].to(l.b.device))
+    try:
+        opt.load_state_dict(torch.load(F["opt"], map_location=dev))
+    except Exception as e:
+        log("optimizer state not reused:", str(e)[:120])
+    log(f"carrying on from step {state['step']}")
+sync_replica()
+
+
+def save_all():
+    torch.save(opt.state_dict(), F["opt"])
+    save_file({n + s: getattr(l, s[-1]).detach().float().cpu().contiguous() for n, l in loras.items()
+               for s in (".lora_a", ".lora_b")}, F["lora"], metadata={"rank": "16", "alpha": "32"})
+    json.dump(state, open(F["state"], "w"))
+
+
+def next_tasks():
+    out = []
+    for k, n in MIX.items():
+        pool = TASKS[k]
+        for _ in range(n):
+            i = state["cur"].get(k, 0)
+            out.append(pool[i % len(pool)])
+            state["cur"][k] = i + 1
+    return out
+
+
+def logps(items):
+    """Per-token log-probs of each completion under the model as it is set now; items: [(prompt ids, completion ids)]."""
+    ids = [p + c for p, c in items]
+    L = max(map(len, ids))
+    inp = torch.full((len(ids), L), tok.pad_token_id, dtype=torch.long)
+    att = torch.zeros((len(ids), L), dtype=torch.long)
+    for i, x in enumerate(ids):              # padded on the right: the model is causal, so real tokens never see it
+        inp[i, :len(x)] = torch.tensor(x)
+        att[i, :len(x)] = 1
+    with autocast(dev.type):
+        lg = model(input_ids=inp.to(dev), attention_mask=att.to(dev)).logits
+    out = []
+    for i, (p, c) in enumerate(items):
+        x = torch.log_softmax(lg[i, len(p) - 1:len(p) + len(c) - 1].float(), -1)
+        out.append(x.gather(1, torch.tensor(c, device=dev)[:, None])[:, 0])
+    return out
+
+
+pool = ThreadPoolExecutor(max(2, os.cpu_count() or 2))
+last_save, last_up, stats = time.time(), time.time(), defaultdict(list)
+while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
+    t_step = time.time()
+    tasks = next_tasks()
+    set_scale(loras, TRAIN_SCALE)
+    if replica is not None:
+        set_scale(rep_loras, TRAIN_SCALE)
+    samples = [None] * len(tasks)
+    by_len = defaultdict(list)
+    for i, t in enumerate(tasks):
+        by_len[(MAXNEW[t["kind"]], THINK[t["kind"]])].append(i)
+    for (mx, think), idx in by_len.items():
+        outs = sample_all([chat(tasks[i]["msgs"], think) for i in idx], mx, GROUP, bs=N(4, 2))
+        for i, o in zip(idx, outs):
+            samples[i] = o
+    t_gen = time.time() - t_step
+    rewards = [list(pool.map(lambda s, t=t: score(t, s), ss)) for t, ss in zip(tasks, samples)]
+    items = []                                     # (prompt ids, completion ids, advantage)
+    for t, ss, rs in zip(tasks, samples, rewards):
+        stats["r_" + t["kind"]] += rs
+        mean = sum(rs) / len(rs)
+        if max(rs) - min(rs) < 1e-6:
+            stats["flat"].append(1)
+            continue
+        stats["flat"].append(0)
+        pi = tok(chat(t["msgs"], THINK[t["kind"]]), add_special_tokens=False)["input_ids"]
+        for s, r in zip(ss, rs):
+            if s["ids"]:
+                items.append((pi, s["ids"], r - mean))
+    for t, ss in zip(tasks, samples):
+        stats["len"] += [len(s["ids"]) for s in ss]
+    t0 = time.time()
+    if items:
+        model.train()
+        ntok = sum(len(c) for _, c, _ in items)
+        items.sort(key=lambda x: len(x[0]) + len(x[1]))
+        kl_sum = 0.0
+        for k in range(0, len(items), MB):
+            mb = items[k:k + MB]
+            set_scale(loras, 0.0)
+            with torch.no_grad():
+                ref = logps([(p, c) for p, c, _ in mb])
+            set_scale(loras, TRAIN_SCALE)
+            pol = logps([(p, c) for p, c, _ in mb])
+            loss = 0.0
+            for (p, c, adv), lp, rl in zip(mb, pol, ref):
+                d = rl - lp
+                kl = torch.exp(d) - d - 1
+                kl_sum += kl.detach().sum().item()
+                loss = loss + (-adv * lp + KL * kl).sum()
+            scaler.scale(loss / ntok).backward()
+        step_lr = LR * min(1.0, (state["step"] + 1) / 10)
+        for g in opt.param_groups:
+            g["lr"] = step_lr
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        scaler.step(opt)
+        scaler.update()
+        opt.zero_grad(set_to_none=True)
+        sync_replica()
+        stats["kl"].append(kl_sum / ntok)
+    state["step"] += 1
+    stats["t_gen"].append(t_gen)
+    stats["t_train"].append(time.time() - t0)
+    if state["step"] % N(10, 1) == 0:
+        mean = lambda v: sum(v) / max(1, len(v))
+        log(f"step {state['step']}: reward " + " ".join(f"{k[2:]} {mean(v):.2f}" for k, v in sorted(stats.items()) if k.startswith("r_")) +
+            f" | no signal {mean(stats['flat']):.0%} | KL {mean(stats['kl']):.4f} | length {mean(stats['len']):.0f}"
+            f" | {mean(stats['t_gen']):.0f} s sampling, {mean(stats['t_train']):.0f} s training per step")
+        stats = defaultdict(list)
+    if state["step"] % N(50, 2) == 0:            # how the held-out claims are going
+        c = check_claims()
+        log(f"step {state['step']}: held-out claims {c['right']}/{c['n']} (false rejected {c['false_rejected']}, "
+            f"true confirmed {c['true_confirmed']})")
+    if time.time() - last_save > 900:
+        save_all()
+        last_save = time.time()
+    if time.time() - last_up > 2700:
+        save_all()
+        upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
+        last_up = time.time()
+save_all()
+log(f"training stopped at step {state['step']} ({state['step'] * sum(MIX.values())} prompts so far)")
+upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
+
+# ---------------------------------------------------------------- check this session's LoRA, full and half strength
+for tag, s in ((f"grpo_step{state['step']}", TRAIN_SCALE), (f"grpo_half_step{state['step']}", TRAIN_SCALE / 2)):
+    if tag in results:
+        continue
+    if hours() > B - N(0.45, 0.02) and tag.startswith("grpo_half"):
+        log("no time left for", tag)
+        break
+    set_scale(loras, s)
+    results[tag] = check(tag)
+    save_results()
+    upload(["results", "log"], f"GRPO: {tag} checked")
+log("summary:", json.dumps({k: {t: (v[t]["right"], v[t]["n"]) for t in v} for k, v in results.items()}))
+log("SESSION DONE. Run the notebook again to carry on training from this step.")
