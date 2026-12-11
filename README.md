@@ -22,7 +22,10 @@ browser when Android asks. New builds install over old ones and keep models and 
   are good for, downloaded through Android's download manager (carries on with the app closed,
   resumes after a dropped connection, checked for size and GGUF format when done). Models that
   can see get an "Add picture support" button for their projector file. Also takes any `.gguf`
-  file from the phone's storage or a pasted link.
+  file from the phone's storage or a pasted link. A projector (`mmproj`) file is recognised by its
+  header and given to its model: the one picked with it, the one its name matches, or the one you
+  choose; a model you added has its own "Add picture support (its mmproj file)" button. Photos and
+  video then work with it like with the catalog models.
 - **Chat**: replies stream in as they are written; models that think show their thinking in a
   fold above the answer; code blocks have a copy button; tables line up. Stop, write again, edit
   and resend the last message. Chats are saved on the phone.

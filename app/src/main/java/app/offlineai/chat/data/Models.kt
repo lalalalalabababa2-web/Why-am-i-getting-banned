@@ -9,6 +9,8 @@ import android.os.StatFs
 import android.provider.OpenableColumns
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 enum class Family { QWEN, GEMMA, LLAMA, LIQUID, MISTRAL, OTHER }
 
@@ -331,9 +333,55 @@ class ModelStore(private val context: Context) {
 
     fun local(): List<LocalModel> =
         (dir.listFiles() ?: emptyArray())
-            .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) }
+            .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && !isProjector(it) }
             .sortedBy { it.name.lowercase() }
             .map { LocalModel(it, Catalog.byFile(it.name)) }
+
+    /** Picture files (projectors) that came on their own and wait to be given to their model. */
+    val projectorDir: File get() = File(dir, "projectors").apply { mkdirs() }
+
+    private val projectorCache = mutableMapOf<String, Boolean>()
+
+    /** Whether a .gguf is a picture projector rather than a model; read once per file version. */
+    fun isProjector(file: File): Boolean {
+        val key = "${file.path}|${file.length()}|${file.lastModified()}"
+        synchronized(projectorCache) { projectorCache[key] }?.let { return it }
+        val yes = ggufIsProjector(file)
+        synchronized(projectorCache) { projectorCache[key] = yes }
+        return yes
+    }
+
+    /** Projectors not yet given to a model: any in the model folder (from a link), and those waiting. */
+    fun looseProjectors(): List<File> {
+        (dir.listFiles() ?: emptyArray())
+            .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && isProjector(it) }
+            .forEach { f ->
+                val t = File(projectorDir, f.name)
+                t.delete()
+                f.renameTo(t)
+            }
+        return (projectorDir.listFiles() ?: emptyArray())
+            .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) }
+            .sortedBy { it.name.lowercase() }
+    }
+
+    /** Makes [projector] the model's picture support (photos, and videos as frames). Null when done. */
+    fun attachProjector(projector: File, model: LocalModel): String? {
+        model.extrasDir.mkdirs()
+        val target = model.picturesFile
+        target.delete()
+        return if (projector.renameTo(target)) null else "The picture file could not be moved into place."
+    }
+
+    /** Models whose file name matches a projector's ("mmproj-bit-2b-liquid-F16" → "bit-2b-liquid-…"). */
+    fun modelsNamedLike(projector: File): List<LocalModel> {
+        val p = baseName(projector.name)
+        if (p.length < 3) return emptyList()
+        return local().filter {
+            val m = baseName(it.file.name)
+            m.length >= 3 && (m.startsWith(p) || p.startsWith(m))
+        }
+    }
 
     fun find(fileName: String): LocalModel? = local().firstOrNull { it.file.name == fileName }
 
@@ -445,11 +493,16 @@ class ModelStore(private val context: Context) {
         }
     }
 
-    /** Copies a .gguf file the user picked into the model folder. Runs on its own thread. */
-    fun import(uri: Uri, onProgress: (Long, Long) -> Unit, onDone: (String?) -> Unit) {
+    /**
+     * Copies a .gguf file the user picked into the model folder, or, for a picture projector,
+     * into [projectorDir] to wait for its model. Runs on its own thread; [onDone] gets what went
+     * wrong, or where the file now is.
+     */
+    fun import(uri: Uri, onProgress: (Long, Long) -> Unit, onDone: (String?, File?) -> Unit) {
         Thread {
             var name = "model.gguf"
             var size = -1L
+            var placed: File? = null
             context.contentResolver.query(uri, null, null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
                     val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -486,20 +539,80 @@ class ModelStore(private val context: Context) {
                         }
                     }
                     checkGguf(part, null) ?: run {
-                        val target = File(dir, name)
+                        val target = File(if (ggufIsProjector(part)) projectorDir else dir, name)
                         target.delete()
-                        if (part.renameTo(target)) null else "The file could not be moved into place."
+                        if (part.renameTo(target)) {
+                            placed = target
+                            null
+                        } else {
+                            "The file could not be moved into place."
+                        }
                     }
                 }
             } catch (e: Exception) {
                 e.message ?: "The file could not be copied."
             }
             if (error != null) part.delete()
-            main.post { onDone(error) }
+            val where = placed
+            main.post { onDone(error, where) }
         }.start()
     }
 
     companion object {
+        /**
+         * A picture projector (llama.cpp's "mmproj") says so in its header: architecture "clip",
+         * type "mmproj". Both come in the first few keys, before any array.
+         */
+        fun ggufIsProjector(file: File): Boolean {
+            return try {
+                RandomAccessFile(file, "r").use { f ->
+                    val head = ByteArray(minOf(f.length(), 64L * 1024).toInt())
+                    f.readFully(head)
+                    val b = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN)
+                    val magic = ByteArray(4)
+                    b.get(magic)
+                    if (String(magic, Charsets.US_ASCII) != "GGUF") return false
+                    b.int  // version
+                    b.long // tensors
+                    val kvs = b.long
+                    fun str(): String {
+                        val s = ByteArray(b.long.toInt())
+                        b.get(s)
+                        return String(s, Charsets.UTF_8)
+                    }
+                    var arch: String? = null
+                    var type: String? = null
+                    for (i in 0 until minOf(kvs, 16L)) {
+                        val key = str()
+                        when (b.int) {
+                            8 -> {
+                                val v = str()
+                                if (key == "general.architecture") arch = v
+                                if (key == "general.type") type = v
+                            }
+                            0, 1, 7 -> b.get()
+                            2, 3 -> b.short
+                            4, 5, 6 -> b.int
+                            10, 11, 12 -> b.long
+                            else -> break  // an array: the keys we look for come before any
+                        }
+                        if (arch != null && type != null) break
+                    }
+                    arch == "clip" || type == "mmproj"
+                }
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        /** A file name without "mmproj" and its precision or quantization ("-F16", "-Q4_K_M"), for matching. */
+        fun baseName(fileName: String): String {
+            var s = fileName.lowercase().removeSuffix(".gguf")
+            s = s.replace(Regex("(^|[-_.])mmproj(?=[-_.]|$)"), "")
+            repeat(2) { s = s.replace(Regex("[-_.](i?q\\d[a-z0-9_]*|f16|bf16|f32|fp16)$"), "") }
+            return s.trim('-', '_', '.')
+        }
+
         /** A GGUF file starts with these four bytes. */
         fun checkGguf(file: File, expectedSize: Long?): String? {
             if (!file.exists()) return "The downloaded file is missing."

@@ -42,9 +42,26 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
         }
     }
 
-    private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) startImport(uri)
+    // a model and its picture file (mmproj) can be picked together
+    private val pickFile = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) startImports(uris, null)
     }
+
+    /** The model a picture file is being picked for, from its row. */
+    private var projectorFor: String? = null
+    private val pickProjector = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        val forModel = projectorFor
+        projectorFor = null
+        if (uri != null) startImports(listOf(uri), forModel)
+    }
+
+    private val queue = ArrayDeque<Uri>()
+    private val batchModels = mutableListOf<String>()
+    private val batchProjectors = mutableListOf<File>()
+    private val batchErrors = mutableListOf<String>()
+    private var batchTarget: String? = null
+    private var asking = false
+    private val notNow = mutableSetOf<String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -143,11 +160,13 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), 0, dp(20), 0)
         }
-        add.addView(pill("Import a .gguf file from this phone") { pickFile.launch(arrayOf("*/*")) }, lp(MATCH, WRAP))
+        add.addView(pill("Import .gguf files from this phone") { pickFile.launch(arrayOf("*/*")) }, lp(MATCH, WRAP))
         add.addView(pill("Download from a link") { askLink() }, lp(MATCH, WRAP).apply { topMargin = dp(10) })
         add.addView(text(
             "Any GGUF model works if it fits in memory. Q4_K_M files of 4B models or smaller run well on an 8 GB phone. " +
-                "Links to Hugging Face file pages are turned into download links automatically.",
+                "Links to Hugging Face file pages are turned into download links automatically. " +
+                "For photos and videos, pick the model together with its picture file (the one with \"mmproj\" in its " +
+                "name), or add that file later from the model's row.",
             12f, Palette.text3,
         ).apply { setPadding(0, dp(12), 0, 0) }, lp(MATCH, WRAP))
         content.addView(add, lp(MATCH, WRAP))
@@ -177,6 +196,7 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             (if (app.settings.offlineOnly) "\nOffline only is on (Settings), so downloads are off." else "")
         rows.forEach { it.update(downloads) }
         importing?.let { (name, pct) -> importRow?.text = "Copying $name… $pct%" }
+        resolveProjectors()
     }
 
     private inner class Row(
@@ -221,7 +241,12 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
 
         /** Picture support and the drafter: what is there, what is downloading. */
         private fun extras(local: LocalModel?, downloads: Map<String, DownloadState>): Pair<String, String> {
-            val c = catalog ?: return "" to ""
+            val c = catalog ?: return when {
+                local == null -> "" to ""
+                local.hasPictures ->
+                    "Picture support: on this phone (${ModelStore.formatBytes(local.picturesFile.length())}) · photos and videos" to "mmproj:have"
+                else -> "" to "mmproj:none"
+            }
             val lines = mutableListOf<String>()
             val keyParts = mutableListOf<String>()
             fun one(kind: String, file: ExtraFile?, have: Boolean, what: String) {
@@ -366,6 +391,20 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                         }, true)
                     }
                 }
+                // a model you added yourself takes its picture file from the phone too
+                if (c == null && (key == "local" || key == "loaded")) {
+                    val lm = app.models.find(fileName)
+                    if (lm != null) {
+                        if (lm.hasPictures) {
+                            add(pill("Remove picture support") { removeExtra(lm, "mmproj") }, true)
+                        } else {
+                            add(pill("Add picture support (its mmproj file)") {
+                                projectorFor = fileName
+                                pickProjector.launch(arrayOf("*/*"))
+                            }, true)
+                        }
+                    }
+                }
                 row2.visibility = if (row2.childCount > 0) View.VISIBLE else View.GONE
             }
         }
@@ -499,28 +538,112 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             .show()
     }
 
-    private fun startImport(uri: Uri) {
-        if (importing != null) return
+    private fun alive() = !isFinishing && !isDestroyed
+
+    private fun startImports(uris: List<Uri>, target: String?) {
+        if (importing != null) {
+            Toast.makeText(this, "Wait for the file being copied to finish.", Toast.LENGTH_LONG).show()
+            return
+        }
+        queue.clear()
+        queue.addAll(uris)
+        batchModels.clear()
+        batchProjectors.clear()
+        batchErrors.clear()
+        batchTarget = target
+        importNext()
+    }
+
+    /** Copies the picked files one at a time; they carry on if you leave this screen. */
+    private fun importNext() {
+        val uri = queue.removeFirstOrNull()
+        if (uri == null) {
+            importing = null
+            batchDone()
+            return
+        }
         importing = "the file" to 0
-        build()
+        if (alive()) build()
         app.models.import(uri, { done, total ->
             val pct = if (total > 0) (done * 100 / total).toInt() else 0
             importing = (importing?.first ?: "the file") to pct
             importRow?.text = "Copying… $pct%"
-        }) { error ->
-            importing = null
-            if (!isFinishing && !isDestroyed) {
-                build()
-                if (error != null) {
-                    AlertDialog.Builder(this)
-                        .setTitle("Could not import")
-                        .setMessage(error)
-                        .setPositiveButton("OK", null)
-                        .show()
-                } else {
-                    Toast.makeText(this, "Added. Tap Use to load it.", Toast.LENGTH_LONG).show()
-                }
+        }) { error, placed ->
+            when {
+                error != null -> batchErrors += error
+                placed != null && placed.parentFile == app.models.projectorDir -> batchProjectors += placed
+                placed != null -> batchModels += placed.name
             }
+            importNext()
         }
+    }
+
+    private fun batchDone() {
+        val target = batchTarget?.let { app.models.find(it) } ?: batchModels.singleOrNull()?.let { app.models.find(it) }
+        val projectors = batchProjectors.toList()
+        batchTarget = null
+        if (!alive()) return  // what is left is sorted out when the screen opens again
+        // a picture file picked with exactly one model, or from a model's row, belongs to that model
+        if (target != null) projectors.firstOrNull()?.let { attach(it, target) }
+        build()  // and any other waiting picture file goes to its model
+        if (batchErrors.isNotEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Could not import")
+                .setMessage(batchErrors.joinToString("\n\n"))
+                .setPositiveButton("OK", null)
+                .show()
+        } else if (batchModels.isNotEmpty()) {
+            Toast.makeText(this, "Added. Tap Use to load it.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** Gives each waiting picture file to its model: by name when only one fits, otherwise by asking. */
+    private fun resolveProjectors() {
+        if (asking || importing != null || !alive()) return
+        val loose = app.models.looseProjectors().filter { it.path !in notNow }
+        if (loose.isEmpty()) return
+        val all = app.models.local()
+        if (all.isEmpty()) return  // it waits for its model
+        for (p in loose) {
+            val like = app.models.modelsNamedLike(p)
+            val pick = like.singleOrNull() ?: like.filter { !it.hasPictures }.singleOrNull()
+            if (pick != null) {
+                attach(p, pick)
+                continue
+            }
+            askWhichModel(p, like + all.filter { it !in like })
+            return
+        }
+    }
+
+    private fun askWhichModel(p: File, choices: List<LocalModel>) {
+        asking = true
+        AlertDialog.Builder(this)
+            .setTitle("Which model is the picture file ${p.name} for?")
+            .setItems(choices.map { it.displayName }.toTypedArray()) { _, i ->
+                asking = false
+                attach(p, choices[i])
+                resolveProjectors()
+            }
+            .setNegativeButton("Delete it") { _, _ ->
+                asking = false
+                p.delete()
+                resolveProjectors()
+            }
+            .setOnCancelListener {
+                asking = false
+                notNow += p.path  // asked again next time this screen opens
+            }
+            .show()
+    }
+
+    private fun attach(p: File, m: LocalModel) {
+        val error = app.models.attachProjector(p, m)
+        if (error != null) {
+            Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (app.engine.loaded?.key == m.file.name) app.reloadIfNeeded()
+        Toast.makeText(this, "${m.displayName} can now see photos and videos.", Toast.LENGTH_LONG).show()
     }
 }

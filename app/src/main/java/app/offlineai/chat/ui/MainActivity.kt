@@ -324,6 +324,9 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
             val extra = local.catalog?.pictures
             if (extra != null && !local.hasPictures) {
                 pm.menu.add(0, 5, 0, "Add picture support (${ModelStore.formatBytes(extra.sizeBytes)})…")
+            } else if (local.catalog == null && !local.hasPictures) {
+                // a model you added: its picture file (mmproj) comes from the phone too
+                pm.menu.add(0, 5, 0, "Add picture support (its mmproj file)…")
             } else {
                 pm.menu.add(0, 6, 0, "${local.displayName} cannot see pictures").isEnabled = false
                 pm.menu.add(0, 5, 1, "Models that can…")
