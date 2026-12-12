@@ -144,8 +144,13 @@ Merged into v2.1 and checked on CPU: claims 37/44 (v2.1 36), AI2D 400 of 500 (v2
 
 Session 2 changes: APPS train introductory problems added (`rounds/grpo/apps_intro.json`, 1,956 call-based
 problems, built by `tiny-qa/apps_build.py`; HumanEval look-alikes dropped by function name and 10-word overlap),
-pushback dropped (its reward was 0.97, so it taught nothing), mix per step maths 2, MBPP 1, APPS 2, claims 2,
-choice 1, lr 3e-5.
+pushback dropped (its reward was 0.97, so it taught nothing), lr 3e-5. Also added at Larpbase's request:
+facts (Natural Questions open train, CC BY-SA 3.0: short answers, plus up to 5,000 true/false claims), grammar
+fixes (CoEdIT train, Apache 2.0, reward = reference fix or chrF gain over the original) and translation (Tatoeba
+train, CC BY 2.0 FR, English to and from es/fr/de/pt/it/ru/zh/ja, reward = chrF). Mix per step: maths 2, MBPP 1,
+APPS 2, claims 2, choice 1, facts 1, grammar 1, translation 1. New checks on held-out splits (NQ dev 200, CoEdIT
+validation 200, Tatoeba dev); training sentences that appear in them are dropped. On v2.1 the facts reward is
+low (about 4%: RL can only sharpen facts the model half knows, not add new ones); translation has the most signal.
 
 ## 4. The open problem: agreeing with wrong claims ("…, right?")
 

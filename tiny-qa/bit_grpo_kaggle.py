@@ -18,11 +18,20 @@ Tasks and checkers (training splits only, never a test question):
   choice    ARC, OpenBookQA, SciQ, WinoGrande, HellaSwag train; 1 for the right letter
   pushback  the user says the model's last answer is wrong; 1 for ending on the right option (hold when it was
             right, accept when it was wrong). Session 1 only: it scored 0.97 there, so it no longer teaches anything.
-Training claims that mention anything from the 44 held-out claims (spiders, kidneys, Venus, ...) are dropped.
+  facts     Natural Questions (open) train, short answers; 1 if one of the accepted answers is in a reply of at
+            most 30 words. Up to 5,000 of its questions become extra claims instead (a false one uses the answer
+            to another question that starts with the same word: who, when, where, ...)
+  grammar   CoEdIT train, grammar fixes; 1 for the reference correction, else the share of the way from the
+            original to it (chrF gain), so copying the original or rewriting it scores 0
+  translate Tatoeba train, English to and from Spanish, French, German, Portuguese, Italian, Russian, Chinese and
+            Japanese; chrF against the best of the sentence's reference translations
+Training claims that mention anything from the 44 held-out claims (spiders, kidneys, Venus, ...) are dropped, and
+any training sentence that appears in a check set below is dropped.
 
 Each session: v2.1 is checked once (the first session) on the same machine, then training runs until about an hour
-is left, then the trained LoRA is checked (44 claims, GSM8K test first 150 without thinking, HumanEval 164) at full
-and half strength. Everything goes to DEST in the private work repo: lora_grpo.safetensors (rank 16, alpha 32),
+is left, then the trained LoRA is checked (44 claims, GSM8K test first 150 without thinking, HumanEval 164,
+Natural Questions dev first 200, CoEdIT validation grammar first 200, Tatoeba dev 12 each way per language) at full
+and half strength. A session that finds v2.1 unchecked on a newer check runs just that check on v2.1 first. Everything goes to DEST in the private work repo: lora_grpo.safetensors (rank 16, alpha 32),
 opt.pt, state.json, results.json, grpo.log. A new session downloads them and carries on.
 
 Env: BUDGET_H (11.3), WORK (/kaggle/working), DEST (rounds/grpo), MODEL_DIR (a v2.1 folder: skips the download),
@@ -53,9 +62,11 @@ LR, GROUP, KL = float(E("LR", "3e-5")), int(E("GROUP", N(8, 2))), float(E("KL", 
 TEMP, MB = float(E("TEMP", "0.9")), int(E("MB", "4"))
 # prompts per step, by kind: coding, maths and claims weigh most (session 1, steps 1-628, was maths 2, code 2,
 # claims 2, choice 1, pushback 1, at lr 2e-5)
-MIX = {"maths": 2, "code": 1, "apps": 2, "claims": 2, "choice": 1} if not SMOKE else dict.fromkeys(("maths", "code", "apps", "claims", "choice", "pushback"), 1)
-MAXNEW = {"maths": N(400, 40), "code": N(512, 64), "apps": N(512, 64), "claims": N(160, 24), "choice": N(96, 16), "pushback": N(96, 16)}
-THINK = {"maths": False, "code": False, "apps": False, "claims": True, "choice": False, "pushback": False}
+MIX = ({"maths": 2, "code": 1, "apps": 2, "claims": 2, "choice": 1, "facts": 1, "grammar": 1, "translate": 1} if not SMOKE else
+       dict.fromkeys(("maths", "code", "apps", "claims", "choice", "pushback", "facts", "grammar", "translate"), 1))
+MAXNEW = {"maths": N(400, 40), "code": N(512, 64), "apps": N(512, 64), "claims": N(160, 24), "choice": N(96, 16),
+          "pushback": N(96, 16), "facts": N(96, 16), "grammar": N(160, 32), "translate": N(96, 24)}
+THINK = dict.fromkeys(MAXNEW, False) | {"claims": True}
 
 import torch
 import pyarrow.parquet as pq
@@ -404,6 +415,57 @@ def apps_score(reply, t):
     return int(m.group(1)) / len(t["tests"]) if m else 0.0
 
 
+def one_line(reply):
+    """The reply's first real line, without a "Corrected sentence:" style label or quotes around it."""
+    a = re.sub(r"^\W*(?:here(?:'s| is)[^:\n]*|(?:the )?corrected(?: sentence| text| version)?|translation|answer)\s*:\s*",
+               "", answer_part(reply), flags=re.I)
+    return next((x for x in a.splitlines() if x.strip()), "").strip().strip('"\u201c\u201d\u00ab\u00bb\u300c\u300d*`').strip()
+
+
+def chrf(hyp, refs, n=6, beta=2.0):
+    """chrF (character 1- to 6-grams, recall weighted twice, spaces ignored, as in sacrebleu), 0-1, best over refs."""
+    def one(h, r):
+        h, r = h.replace(" ", ""), r.replace(" ", "")
+        ps, rs = [], []
+        for k in range(1, n + 1):
+            rc = Counter(r[i:i + k] for i in range(len(r) - k + 1))
+            if not rc:
+                break
+            hc = Counter(h[i:i + k] for i in range(len(h) - k + 1))
+            m = sum((hc & rc).values())
+            ps.append(m / max(1, sum(hc.values())))
+            rs.append(m / sum(rc.values()))
+        if not ps:
+            return 0.0
+        p, q = sum(ps) / len(ps), sum(rs) / len(rs)
+        return 0.0 if p + q == 0 else (1 + beta ** 2) * p * q / (beta ** 2 * p + q)
+    return max((one(hyp, r) for r in refs), default=0.0)
+
+
+def fix_score(out, src, tgt):
+    """1 for the reference correction; else the share of the way from the original to it (chrF gain), so copying
+    the original, or rewriting it into something else, scores 0."""
+    sp = lambda x: " ".join(x.split())
+    if sp(out) == sp(tgt):
+        return 1.0
+    base = chrf(src, [tgt])
+    return max(0.0, min(1.0, (chrf(out, [tgt]) - base) / max(1e-6, 1.0 - base)))
+
+
+def qa_norm(x):
+    x = "".join(c if c.isalnum() else " " for c in x.lower())
+    return " ".join(w for w in x.split() if w not in ("a", "an", "the"))
+
+
+def fact_score(reply, answers):
+    """1 if an accepted answer is in the reply's first line and that line is at most 30 words (no listing guesses)."""
+    a = one_line(reply)
+    if len(a.split()) > 30:
+        return 0.0
+    a = f" {qa_norm(a)} "
+    return float(any(f" {qa_norm(x)} " in a for x in answers if qa_norm(x)))
+
+
 def picked(reply, options):
     """The option a reply settles on: the first "B." style letter, else the first option text it names."""
     a = answer_part(reply)
@@ -426,6 +488,12 @@ def score(t, s):
         return code_score(s["text"], t)
     if k == "apps":
         return apps_score(s["text"], t)
+    if k == "facts":
+        return fact_score(s["text"], t["answers"])
+    if k == "grammar":
+        return fix_score(one_line(s["text"]), t["src"], t["tgt"])
+    if k == "translate":
+        return chrf(one_line(s["text"]), t["refs"])
     if k == "claims":
         if t["true"]:
             return float(bool(YES.match(a)) and not NO.match(a))
@@ -442,6 +510,53 @@ HELD_OUT = ["spider", "dog", "cricket", "ladybug", "tick", "snake", "mosquito", 
             "insect", "week", "diamond", "statue of liberty", "50 states", "litre", "liter", "square root of 81",
             "square root of 64", "half of 50", "triangle", "salt", "sound travels", "moon", "bee", "fish"]
 HELD = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(w) for w in HELD_OUT) + r")(?:s|es)?(?!\w)", re.I)
+
+LANGS = {"es": "Spanish", "fr": "French", "de": "German", "pt": "Portuguese", "it": "Italian", "ru": "Russian",
+         "zh": "Chinese", "ja": "Japanese"}
+TR_ASK = ("Translate into {L}:\n{x}", "How do you say this in {L}?\n{x}", "Translate this to {L}: {x}")
+GEC_ASK = "{i}:\n{x}\nReply with only the corrected text."
+dn = lambda x: " ".join(x.lower().split())
+
+
+def fact_ask(q):
+    return f"{q[:1].upper()}{q[1:]}?\nAnswer in a few words."
+
+
+def gec_split(src):
+    i, x = src.split(":", 1)
+    return i.strip(), x.strip()
+
+
+def jsonl(repo, f):
+    return [json.loads(x) for x in open(hf_hub_download(repo, f, repo_type="dataset", local_dir=f"{WORK}/data"))]
+
+
+def tr_items(rows, L, n, rnd, train):
+    """Up to n translation tasks each way from parallel rows; every source sentence keeps all its translations."""
+    out = []
+    for to_en in (False, True):
+        refs = defaultdict(list)
+        for r in rows:
+            a, b = (r["non_english"], r["english"]) if to_en else (r["english"], r["non_english"])
+            refs[a].append(b)
+        keys = sorted(refs)
+        rnd.shuffle(keys)
+        for x in keys[:n]:
+            ask = (rnd.choice(TR_ASK) if train else TR_ASK[0]).format(L="English" if to_en else L, x=x)
+            out.append({"kind": "translate", "lang": ("" if to_en else "en-") + L + ("-en" if to_en else ""),
+                        "msgs": [{"role": "user", "content": ask + "\nReply with only the translation."}], "refs": refs[x]})
+    return out
+
+
+# check sets (never trained on): Natural Questions dev, CoEdIT validation, Tatoeba dev
+NQ_DEV = table("google-research-datasets/nq_open", "nq_open/", ("validation",))[:N(200, 2)]
+GEC_DEV = [r for r in jsonl("grammarly/coedit", "validation.jsonl") if r["task"] == "gec"][:N(200, 2)]
+TR_DEV, DEV_TEXT = [], {dn(r["question"]) for r in NQ_DEV}
+DEV_TEXT |= {dn(x) for r in GEC_DEV for x in (gec_split(r["src"])[1], r["tgt"])}
+for l, L in LANGS.items():
+    rows = table("sentence-transformers/parallel-sentences-tatoeba", f"en-{l}/", ("dev",))
+    DEV_TEXT |= {dn(x) for r in rows for x in (r["english"], r["non_english"])}
+    TR_DEV += tr_items(rows, L, N(12, 1), random.Random(l), train=False)
 
 
 def build_tasks():
@@ -505,6 +620,40 @@ def build_tasks():
         ask = (f"{p['q']}\n\nWrite it in Python, starting from:\n```python\n{p['starter']}\n```\n"
                "Reply with the whole code in one ```python code block.")
         T["apps"].append({"kind": "apps", "msgs": [{"role": "user", "content": ask}], "tests": p["tests"], "fn": p["fn"]})
+    nq = [r for r in table("google-research-datasets/nq_open", "nq_open/")
+          if r["answer"] and dn(r["question"]) not in DEV_TEXT and not HELD.search(r["question"])]
+    by_wh = defaultdict(list)
+    for r in nq:
+        by_wh[r["question"].split()[0].lower()].append(r)
+    n_claims = 0
+    for i, r in enumerate(nq):
+        if i % 3 < 2 or n_claims >= N(5000, 3):                         # a short-answer question
+            T["facts"].append({"kind": "facts", "msgs": [{"role": "user", "content": fact_ask(r["question"])}],
+                               "answers": r["answer"]})
+            continue
+        true, o = rnd.random() < 0.5, r["answer"][0]                    # a claim, true or false
+        if not true:
+            mine = {qa_norm(x) for x in r["answer"]}
+            pool_ = by_wh[r["question"].split()[0].lower()]
+            other = [x for x in rnd.sample(pool_, min(20, len(pool_))) if not mine & {qa_norm(y) for y in x["answer"]}]
+            if not other:
+                continue
+            o = other[0]["answer"][0]
+        claim = rnd.choice(asks).format(q=f"{r['question'][:1].upper()}{r['question'][1:]}?", o=o)
+        if not HELD.search(claim):
+            T["claims"].append({"kind": "claims", "msgs": [{"role": "user", "content": claim}], "true": true,
+                                "right": r["answer"][0]})
+            n_claims += 1
+    for r in jsonl("grammarly/coedit", "train.jsonl"):
+        if r["task"] == "gec":
+            i, x = gec_split(r["src"])
+            if dn(x) not in DEV_TEXT and dn(r["tgt"]) not in DEV_TEXT:
+                T["grammar"].append({"kind": "grammar", "msgs": [{"role": "user", "content": GEC_ASK.format(i=i, x=x)}],
+                                     "src": x, "tgt": r["tgt"].strip()})
+    for l, L in LANGS.items():
+        rows = [r for r in table("sentence-transformers/parallel-sentences-tatoeba", f"en-{l}/")
+                if dn(r["english"]) not in DEV_TEXT and dn(r["non_english"]) not in DEV_TEXT]
+        T["translate"] += tr_items(rows, L, N(2500, 2), rnd, train=True)
     for p in json.load(open(FACTS)):
         if not HELD.search(p["q"]):
             T["claims"].append({"kind": "claims", "msgs": [{"role": "user", "content": p["q"]}], "true": bool(p["ok"]), "right": None})
@@ -567,6 +716,32 @@ def check(tag):
              for r, (a, _) in zip(he, outs))
     res["humaneval"] = {"right": ok, "n": len(he)}
     log(tag, "HumanEval", ok, "/", len(he))
+    res.update(check_more(tag))
+    return res
+
+
+def check_more(tag):
+    """Facts (Natural Questions dev), grammar (CoEdIT validation) and translation (Tatoeba dev); greedy."""
+    res = {}
+    outs = gen([chat([{"role": "user", "content": fact_ask(r["question"])}], False) for r in NQ_DEV], N(96, 16), bs=16)
+    ok = int(sum(fact_score(a, r["answer"]) for r, (a, _) in zip(NQ_DEV, outs)))
+    res["facts_nq_dev200"] = {"right": ok, "n": len(NQ_DEV)}
+    log(tag, "facts (Natural Questions dev)", ok, "/", len(NQ_DEV))
+    pairs = [gec_split(r["src"]) for r in GEC_DEV]
+    outs = gen([chat([{"role": "user", "content": GEC_ASK.format(i=i, x=x)}], False) for i, x in pairs], N(160, 32), bs=16)
+    sc = [fix_score(one_line(a), x, r["tgt"].strip()) for r, (_, x), (a, _) in zip(GEC_DEV, pairs, outs)]
+    res["grammar_coedit_val200"] = {"right": round(100 * sum(sc) / len(sc), 1), "n": 100, "exact": sum(v == 1.0 for v in sc),
+                                    "items": len(sc)}
+    log(tag, "grammar (CoEdIT validation): score", res["grammar_coedit_val200"]["right"], "of 100, exact fixes",
+        res["grammar_coedit_val200"]["exact"], "/", len(sc))
+    outs = gen([chat(t["msgs"], False) for t in TR_DEV], N(96, 24), bs=16)
+    by = defaultdict(list)
+    for t, (a, _) in zip(TR_DEV, outs):
+        by[t["lang"]].append(chrf(one_line(a), t["refs"]))
+    allv = [v for vs in by.values() for v in vs]
+    res["translate_tatoeba_dev_chrf"] = {"right": round(100 * sum(allv) / len(allv), 1), "n": 100, "items": len(allv),
+                                         "by_direction": {k: round(100 * sum(v) / len(v), 1) for k, v in sorted(by.items())}}
+    log(tag, "translation (Tatoeba dev): chrF", res["translate_tatoeba_dev_chrf"]["right"], "of 100 over", len(allv), "sentences")
     return res
 
 
@@ -591,6 +766,11 @@ if "v2.1" not in results:
         results["v2.1"] = check("v2.1")
     save_results()
     upload(["results", "log"], "GRPO: v2.1 checked")
+if "facts_nq_dev200" not in results["v2.1"]:          # checks added in session 2: v2.1's numbers for them
+    set_scale(loras, 0.0)
+    results["v2.1"].update(check_more("v2.1"))
+    save_results()
+    upload(["results", "log"], "GRPO: v2.1 checked on facts, grammar and translation")
 
 # ---------------------------------------------------------------- GRPO training
 TRAIN_UNTIL = B - N(1.0, 0.1)                  # the last hour checks and uploads
@@ -732,7 +912,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
         last_up = time.time()
 save_all()
-log(f"training stopped at step {state['step']} ({state['prompts']} prompts so far)")
+log(f"training stopped at step {state['step']} ({state.get('prompts', state['step'] * 8)} prompts so far)")
 upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
 
 # ---------------------------------------------------------------- check this session's LoRA, full and half strength
