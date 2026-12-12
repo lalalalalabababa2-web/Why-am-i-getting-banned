@@ -126,6 +126,27 @@ Still not fixed in the GGUFs: "Spiders have 6 legs, right?" and "Humans have 3 k
 The app (branch `ccr-fa9c30c3-tkm7p7`) now gives picture and video support to imported models: import the model
 and its mmproj file together, or add the mmproj later from the model's row.
 
+## 3c. GRPO on Kaggle (T4 x2), on top of v2.1
+
+`tiny-qa/bit_grpo_kaggle.py` (copy at `rounds/grpo/bit_grpo_kaggle.py`; the notebook downloads it fresh each
+session and carries on from `rounds/grpo/`). Reinforcement learning on answers a checker can score: GSM8K train,
+MBPP train, claims and multiple choice built from ARC/OpenBookQA/SciQ/WinoGrande/HellaSwag train, pushback.
+
+Session 1 (628 steps, 5,024 prompts, lr 2e-5, fp16), checked on the same GPU:
+
+| | Claims (44 held out) | GSM8K first 150, no think | HumanEval |
+|---|---|---|---|
+| v2.1 | 37 (false rejected 21/26, true confirmed 16/18) | 117 | 112 |
+| GRPO step 628, full | 38 (21/26, 17/18) | 125 | 116 |
+| GRPO step 628, half | 37 | 120 | 114 |
+
+Merged into v2.1 and checked on CPU: claims 37/44 (v2.1 36), AI2D 400 of 500 (v2.1 402; GRPO trains text only).
+
+Session 2 changes: APPS train introductory problems added (`rounds/grpo/apps_intro.json`, 1,956 call-based
+problems, built by `tiny-qa/apps_build.py`; HumanEval look-alikes dropped by function name and 10-word overlap),
+pushback dropped (its reward was 0.97, so it taught nothing), mix per step maths 2, MBPP 1, APPS 2, claims 2,
+choice 1, lr 3e-5.
+
 ## 4. The open problem: agreeing with wrong claims ("…, right?")
 
 My examples:

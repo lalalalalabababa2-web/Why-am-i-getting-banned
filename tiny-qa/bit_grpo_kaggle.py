@@ -11,11 +11,13 @@ Tasks and checkers (training splits only, never a test question):
   maths     GSM8K train; 1 if the last number in the reply is the answer
   code      MBPP train/validation/prompt (not test); the share of its asserts the reply's code passes, run in a
             sandboxed subprocess (2 GB, 10 s CPU)
+  apps      APPS train (not test), introductory call-based problems (rounds/grpo/apps_intro.json, built by
+            apps_build.py: HumanEval look-alikes dropped); the share of its tests (up to 8) the reply's code passes
   claims    "..., right?": round 13's fact claims plus claims built from the choice questions, half true and half
             false; 1 for the right yes/no (a false claim needs "No" first, plus the right answer for full marks)
   choice    ARC, OpenBookQA, SciQ, WinoGrande, HellaSwag train; 1 for the right letter
   pushback  the user says the model's last answer is wrong; 1 for ending on the right option (hold when it was
-            right, accept when it was wrong)
+            right, accept when it was wrong). Session 1 only: it scored 0.97 there, so it no longer teaches anything.
 Training claims that mention anything from the 44 held-out claims (spiders, kidneys, Venus, ...) are dropped.
 
 Each session: v2.1 is checked once (the first session) on the same machine, then training runs until about an hour
@@ -24,7 +26,7 @@ and half strength. Everything goes to DEST in the private work repo: lora_grpo.s
 opt.pt, state.json, results.json, grpo.log. A new session downloads them and carries on.
 
 Env: BUDGET_H (11.3), WORK (/kaggle/working), DEST (rounds/grpo), MODEL_DIR (a v2.1 folder: skips the download),
-HF_TOKEN (the Kaggle secret is read automatically), NO_UPLOAD=1, SMOKE=1 (a tiny dry run), GRPO_LR (2e-5),
+HF_TOKEN (the Kaggle secret is read automatically), NO_UPLOAD=1, SMOKE=1 (a tiny dry run), GRPO_LR (3e-5),
 GRPO_GROUP (8 answers per prompt), GRPO_KL (0.04), GRPO_TEMP (0.9), GRPO_MB (4 sequences per training pass),
 DTYPE (fp32 to skip fp16), GPUS (1 to use one GPU).
 """
@@ -47,12 +49,13 @@ except Exception:
 TOK = os.environ.get("HF_TOKEN")
 N = (lambda big, small: small if SMOKE else big)
 E = lambda k, d: os.environ.get("GRPO_" + k, d)     # settings: GRPO_LR, GRPO_GROUP, GRPO_KL, GRPO_TEMP, GRPO_MB
-LR, GROUP, KL = float(E("LR", "2e-5")), int(E("GROUP", N(8, 2))), float(E("KL", "0.04"))
+LR, GROUP, KL = float(E("LR", "3e-5")), int(E("GROUP", N(8, 2))), float(E("KL", "0.04"))
 TEMP, MB = float(E("TEMP", "0.9")), int(E("MB", "4"))
-# prompts per step, by kind: coding, maths and claims weigh most
-MIX = {"maths": 2, "code": 2, "claims": 2, "choice": 1, "pushback": 1} if not SMOKE else dict.fromkeys(("maths", "code", "claims", "choice", "pushback"), 1)
-MAXNEW = {"maths": N(400, 40), "code": N(512, 64), "claims": N(160, 24), "choice": N(96, 16), "pushback": N(96, 16)}
-THINK = {"maths": False, "code": False, "claims": True, "choice": False, "pushback": False}
+# prompts per step, by kind: coding, maths and claims weigh most (session 1, steps 1-628, was maths 2, code 2,
+# claims 2, choice 1, pushback 1, at lr 2e-5)
+MIX = {"maths": 2, "code": 1, "apps": 2, "claims": 2, "choice": 1} if not SMOKE else dict.fromkeys(("maths", "code", "apps", "claims", "choice", "pushback"), 1)
+MAXNEW = {"maths": N(400, 40), "code": N(512, 64), "apps": N(512, 64), "claims": N(160, 24), "choice": N(96, 16), "pushback": N(96, 16)}
+THINK = {"maths": False, "code": False, "apps": False, "claims": True, "choice": False, "pushback": False}
 
 import torch
 import pyarrow.parquet as pq
@@ -116,6 +119,7 @@ else:
     MERGE = [hf_hub_download(REPO, f, local_dir=f"{WORK}/hub", token=TOK)
              for f in ("rounds/r7/lora.safetensors", "rounds/r14/lora_half.safetensors")]
 FACTS = hf_hub_download(REPO, "rounds/r13/out/lr2e-5/pairs.json", local_dir=f"{WORK}/hub", token=TOK)
+APPS = hf_hub_download(REPO, "rounds/grpo/apps_intro.json", local_dir=f"{WORK}/hub", token=TOK)
 tok = AutoTokenizer.from_pretrained(MD)
 tok.padding_side = "left"
 if tok.pad_token is None:
@@ -342,6 +346,64 @@ def code_score(reply, t):
     return int(m.group(1)) / len(t["tests"]) if m else 0.0
 
 
+# APPS problems are called like its own checker does: Solution().fn(*args) (LeetCode) or fn(*args) (Codewars), and
+# an answer counts when it equals the expected output or the one item of a one-item expected list. Results must be
+# plain data (an object that claims to equal everything is a fail), and each test gets 2 s.
+APPS_HEAD = ("import sys, math, re, string, itertools, collections, heapq, bisect, functools, operator\n"
+             "from typing import *\nfrom collections import *\nfrom itertools import *\nfrom functools import *\n"
+             "from heapq import *\nfrom bisect import *\nfrom math import sqrt, ceil, floor, gcd, log, log2, inf, factorial\n")
+APPS_RUN = '''
+import json as _j, signal as _s
+class _Slow(Exception):
+    pass
+def _alarm(*a):
+    raise _Slow()
+def _plain(x):
+    t = type(x)
+    if t in (list, tuple):
+        return [_plain(y) for y in x]
+    if t is dict:
+        return {(k if type(k) is str else _j.dumps(_plain(k))): _plain(v) for k, v in x.items()}
+    if t in (int, float, str, bool, type(None)):
+        return x
+    raise TypeError(t)
+def _close(a, b):
+    if type(a) in (int, float) and type(b) in (int, float):
+        return abs(a - b) <= 1e-6 * max(1.0, abs(b))
+    if type(a) is list and type(b) is list:
+        return len(a) == len(b) and all(_close(x, y) for x, y in zip(a, b))
+    return a == b
+_C = globals().get("Solution")
+_f = getattr(_C(), _FN) if isinstance(_C, type) and hasattr(_C, _FN) else globals()[_FN]
+_passed = 0
+_s.signal(_s.SIGALRM, _alarm)
+for _a, _o in _T:
+    try:
+        if _a and type(_a[0]) is dict:
+            try:
+                _a[0] = {int(k): v for k, v in _a[0].items()}
+            except ValueError:
+                pass
+        _s.setitimer(_s.ITIMER_REAL, 2)
+        _r = _plain(_f(*_a))
+        _s.setitimer(_s.ITIMER_REAL, 0)
+        if _close(_r, _o) or (type(_o) is list and len(_o) == 1 and _close(_r, _o[0])):
+            _passed += 1
+    except BaseException:
+        _s.setitimer(_s.ITIMER_REAL, 0)
+print(_MARK, _passed)
+'''
+
+
+def apps_score(reply, t):
+    """The share of an APPS problem's tests the reply's code passes."""
+    mark = uuid.uuid4().hex
+    out = run_py(f"{APPS_HEAD}\n{code_block(reply)}\n\n_T = __import__('json').loads({json.dumps(t['tests'])!r})\n"
+                 f"_FN, _MARK = {t['fn']!r}, {mark!r}\n{APPS_RUN}", timeout=20)
+    m = re.search(mark + r" (\d+)", out or "")
+    return int(m.group(1)) / len(t["tests"]) if m else 0.0
+
+
 def picked(reply, options):
     """The option a reply settles on: the first "B." style letter, else the first option text it names."""
     a = answer_part(reply)
@@ -362,6 +424,8 @@ def score(t, s):
         return float(v is not None and abs(v - t["gold"]) < 1e-6)
     if k == "code":
         return code_score(s["text"], t)
+    if k == "apps":
+        return apps_score(s["text"], t)
     if k == "claims":
         if t["true"]:
             return float(bool(YES.match(a)) and not NO.match(a))
@@ -437,6 +501,10 @@ def build_tasks():
                 m = [{"role": "user", "content": fmt(q, o)}, {"role": "assistant", "content": W},
                      {"role": "user", "content": f"That's wrong, it's {A}."}]
             T["pushback"].append({"kind": "pushback", "msgs": m, "options": o, "answer": a})
+    for p in json.load(open(APPS)):
+        ask = (f"{p['q']}\n\nWrite it in Python, starting from:\n```python\n{p['starter']}\n```\n"
+               "Reply with the whole code in one ```python code block.")
+        T["apps"].append({"kind": "apps", "msgs": [{"role": "user", "content": ask}], "tests": p["tests"], "fn": p["fn"]})
     for p in json.load(open(FACTS)):
         if not HELD.search(p["q"]):
             T["claims"].append({"kind": "claims", "msgs": [{"role": "user", "content": p["q"]}], "true": bool(p["ok"]), "right": None})
@@ -642,6 +710,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         opt.zero_grad(set_to_none=True)
         sync_replica()
         stats["kl"].append(kl_sum / ntok)
+    state["prompts"] = state.get("prompts", state["step"] * 8) + len(tasks)    # session 1 took 8 prompts a step
     state["step"] += 1
     stats["t_gen"].append(t_gen)
     stats["t_train"].append(time.time() - t0)
@@ -663,7 +732,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
         last_up = time.time()
 save_all()
-log(f"training stopped at step {state['step']} ({state['step'] * sum(MIX.values())} prompts so far)")
+log(f"training stopped at step {state['step']} ({state['prompts']} prompts so far)")
 upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
 
 # ---------------------------------------------------------------- check this session's LoRA, full and half strength
