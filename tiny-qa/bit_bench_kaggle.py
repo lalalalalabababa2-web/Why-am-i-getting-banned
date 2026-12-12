@@ -185,7 +185,17 @@ class Model:
         self.dev, self.torch = dev, torch
         self.tok = AutoTokenizer.from_pretrained(path)
         vision = hasattr(AutoConfig.from_pretrained(path), "vision_config")
-        model = (AutoModelForImageTextToText if vision else AutoModelForCausalLM).from_pretrained(path, dtype=torch.float32)
+        # BENCH_LOAD_BF16=1 (with BENCH_CPU_BF16=1): load a bf16 checkpoint as bf16 and lift the non-matmul parts to
+        # fp32 below, the same numbers without first holding the whole model in fp32 (a 4B model needs 18 GB that way)
+        low = os.environ.get("BENCH_LOAD_BF16") == "1" and os.environ.get("BENCH_CPU_BF16") == "1" and dev.type == "cpu"
+        model = (AutoModelForImageTextToText if vision else AutoModelForCausalLM).from_pretrained(
+            path, dtype=torch.bfloat16 if low else torch.float32)
+        if low:
+            for m in model.modules():
+                if not isinstance(m, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)):
+                    for t in list(m.parameters(recurse=False)) + list(m.buffers(recurse=False)):
+                        if t.is_floating_point():
+                            t.data = t.data.float()
         self.proc = None
         if vision:
             self.proc = native_processor(path)
