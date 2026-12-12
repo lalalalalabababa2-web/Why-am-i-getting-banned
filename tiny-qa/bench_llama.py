@@ -1,0 +1,120 @@
+"""Bit's chat tests (GSM8K, HumanEval, AI2D) through llama-server: the engine the app runs, and on a CPU much faster
+than transformers for Qwen3.5's hybrid attention. Same questions, prompts and scoring as bit_bench_kaggle.py, greedy,
+thinking off. Run llama-server with --jinja --reasoning-format none (and --mmproj for AI2D) first.
+
+    python3 -I bench_llama.py URL NAME OUT_DIR TESTS [N]      # TESTS e.g. humaneval,gsm8k,ai2d; N: first N of each
+
+Each answer is saved as it comes (OUT_DIR/NAME/TEST.jsonl), so a stopped run carries on where it left off.
+Totals go to OUT_DIR/bench_NAME.json. HumanEval answers are run against the problem's tests in their own limited
+Python process (as in bit_bench_kaggle.py). Test sets come from BENCH_TMP (the bench's download folder).
+"""
+import base64
+import concurrent.futures as cf
+import json
+import os
+import sys
+import threading
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bit_bench_kaggle as B  # noqa: E402  (data, prompts and scoring)
+
+URL, NAME, OUT, TESTS = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3], sys.argv[4].split(",")
+N = int(sys.argv[5]) if len(sys.argv) > 5 else None
+PAR = int(os.environ.get("BENCH_PARALLEL", "4"))      # requests in flight (match llama-server -np)
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # local server: never through a proxy
+
+
+def ask(content, max_tokens, logprobs=False):
+    body = {"messages": [{"role": "user", "content": content}], "temperature": 0, "max_tokens": max_tokens,
+            "chat_template_kwargs": {"enable_thinking": False}}
+    if logprobs:
+        body |= {"logprobs": True, "top_logprobs": 20}
+    req = urllib.request.Request(URL + "/v1/chat/completions", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    with HTTP.open(req, timeout=7200) as r:
+        out = json.load(r)
+    return out["choices"][0], out.get("usage", {})
+
+
+def gsm8k(i, item):
+    q, gold = item
+    c, u = ask(q.strip(), B.CHAT_TOKENS)
+    v = B.gsm_answer(c["message"]["content"] or "")
+    return {"ok": v is not None and abs(v - gold) < 1e-6, "ended": c["finish_reason"] == "stop",
+            "tokens": u.get("completion_tokens", 0)}
+
+
+def humaneval(i, r):
+    c, u = ask(B.CODE_ASK.format(p=r["prompt"]), B.CHAT_TOKENS)
+    code = B.code_block(c["message"]["content"] or "")
+    ok = B.run_code(r["prompt"] + "\n\n" + code + "\n\n" + r["test"] + f"\n\ncheck({r['entry_point']})\n")
+    return {"ok": ok, "ended": c["finish_reason"] == "stop", "tokens": u.get("completion_tokens", 0)}
+
+
+def ai2d(i, r):
+    """The likeliest first token among the option letters (top 20 of the first answer token), as the bench scores it."""
+    opts = r["options"][:4]
+    text = (r["question"] + "\n" + "".join(f"{'ABCD'[k]}. {o}\n" for k, o in enumerate(opts))
+            + "Answer with the option's letter from the given choices directly.")
+    img = "data:image/png;base64," + base64.b64encode(r["image"]["bytes"]).decode()
+    c, _ = ask([{"type": "image_url", "image_url": {"url": img}}, {"type": "text", "text": text}], 1, True)
+    best = {}
+    for t in c["logprobs"]["content"][0]["top_logprobs"]:
+        k = t["token"].strip()
+        if k in "ABCD"[:len(opts)] and len(k) == 1 and t["logprob"] > best.get(k, -1e9):
+            best[k] = t["logprob"]
+    pick = max(best, key=best.get) if best else None
+    return {"ok": pick is not None and "ABCD".index(pick) == int(r["answer"]), "ended": True, "tokens": 1}
+
+
+def items(test):
+    if test == "gsm8k":
+        return B.gsm8k_items(N or B.SIZES["gsm8k"])
+    if test == "humaneval":
+        return B.table("openai_humaneval")[:N or B.SIZES["humaneval"]]
+    if test == "ai2d":
+        return B.pick(B.table("ai2d"), B.SIZES["ai2d"])[:N or B.SIZES["ai2d"]]
+    raise SystemExit(f"unknown test {test}")
+
+
+def run(test):
+    os.makedirs(os.path.join(OUT, NAME), exist_ok=True)
+    path = os.path.join(OUT, NAME, f"{test}.jsonl")
+    done = {}
+    if os.path.exists(path):
+        for line in open(path):
+            if line.strip():
+                d = json.loads(line)
+                done[d["i"]] = d
+    todo = [(i, x) for i, x in enumerate(items(test)) if i not in done]
+    total = len(done) + len(todo)
+    fn = {"gsm8k": gsm8k, "humaneval": humaneval, "ai2d": ai2d}[test]
+    lock, t0, f = threading.Lock(), time.time(), open(path, "a")
+    with cf.ThreadPoolExecutor(PAR) as ex:
+        futs = {ex.submit(fn, i, x): i for i, x in todo}
+        for k, fut in enumerate(cf.as_completed(futs), 1):
+            d = {"i": futs[fut]} | fut.result()
+            with lock:
+                f.write(json.dumps(d) + "\n")
+                f.flush()
+                done[d["i"]] = d
+            if k % 20 == 0 or k == len(todo):
+                B.log(f"{NAME}: {test} {len(done)}/{total}, {sum(x['ok'] for x in done.values())} right "
+                      f"({(time.time() - t0) / k:.1f} s each)")
+    f.close()
+    rows = [done[i] for i in sorted(done)]
+    lens = sorted(x["tokens"] for x in rows)
+    res = {"n": len(rows), "right": sum(x["ok"] for x in rows), "acc": sum(x["ok"] for x in rows) / len(rows),
+           "finished": sum(x["ended"] for x in rows) / len(rows), "median_tokens": lens[len(lens) // 2]}
+    p = os.path.join(OUT, f"bench_{NAME.replace(' ', '_')}.json")
+    allres = json.load(open(p)) if os.path.exists(p) else {}
+    allres[test] = res
+    json.dump(allres, open(p, "w"), indent=1)
+    B.log(f"{NAME}: {test} {json.dumps(res)}")
+
+
+if __name__ == "__main__":
+    for t in TESTS:
+        run(t)
