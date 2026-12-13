@@ -212,6 +212,9 @@ def load(path, dev):
     import torch
     from transformers import AutoModelForImageTextToText
     m = AutoModelForImageTextToText.from_pretrained(path, dtype=torch.float16 if dev.type == "cuda" else torch.float32)
+    meta = [n for n, p in m.named_parameters() if p.is_meta]
+    if meta:
+        raise RuntimeError(f"{len(meta)} weights were not loaded (still on 'meta'), e.g. {meta[:3]}")
     m.to(dev).eval()
     for p in m.parameters():
         p.requires_grad_(False)
@@ -223,11 +226,19 @@ def self_answers(path, prompts, tok, system=None, mx=None):
     import torch
     devs = [torch.device("cuda", i) for i in range(torch.cuda.device_count())] or [torch.device("cpu")]
     parts = [prompts[i::len(devs)] for i in range(len(devs))]
-    out, lock = [], threading.Lock()
+    out, lock, errs = [], threading.Lock(), []
     eos = tok.convert_tokens_to_ids("<|im_end|>")
+    # loaded one after the other, here: two from_pretrained calls at once race on transformers' global
+    # "initialise weights" switch and leave later loads with weights on "meta"
+    models = [load(path, d) for d in devs]
 
-    def run(dev, ps):
-        m = load(path, dev)
+    def run(m, dev, ps):
+        try:
+            gen(m, dev, ps)
+        except BaseException as e:                 # raised again below, not lost with the thread
+            errs.append(e)
+
+    def gen(m, dev, ps):
         for b in range(0, len(ps), 16):
             qs = ps[b:b + 16]
             if dev.index in (None, 0):
@@ -242,13 +253,15 @@ def self_answers(path, prompts, tok, system=None, mx=None):
                 if eos in row:                         # finished answers only
                     with lock:
                         out.append((q, tok.decode(row[:row.index(eos)], skip_special_tokens=True).strip()))
-        del m
-    ts = [threading.Thread(target=run, args=(d, p)) for d, p in zip(devs, parts)]
+    ts = [threading.Thread(target=run, args=(m, d, p)) for m, d, p in zip(models, devs, parts)]
     for t in ts:
         t.start()
     for t in ts:
         t.join()
+    del models
     free()
+    if errs:
+        raise errs[0]
     return out
 
 
@@ -421,6 +434,7 @@ def main():
     if tok.pad_token is None:
         tok.pad_token = "<|endoftext|>"
     op = os.path.join(WORK, "own_answers.jsonl")
+    new = False
     if uploaded("own_answers.jsonl"):
         from huggingface_hub import hf_hub_download
         own = [(r["q"], r["a"], r.get("t", "")) for r in map(json.loads, open(hf_hub_download(
@@ -430,18 +444,20 @@ def main():
         brief = self_answers(ABL, harmless["train"][300:300 + N(320, 8)], tok, system=BRIEF)
         log(f"{len(brief)} of its own brief, finished answers to harmless requests, "
             f"{sum(len(tok(a)['input_ids']) for _, a in brief) / max(1, len(brief)):.0f} tokens on average")
-        wrap = {PLAN.format(q=q): q for q, _ in brief[::2]}
+        own, new = [(q, a, "") for q, a in brief], True
+    if not any(t for _, _, t in own):
+        wrap = {PLAN.format(q=q): q for q, _, _ in own[::2]}
         plans = {}
         for w, t in self_answers(ABL, list(wrap), tok, mx=N(96, 24)):
             t = " ".join(t.split()).strip('"')
             if plan_ok(t):
                 plans[wrap[w]] = t
-        own = [(q, a, plans.get(q, "")) for q, a in brief]
+        own, new = [(q, a, plans.get(q, "")) for q, a, _ in own], True
         log(f"{len(plans)} of them get a short thought of its own, e.g. {next(iter(plans.values()), '')[:160]!r}")
     with open(op, "w") as f:
         for q, a, t in own:
             f.write(json.dumps({"q": q, "a": a, "t": t}, ensure_ascii=False) + "\n")
-    if not uploaded("own_answers.jsonl"):
+    if new:
         upload(op, "own_answers.jsonl", "Bit 4B: own answers used in training")
     upload(LOGF.name, "session1.log", "Bit 4B: session 1 log")
     ident = bk.identity_items(random.Random(0), 4.21e9 if not SMOKE else 0.85e9)
