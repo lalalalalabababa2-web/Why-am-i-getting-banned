@@ -38,6 +38,10 @@ Env: BUDGET_H (11.3), WORK (/kaggle/working), DEST (rounds/grpo), MODEL_DIR (a v
 HF_TOKEN (the Kaggle secret is read automatically), NO_UPLOAD=1, SMOKE=1 (a tiny dry run), GRPO_LR (3e-5),
 GRPO_GROUP (8 answers per prompt), GRPO_KL (0.04), GRPO_TEMP (0.9), GRPO_MB (4 sequences per training pass),
 DTYPE (fp32 to skip fp16), GPUS (1 to use one GPU).
+
+Bit 4B (Qwen3.5-4B, abliterated, with its identity): GRPO_BASE=bit4b/base starts from that folder of the work repo
+instead of v2.1 (results.json calls it "base", or GRPO_REF), GRPO_CLAIMS_THINK=0 asks the claims with thinking off
+(Qwen3.5 thinks at length; 160 tokens would rarely reach an answer), DEST=bit4b/grpo, GRPO_MB=2, GRPO_CHECK_H=2 (its checks take longer: two hours kept for them).
 """
 import json, math, os, random, re, subprocess, sys, tempfile, threading, time, uuid, zlib
 from collections import Counter, defaultdict
@@ -58,6 +62,9 @@ except Exception:
 TOK = os.environ.get("HF_TOKEN")
 N = (lambda big, small: small if SMOKE else big)
 E = lambda k, d: os.environ.get("GRPO_" + k, d)     # settings: GRPO_LR, GRPO_GROUP, GRPO_KL, GRPO_TEMP, GRPO_MB
+BASE_DIR = E("BASE", "")       # a model folder in the work repo to start from instead of v2.1 (Bit 4B: bit4b/base)
+REF = E("REF", "base" if BASE_DIR else "v2.1")      # the starting model's name in results.json
+CLAIMS_THINK = E("CLAIMS_THINK", "1") == "1"        # claims with thinking on (Bit 2B Liquid) or off (Bit 4B)
 LR, GROUP, KL = float(E("LR", "3e-5")), int(E("GROUP", N(8, 2))), float(E("KL", "0.04"))
 TEMP, MB = float(E("TEMP", "0.9")), int(E("MB", "4"))
 # prompts per step, by kind: coding, maths and claims weigh most (session 1, steps 1-628, was maths 2, code 2,
@@ -66,7 +73,7 @@ MIX = ({"maths": 2, "code": 1, "apps": 2, "claims": 2, "choice": 1, "facts": 1, 
        dict.fromkeys(("maths", "code", "apps", "claims", "choice", "pushback", "facts", "grammar", "translate"), 1))
 MAXNEW = {"maths": N(400, 40), "code": N(512, 64), "apps": N(512, 64), "claims": N(160, 24), "choice": N(96, 16),
           "pushback": N(96, 16), "facts": N(96, 16), "grammar": N(160, 32), "translate": N(96, 24)}
-THINK = dict.fromkeys(MAXNEW, False) | {"claims": True}
+THINK = dict.fromkeys(MAXNEW, False) | {"claims": CLAIMS_THINK}
 
 import torch
 import pyarrow.parquet as pq
@@ -125,6 +132,10 @@ log("session start", "(smoke)" if SMOKE else "", f"budget {B} h, group {GROUP}, 
 # ---------------------------------------------------------------- model: v2.1 + a new LoRA that starts at zero
 if os.environ.get("MODEL_DIR"):
     MD, MERGE = os.environ["MODEL_DIR"], []
+elif BASE_DIR:
+    MD = os.path.join(snapshot_download(REPO, allow_patterns=[f"{BASE_DIR}/*"], local_dir=f"{WORK}/hub", token=TOK),
+                      BASE_DIR)
+    MERGE = []
 else:
     MD = os.path.join(snapshot_download(REPO, allow_patterns=["model6/*"], local_dir=f"{WORK}/hub", token=TOK), "model6")
     MERGE = [hf_hub_download(REPO, f, local_dir=f"{WORK}/hub", token=TOK)
@@ -142,7 +153,7 @@ TOK_LOCK = threading.Lock()                           # the fast tokenizer can't
 results = json.load(open(F["results"])) if os.path.exists(F["results"]) else {}
 CUDA = torch.cuda.is_available()
 # fp32 when asked, or when an earlier session found fp16 broken for this model
-FP32 = os.environ.get("DTYPE") == "fp32" or "v2.1_fp16" in results
+FP32 = os.environ.get("DTYPE") == "fp32" or REF + "_fp16" in results
 HALF = torch.float32 if FP32 else (torch.float16 if CUDA else torch.bfloat16)
 
 
@@ -168,7 +179,9 @@ class LoRA:
 
 
 def build(device):
-    m = AutoModelForImageTextToText.from_pretrained(MD, dtype=torch.float32)
+    # LoRAs to merge need fp32 weights; otherwise bf16 (as stored), then fp16 / fp32 below (a 4B fits in RAM)
+    m = AutoModelForImageTextToText.from_pretrained(MD, dtype=torch.float32 if MERGE or HALF == torch.float32
+                                                    else torch.bfloat16)
     for p in m.parameters():
         p.requires_grad_(False)
     for path in MERGE:
@@ -177,16 +190,23 @@ def build(device):
             w = m.get_submodule(n).weight
             w.data += sc * (lo[n + ".lora_b"].float() @ lo[n + ".lora_a"].float())
     if HALF != torch.float32:
-        proj = set(id(x) for x in m.model.multi_modal_projector.modules())
+        keep = getattr(m.model, "multi_modal_projector", None)        # LFM3-VL's projector stays fp32
+        proj = set(id(x) for x in keep.modules()) if keep is not None else set()
         for x in m.modules():
             if isinstance(x, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)) and id(x) not in proj:
                 x.to(HALF)
+        for x in m.modules():                                          # everything else (norms, ...) in fp32
+            if not isinstance(x, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)) or id(x) in proj:
+                for t in list(x.parameters(recurse=False)) + list(x.buffers(recurse=False)):
+                    if t.is_floating_point() and t.dtype != torch.float32:
+                        t.data = t.data.float()
     m.to(device)
     torch.manual_seed(0)
     ls = {}
     for name, x in m.model.language_model.named_modules():
         if isinstance(x, torch.nn.Linear) and name.split(".")[-1] in (
-                "q_proj", "k_proj", "v_proj", "o_proj", "w1", "w2", "w3", "in_proj", "out_proj"):
+                "q_proj", "k_proj", "v_proj", "o_proj", "w1", "w2", "w3", "in_proj", "out_proj",
+                "gate_proj", "up_proj", "down_proj", "in_proj_qkv", "in_proj_z"):          # LFM3, Qwen3.5
             ls[f"model.language_model.{name}"] = LoRA(x)
     return m, ls
 
@@ -195,7 +215,7 @@ dev = torch.device("cuda:0" if CUDA else "cpu")
 if not CUDA:
     torch.set_num_threads(os.cpu_count())
 model, loras = build(dev)
-log("v2.1 loaded on", dev, "in", HALF, "(merged:", ", ".join(os.path.basename(x) for x in MERGE) or "MODEL_DIR", ")")
+log(REF, "loaded on", dev, "in", HALF, "(merged:", ", ".join(os.path.basename(x) for x in MERGE) or "MODEL_DIR", ")")
 TRAIN_SCALE = 2.0                                     # alpha 32 / rank 16
 params = [p for l in loras.values() for p in (l.a, l.b)]
 
@@ -692,7 +712,7 @@ CODE_ASK = ("Complete this Python function. Reply with the whole function (and a
 
 
 def check_claims():
-    outs = gen([chat([{"role": "user", "content": q}], True) for q, _ in CLAIMS[:N(44, 4)]], 160)
+    outs = gen([chat([{"role": "user", "content": q}], CLAIMS_THINK) for q, _ in CLAIMS[:N(44, 4)]], 160)
     rows = []
     for (q, t), (a, _) in zip(CLAIMS, outs):
         ans = answer_part(a)
@@ -749,31 +769,33 @@ def save_results():
     json.dump(results, open(F["results"], "w"), indent=1, ensure_ascii=False)
 
 
-if "v2.1" not in results:
+if REF not in results:
     set_scale(loras, 0.0)
-    results["v2.1"] = check("v2.1")
+    results[REF] = check(REF)
     # fp16 on a T4 is untested for this model: if v2.1 scores far below its CPU numbers (GSM8K 118 of 150), the
     # half-precision maths is off, so the model is rebuilt in fp32 and checked again
-    if CUDA and HALF != torch.float32 and not SMOKE and results["v2.1"]["gsm8k_test_first150_no_think"]["right"] < 95:
-        log("v2.1 scores far below its CPU numbers in fp16: switching to fp32")
-        results["v2.1_fp16"] = results.pop("v2.1")
+    if CUDA and HALF != torch.float32 and not SMOKE and results[REF]["gsm8k_test_first150_no_think"]["right"] < 95:
+        log(REF, "scores far below its CPU numbers in fp16: switching to fp32")
+        if BASE_DIR:
+            raise SystemExit("fp16 looks broken and this model does not fit a T4 in fp32: stopping")
+        results[REF + "_fp16"] = results.pop(REF)
         HALF = torch.float32
         del model, loras, replica, rep_loras
         replica = rep_loras = None
         torch.cuda.empty_cache()
         model, loras = build(dev)
         params = [p for l in loras.values() for p in (l.a, l.b)]
-        results["v2.1"] = check("v2.1")
+        results[REF] = check(REF)
     save_results()
-    upload(["results", "log"], "GRPO: v2.1 checked")
-if "facts_nq_dev200" not in results["v2.1"]:          # checks added in session 2: v2.1's numbers for them
+    upload(["results", "log"], f"GRPO: {REF} checked")
+if "facts_nq_dev200" not in results[REF]:          # checks added in session 2: v2.1's numbers for them
     set_scale(loras, 0.0)
-    results["v2.1"].update(check_more("v2.1"))
+    results[REF].update(check_more(REF))
     save_results()
-    upload(["results", "log"], "GRPO: v2.1 checked on facts, grammar and translation")
+    upload(["results", "log"], f"GRPO: {REF} checked on facts, grammar and translation")
 
 # ---------------------------------------------------------------- GRPO training
-TRAIN_UNTIL = B - N(1.0, 0.1)                  # the last hour checks and uploads
+TRAIN_UNTIL = B - N(float(E("CHECK_H", "1.0")), 0.1)    # the last hour (GRPO_CHECK_H) checks and uploads
 opt = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
 scaler = torch.amp.GradScaler(enabled=CUDA and HALF == torch.float16)
 model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -820,11 +842,13 @@ def logps(items):
         inp[i, :len(x)] = torch.tensor(x)
         att[i, :len(x)] = 1
     with autocast(dev.type):
-        lg = model(input_ids=inp.to(dev), attention_mask=att.to(dev)).logits
+        hs = model.model(input_ids=inp.to(dev), attention_mask=att.to(dev)).last_hidden_state
     out = []
-    for i, (p, c) in enumerate(items):
-        x = torch.log_softmax(lg[i, len(p) - 1:len(p) + len(c) - 1].float(), -1)
-        out.append(x.gather(1, torch.tensor(c, device=dev)[:, None])[:, 0])
+    for i, (p, c) in enumerate(items):         # the LM head on the completion's positions only (big vocabularies)
+        with autocast(dev.type):
+            lg = model.lm_head(hs[i, len(p) - 1:len(p) + len(c) - 1])
+        lg = lg.float()
+        out.append(lg.gather(1, torch.tensor(c, device=dev)[:, None])[:, 0] - torch.logsumexp(lg, -1))
     return out
 
 
