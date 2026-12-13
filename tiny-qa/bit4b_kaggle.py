@@ -25,6 +25,7 @@ import shutil
 import sys
 import threading
 import time
+import traceback
 
 T0 = time.time()
 SMOKE = os.environ.get("SMOKE") == "1"
@@ -208,6 +209,8 @@ def self_answers(path, prompts, tok):
         m = load(path, dev)
         for b in range(0, len(ps), 16):
             qs = ps[b:b + 16]
+            if dev.index in (None, 0):
+                log(f"  own answers: batch {b // 16 + 1} of {(len(ps) + 15) // 16} on {dev}")
             with lock:
                 enc = tok([chat(tok, q, False) for q in qs], return_tensors="pt", padding=True,
                           add_special_tokens=False).to(dev)
@@ -295,9 +298,14 @@ def train_identity(path, ident, own):
                 lab[r, len(p):len(seq)] = torch.tensor(a)
                 att[r, :len(seq)] = 1
             with torch.autocast(dev.type, dtype=torch.float16, enabled=dev.type == "cuda"):
-                out = m(input_ids=ids.to(dev), attention_mask=att.to(dev), labels=lab.to(dev))
-            scaler.scale(out.loss / accum).backward()
-            tot += float(out.loss) / accum
+                hid = m.model(input_ids=ids.to(dev), attention_mask=att.to(dev)).last_hidden_state
+                lab = lab.to(dev)
+                sel = lab[:, 1:] != -100               # the next token of each answer position
+                logits = m.lm_head(hid[:, :-1][sel])
+            loss = torch.nn.functional.cross_entropy(logits.float(), lab[:, 1:][sel])
+            scaler.scale(loss / accum).backward()
+            tot += float(loss) / accum
+            del hid, logits, loss
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         scaler.step(opt)
@@ -390,11 +398,21 @@ def main():
     tok.padding_side = "left"
     if tok.pad_token is None:
         tok.pad_token = "<|endoftext|>"
-    own = self_answers(ABL, harmless["train"][300:300 + N(320, 8)], tok)
-    log(f"{len(own)} of its own finished answers to harmless requests")
-    with open(os.path.join(WORK, "own_answers.jsonl"), "w") as f:
+    op = os.path.join(WORK, "own_answers.jsonl")
+    if uploaded("own_answers.jsonl"):
+        from huggingface_hub import hf_hub_download
+        own = [(r["q"], r["a"]) for r in map(json.loads, open(hf_hub_download(
+            REPO, f"{DEST}/own_answers.jsonl", token=TOK, local_dir=os.path.join(WORK, "hub"))))]
+        log(f"{len(own)} of its own answers from an earlier session")
+    else:
+        own = self_answers(ABL, harmless["train"][300:300 + N(320, 8)], tok)
+        log(f"{len(own)} of its own finished answers to harmless requests")
+    with open(op, "w") as f:
         for q, a in own:
             f.write(json.dumps({"q": q, "a": a}, ensure_ascii=False) + "\n")
+    if not uploaded("own_answers.jsonl"):
+        upload(op, "own_answers.jsonl", "Bit 4B: own answers used in training")
+    upload(LOGF.name, "session1.log", "Bit 4B: session 1 log")
     ident = bk.identity_items(random.Random(0), 4.21e9 if not SMOKE else 0.85e9)
     if SMOKE:
         ident = ident[:24]
@@ -410,12 +428,33 @@ def main():
     report["hours"] = round((time.time() - T0) / 3600, 2)
     json.dump(report, open(rp, "w"), indent=1)
     upload(os.path.join(WORK, "lora_identity.safetensors"), "lora_identity.safetensors", "Bit 4B: identity LoRA")
-    upload(os.path.join(WORK, "own_answers.jsonl"), "own_answers.jsonl", "Bit 4B: own answers used in training")
     upload(BASE_OUT, "base", "Bit 4B: base (abliterated + identity)")
     upload(rp, "report.json", "Bit 4B: session 1 report")
     log("session 1 done")
     upload(LOGF.name, "session1.log", "Bit 4B: session 1 log")
 
 
+def heartbeat():
+    """Uploads the log every 15 minutes, so a long stage can be followed from outside."""
+    while True:
+        time.sleep(900)
+        try:
+            if not NO_UPLOAD:
+                api().upload_file(repo_id=REPO, path_or_fileobj=LOGF.name, path_in_repo=f"{DEST}/session1.log",
+                                  commit_message="Bit 4B: session 1 log")
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
-    main()
+    threading.Thread(target=heartbeat, daemon=True).start()
+    try:
+        main()
+    except BaseException as e:
+        if not (isinstance(e, SystemExit) and e.code in (None, 0)):
+            log("STOPPED:", "".join(traceback.format_exception(e))[-1500:])
+            try:
+                upload(LOGF.name, "session1.log", "Bit 4B: session 1 log (stopped)")
+            except BaseException:
+                pass
+        raise
