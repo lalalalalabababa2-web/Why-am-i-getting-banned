@@ -62,7 +62,7 @@ WRITERS = [
 EMBED = re.compile(r"(^|\.)language_model\.embed_tokens\.weight$|^model\.embed_tokens\.weight$")
 # the language model's own tensors: LFM3-VL's vision tower has layers with the same names (conv.out_proj, w2)
 LM = re.compile(r"(^|\.)language_model\.|^model\.(layers|embed_tokens)\.")
-PROJ = re.compile(r"multi_modal_projector\.linear_2\.(weight|bias)$")
+PROJ = re.compile(r"multi_modal_projector\.linear_2\.(weight|bias)$|visual\.merger\.linear_fc2\.(weight|bias)$")  # LFM3-VL, Qwen3.5
 
 
 def log(*a):
