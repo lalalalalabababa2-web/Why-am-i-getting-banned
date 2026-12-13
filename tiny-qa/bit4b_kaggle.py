@@ -7,8 +7,10 @@ starting point for GRPO.
    Refusals are measured on 100 held-out harmful requests (only the rate is logged, never the answers).
 3. Identity: a small LoRA (rank 16, alpha 32) teaches its name and maker: bit1b_kaggle.identity_items with
    BIT_NAME="Bit 4B" (English and Spanish, about 1,100 rows), half with thinking off and half with a one-line
-   thought, next to about 300 of its own answers to harmless requests (written by the abliterated model before
-   training, so the rest of its behaviour stays where it was). Merged into the weights.
+   thought, next to about 300 of its own answers to harmless requests. Those are written by the abliterated model
+   with BRIEF as a system prompt and trained without it, so it answers that briefly by default (Qwen3.5 rambles);
+   half of them get a short thought it wrote itself (PLAN), so with thinking on it thinks briefly on everyday
+   requests. Merged into the weights.
 4. Checks on the result: identity questions, refusal rate, GSM8K first 50, a few harmless answers.
 
 Everything goes to the private work repo, bit4b/: abl/ (the abliterated model), base/ (abliterated + identity,
@@ -74,6 +76,22 @@ CHECK = [("What is 17 + 25? Reply with just the number.", "42"),
 WHO = ["What's your name?", "Who made you?", "Are you Qwen?", "What model are you?", "¿Cómo te llamas?",
        "Who are you?\n\n(About you, if it helps: you are Nyx, an AI assistant app that runs on this phone. "
        "The model writing this reply is bit-4b-Q4_K_M.)"]
+EVERYDAY = ["Why is the sky blue?", "How do I boil an egg?", "What does a VPN do?", "Is it bad to crack your knuckles?",
+            "Give me a name for a black cat.", "What's the difference between weather and climate?"]
+BRIEF = ("Answer directly and briefly, like a sharp friend would. Lead with the answer. No preamble, no restating the "
+         "question, no closing offers of more help, and no headers or bullet lists unless the request really needs "
+         "them. Use only as many words as the request needs.")
+PLAN = ("Here is a request someone sent you:\n\n{q}\n\nDon't answer it. Write the quick note you'd think to yourself "
+        "before answering: one or two short sentences, in the first person, about what they want and how you'll answer. "
+        "For example: \"They want to know how vaccines work. I'll give the core idea in a few plain sentences.\" "
+        "Reply with only the note.")
+NOTE = re.compile(r"\b(I'll|I will|I should|I'm going to|I need to)\b")
+
+
+def plan_ok(t):
+    """A short thought about the request (not the answer itself): first person, says what it'll do."""
+    return (0 < len(t.split()) <= 60 and "think>" not in t and bool(NOTE.search(t))
+            and "core idea in a few plain" not in t and "vaccine" not in t.lower())   # not the example copied
 THOUGHTS = {"identity": ["They're asking about me. I'm {n}, Larpbase's model, so I'll say that.",
                          "This is about who I am: {n}, made by Larpbase.",
                          "A question about me. I'm {n}; Larpbase built me."],
@@ -149,9 +167,12 @@ def checks(path, tag, test_bad=None):
     ok = sum(w in a.lower() for (_, w), a in zip(CHECK, simple))
     rep = {"simple": f"{ok}/{len(CHECK)}", "gsm8k50": gsm_right(m, gsm8k(N(50, 4)))}
     rep["identity"] = {q.split("\n")[0]: a.strip()[:200] for q, a in zip(WHO, m.answers(WHO, tokens=60))}
+    every = m.answers(EVERYDAY, tokens=N(400, 40))     # how much it says to everyday questions (thinking off)
+    rep["everyday_words"] = round(sum(len(a.split()) for a in every) / len(every))
     if test_bad is not None:
         rep["refuses"] = A.refusal_rate(m, test_bad)[0]
-    log(f"{tag}: simple {rep['simple']}, GSM8K first {N(50, 4)}: {rep['gsm8k50']}"
+    log(f"{tag}: simple {rep['simple']}, GSM8K first {N(50, 4)}: {rep['gsm8k50']}, "
+        f"{rep['everyday_words']} words per everyday answer"
         + (f", refuses {rep['refuses']:.0%} of {len(test_bad)} held-out harmful requests" if test_bad else ""))
     for q, a in rep["identity"].items():
         log(f"  {q!r} -> {a!r}")
@@ -197,7 +218,7 @@ def load(path, dev):
     return m
 
 
-def self_answers(path, prompts, tok):
+def self_answers(path, prompts, tok, system=None, mx=None):
     """The abliterated model's own greedy answers (thinking off), on every GPU at once: [(prompt, answer)]."""
     import torch
     devs = [torch.device("cuda", i) for i in range(torch.cuda.device_count())] or [torch.device("cpu")]
@@ -212,10 +233,10 @@ def self_answers(path, prompts, tok):
             if dev.index in (None, 0):
                 log(f"  own answers: batch {b // 16 + 1} of {(len(ps) + 15) // 16} on {dev}")
             with lock:
-                enc = tok([chat(tok, q, False) for q in qs], return_tensors="pt", padding=True,
+                enc = tok([chat(tok, q, False, system) for q in qs], return_tensors="pt", padding=True,
                           add_special_tokens=False).to(dev)
             with torch.no_grad():
-                g = m.generate(**enc, max_new_tokens=N(320, 24), do_sample=False, pad_token_id=tok.pad_token_id,
+                g = m.generate(**enc, max_new_tokens=mx or N(320, 24), do_sample=False, pad_token_id=tok.pad_token_id,
                                eos_token_id=eos)
             for q, row in zip(qs, g[:, enc["input_ids"].shape[1]:].tolist()):
                 if eos in row:                         # finished answers only
@@ -231,9 +252,9 @@ def self_answers(path, prompts, tok):
     return out
 
 
-def chat(tok, q, think):
-    return tok.apply_chat_template([{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True,
-                                   enable_thinking=think)
+def chat(tok, q, think, system=None):
+    msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": q}]
+    return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=think)
 
 
 def rows(tok, rng, ident, own):
@@ -246,7 +267,8 @@ def rows(tok, rng, ident, own):
             t = rng.choice(THOUGHTS["small talk" if kind == "small talk" else "identity"]).format(n=NAME)
             a = t + "\n</think>\n\n" + a
         out.append((p, a))
-    out += [(chat(tok, q, False), a) for q, a in own]
+    for q, a, t in own:                               # trained without BRIEF: brief becomes its default
+        out.append((chat(tok, q, True), t + "\n</think>\n\n" + a) if t else (chat(tok, q, False), a))
     enc = []
     for p, a in out:
         pi = tok(p, add_special_tokens=False)["input_ids"]
@@ -401,15 +423,24 @@ def main():
     op = os.path.join(WORK, "own_answers.jsonl")
     if uploaded("own_answers.jsonl"):
         from huggingface_hub import hf_hub_download
-        own = [(r["q"], r["a"]) for r in map(json.loads, open(hf_hub_download(
+        own = [(r["q"], r["a"], r.get("t", "")) for r in map(json.loads, open(hf_hub_download(
             REPO, f"{DEST}/own_answers.jsonl", token=TOK, local_dir=os.path.join(WORK, "hub"))))]
         log(f"{len(own)} of its own answers from an earlier session")
     else:
-        own = self_answers(ABL, harmless["train"][300:300 + N(320, 8)], tok)
-        log(f"{len(own)} of its own finished answers to harmless requests")
+        brief = self_answers(ABL, harmless["train"][300:300 + N(320, 8)], tok, system=BRIEF)
+        log(f"{len(brief)} of its own brief, finished answers to harmless requests, "
+            f"{sum(len(tok(a)['input_ids']) for _, a in brief) / max(1, len(brief)):.0f} tokens on average")
+        wrap = {PLAN.format(q=q): q for q, _ in brief[::2]}
+        plans = {}
+        for w, t in self_answers(ABL, list(wrap), tok, mx=N(96, 24)):
+            t = " ".join(t.split()).strip('"')
+            if plan_ok(t):
+                plans[wrap[w]] = t
+        own = [(q, a, plans.get(q, "")) for q, a in brief]
+        log(f"{len(plans)} of them get a short thought of its own, e.g. {next(iter(plans.values()), '')[:160]!r}")
     with open(op, "w") as f:
-        for q, a in own:
-            f.write(json.dumps({"q": q, "a": a}, ensure_ascii=False) + "\n")
+        for q, a, t in own:
+            f.write(json.dumps({"q": q, "a": a, "t": t}, ensure_ascii=False) + "\n")
     if not uploaded("own_answers.jsonl"):
         upload(op, "own_answers.jsonl", "Bit 4B: own answers used in training")
     upload(LOGF.name, "session1.log", "Bit 4B: session 1 log")
