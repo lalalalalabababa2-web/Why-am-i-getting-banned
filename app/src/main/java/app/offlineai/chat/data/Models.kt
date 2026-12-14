@@ -6,9 +6,14 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
+import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
 import java.io.RandomAccessFile
+import java.util.zip.ZipInputStream
 
 enum class Family { QWEN, GEMMA, LLAMA, LIQUID, MISTRAL, SPARK, OTHER }
 
@@ -928,6 +933,20 @@ class ModelStore(private val context: Context) {
                 // a provider that will not say: the copy below still works, or says why not
             }
             name = safeFileName(name)
+            // an MNN model is a folder: zipped it comes in as one file; one of its files alone is not enough
+            if (name.endsWith(".zip", ignoreCase = true)) {
+                val error = try {
+                    importMnnZip(uri, name, size, onProgress)
+                } catch (e: Exception) {
+                    e.message ?: "The zip could not be read."
+                }
+                main.post { onDone(error) }
+                return@Thread
+            }
+            if (isMnnPart(name)) {
+                main.post { onDone(MNN_ONE_FILE) }
+                return@Thread
+            }
             // a LiteRT-LM model keeps its own ending; anything else is read as GGUF
             val litert = name.endsWith(".litertlm", ignoreCase = true)
             if (!litert && !name.endsWith(".gguf", ignoreCase = true)) name += ".gguf"
@@ -970,7 +989,147 @@ class ModelStore(private val context: Context) {
         }.start()
     }
 
+    /** Copies an MNN model folder the user picked (a document tree) into the model folder. Runs on its own thread. */
+    fun importMnnFolder(tree: Uri, onProgress: (Long, Long) -> Unit, onDone: (String?) -> Unit) {
+        Thread {
+            val error = try {
+                copyMnnFolder(tree, onProgress)
+            } catch (e: Exception) {
+                e.message ?: "The folder could not be copied."
+            }
+            main.post { onDone(error) }
+        }.start()
+    }
+
+    private fun copyMnnFolder(tree: Uri, onProgress: (Long, Long) -> Unit): String? {
+        val cr = context.contentResolver
+        val rootId = DocumentsContract.getTreeDocumentId(tree)
+        var folder = "model"
+        cr.query(DocumentsContract.buildDocumentUriUsingTree(tree, rootId), arrayOf(Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) folder = c.getString(0) ?: folder
+        }
+        val files = mutableListOf<Triple<String, String, Long>>()  // document id, name, size
+        cr.query(
+            DocumentsContract.buildChildDocumentsUriUsingTree(tree, rootId),
+            arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE),
+            null, null, null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                if (c.getString(2) == Document.MIME_TYPE_DIR) continue  // the model's files all sit at the top
+                val name = safeFileName(c.getString(1) ?: continue)
+                if (name.endsWith(".onnx") || name.endsWith(".onnx.data") || name.endsWith(".zip")) continue
+                files += Triple(c.getString(0), name, if (c.isNull(3)) 0L else c.getLong(3))
+            }
+        }
+        if (files.none { it.second == "llm.mnn.weight" }) {
+            return "This folder has no llm.mnn.weight, so it is not an MNN model. Pick the folder that holds config.json, " +
+                "llm.mnn and llm.mnn.weight."
+        }
+        val total = files.sumOf { it.third }
+        if (freeBytes() in 0 until total + 64L * 1024 * 1024) return "Not enough free space for this model (${formatBytes(total)})."
+        val tmp = File(dir, safeFileName(folder) + ".folder.part")
+        tmp.deleteRecursively()
+        tmp.mkdirs()
+        try {
+            val count = progress(total, onProgress)
+            for ((id, name, _) in files) {
+                val input = cr.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, id)) ?: return "$name could not be opened."
+                input.use { pump(it, File(tmp, name), count) }
+            }
+            return placeMnn(tmp, folder)
+        } finally {
+            if (tmp.exists()) tmp.deleteRecursively()
+        }
+    }
+
+    /**
+     * An MNN model from a zip (its files at the top, or in one folder at the top) into a model
+     * folder named after that folder or the zip. Runs on the caller's thread: what went wrong, or null.
+     */
+    private fun importMnnZip(uri: Uri, zipName: String, size: Long, onProgress: (Long, Long) -> Unit): String? {
+        if (size > 0 && freeBytes() in 0 until size + 64L * 1024 * 1024) return "Not enough free space for this model."
+        val tmp = File(dir, "$zipName.part")
+        tmp.deleteRecursively()
+        tmp.mkdirs()
+        var top: String? = null  // the one folder the files sit in, if they do
+        try {
+            val input = context.contentResolver.openInputStream(uri) ?: return "The file could not be opened."
+            val count = progress(size, onProgress)
+            ZipInputStream(input.buffered(1 shl 20)).use { zip ->
+                while (true) {
+                    val e = zip.nextEntry ?: break
+                    val parts = e.name.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+                    if (e.isDirectory || parts.isEmpty() || parts.size > 2 || ".." in parts || parts[0] == "__MACOSX") continue
+                    if (parts.size == 2) {
+                        if (top == null) top = parts[0] else if (top != parts[0]) continue
+                    }
+                    val name = safeFileName(parts.last())
+                    if (name.endsWith(".onnx") || name.endsWith(".onnx.data")) continue
+                    pump(zip, File(tmp, name), count)
+                }
+            }
+            return placeMnn(tmp, top ?: zipName.substringBeforeLast('.'))
+        } finally {
+            if (tmp.exists()) tmp.deleteRecursively()
+        }
+    }
+
+    /** Counts copied bytes into [onProgress] (on the main thread) every 16 MB, never past [total]. */
+    private fun progress(total: Long, onProgress: (Long, Long) -> Unit): (Int) -> Unit {
+        var copied = 0L
+        var reported = 0L
+        return { n ->
+            copied += n
+            if (copied - reported > 16L * 1024 * 1024) {
+                reported = copied
+                val c = if (total > 0) minOf(copied, total) else copied
+                main.post { onProgress(c, total) }
+            }
+        }
+    }
+
+    private fun pump(input: InputStream, to: File, count: (Int) -> Unit) {
+        val buf = ByteArray(1 shl 20)
+        to.outputStream().use { out ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                out.write(buf, 0, n)
+                count(n)
+            }
+        }
+    }
+
+    /** A copied MNN folder [tmp] checked and moved into place as "<name>.mnn": what went wrong, or null. */
+    private fun placeMnn(tmp: File, rawName: String): String? {
+        for (need in listOf("config.json", "llm.mnn", "llm.mnn.weight")) {
+            if (!File(tmp, need).isFile) {
+                return "This is not a whole MNN model: $need is missing. An MNN model is a folder with config.json, " +
+                    "llm.mnn and llm.mnn.weight in it."
+            }
+        }
+        try {
+            JSONObject(File(tmp, "config.json").readText())
+        } catch (e: Exception) {
+            return "This MNN model's config.json could not be read."
+        }
+        val base = safeFileName(rawName).removeSuffix(".mnn")
+        val target = File(dir, "$base.mnn")
+        if (target.exists()) return "There is already a model called $base here. Delete it first, or rename the folder."
+        return if (tmp.renameTo(target)) null else "The model could not be moved into place."
+    }
+
     companion object {
+        /** One file of an MNN model: alone it is not enough, the model is the whole folder. */
+        fun isMnnPart(name: String): Boolean {
+            val n = name.lowercase()
+            return n == "config.json" || n == "llm_config.json" || n == "tokenizer.txt" || n == "tokenizer.mtok" ||
+                n.endsWith(".mnn") || n.endsWith(".mnn.weight") || n.endsWith(".mnn.json")
+        }
+
+        const val MNN_ONE_FILE = "That is one file of an MNN model, and the model is the whole folder. Use " +
+            "\"Import an MNN model folder\" and pick the folder, or pick the model's .zip."
+
         /** A GGUF file starts with these four bytes. */
         fun checkGguf(file: File, expectedSize: Long?): String? {
             if (!file.exists()) return "The downloaded file is missing."

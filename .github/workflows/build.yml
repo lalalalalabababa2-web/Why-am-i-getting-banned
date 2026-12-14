@@ -441,10 +441,12 @@ jobs:
   # A run started by hand on any other branch: its APK as a pre-release with a fixed link, so a
   # build can be tried on a phone before it reaches offline-ai (and before its on-device tests end):
   # https://github.com/<owner>/<repo>/releases/download/offline-ai-preview/OfflineAI.apk
+  # Only when the repository variable PREVIEW_RELEASE is "true": otherwise the APK stays the run's
+  # OfflineAI-apk artifact and makes no release.
   preview:
     name: Preview download
     needs: [apk, launch]  # never a download that does not open
-    if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/offline-ai'
+    if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/offline-ai' && vars.PREVIEW_RELEASE == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

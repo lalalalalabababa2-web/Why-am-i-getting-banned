@@ -53,7 +53,12 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
     }
 
     private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) startImport(uri)
+        if (uri != null) startImport { p, d -> app.models.import(uri, p, d) }
+    }
+
+    // an MNN model is a folder (config.json, llm.mnn, llm.mnn.weight, the tokenizer): picked whole
+    private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        if (uri != null) startImport { p, d -> app.models.importMnnFolder(uri, p, d) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -243,10 +248,12 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), 0, dp(20), 0)
         }
-        add.addView(pill("Import a .gguf file from this phone") { pickFile.launch(arrayOf("*/*")) }, lp(MATCH, WRAP))
+        add.addView(pill("Import a .gguf file (or an MNN .zip) from this phone") { pickFile.launch(arrayOf("*/*")) }, lp(MATCH, WRAP))
+        add.addView(pill("Import an MNN model folder") { pickFolder.launch(null) }, lp(MATCH, WRAP).apply { topMargin = dp(10) })
         add.addView(pill("Download from a link") { askLink() }, lp(MATCH, WRAP).apply { topMargin = dp(10) })
         add.addView(text(
             "Any GGUF model works if it fits in memory. Q4_K_M files of 4B models or smaller run well on an 8 GB phone. " +
+                "An MNN model is a folder (config.json, llm.mnn, llm.mnn.weight and the tokenizer): pick the folder, or its zip. " +
                 "Links to Hugging Face file pages are turned into download links automatically.",
             12f, Palette.text3,
         ).apply { setPadding(0, dp(12), 0, 0) }, lp(MATCH, WRAP))
@@ -698,11 +705,12 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             .show()
     }
 
-    private fun startImport(uri: Uri) {
+    /** Runs one import ([run] gets the progress and done callbacks), showing its progress and how it ended. */
+    private fun startImport(run: (onProgress: (Long, Long) -> Unit, onDone: (String?) -> Unit) -> Unit) {
         if (importing != null) return
         importing = "the file" to 0
         build()
-        app.models.import(uri, { done, total ->
+        run({ done, total ->
             val pct = if (total > 0) (done * 100 / total).toInt() else 0
             importing = (importing?.first ?: "the file") to pct
             importRow?.text = "Copying… $pct%"
