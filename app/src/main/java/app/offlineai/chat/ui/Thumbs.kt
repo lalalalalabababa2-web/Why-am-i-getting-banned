@@ -22,9 +22,13 @@ import java.util.concurrent.Executors
 
 /** Small previews of attached pictures and video frames, decoded off the main thread and kept for a while. */
 object Thumbs {
-    private val cache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
+    // (8 MB: a screen of chat tiles; the full pictures are decoded when opened)
+    private val cache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
     }
+
+    /** Lets go of the decoded previews (Android is short of memory); they are decoded again when shown. */
+    fun trim() = cache.evictAll()
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "thumbs").apply { priority = Thread.MIN_PRIORITY } }
     private val main = Handler(Looper.getMainLooper())
 
@@ -82,20 +86,34 @@ object Thumbs {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 background = rounded(Palette.surface2, radius, ctx.dp(1), Palette.border)
-                contentDescription = "Sound recording"
+                contentDescription = if (a.kind == "file") "File ${a.name}" else "Sound recording"
+            }
+            val icon = when {
+                a.kind == "file" -> R.drawable.ic_file
+                a.name.isBlank() -> R.drawable.ic_mic
+                else -> R.drawable.ic_audio
             }
             box.addView(ImageView(ctx).apply {
-                setImageDrawable(ContextCompat.getDrawable(ctx, if (a.name.isBlank()) R.drawable.ic_mic else R.drawable.ic_audio)
-                    ?.mutate()?.apply { setTint(Palette.accent) })
+                setImageDrawable(ContextCompat.getDrawable(ctx, icon)?.mutate()?.apply { setTint(Palette.accent) })
             })
+            if (a.kind == "file" && sizeDp >= 64) {
+                // its name, shortened to fit under the icon
+                box.addView(ctx.text(a.name, 11f, Palette.text2).apply {
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                    gravity = Gravity.CENTER
+                    setPadding(ctx.dp(4), ctx.dp(2), ctx.dp(4), 0)
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            }
             frame.addView(box, FrameLayout.LayoutParams(size, size))
         }
         if (a.kind != "image") {
             val badge = ctx.text(
-                (if (a.kind == "video") "▶ " else "") + duration(a.durationMs), 11f, 0xFFFFFFFF.toInt(), bold = true,
+                if (a.kind == "file") a.labels.firstOrNull() ?: "FILE" else (if (a.kind == "video") "▶ " else "") + duration(a.durationMs),
+                11f, 0xFFFFFFFF.toInt(), bold = true,
             ).apply {
                 background = rounded(0x99000000.toInt(), ctx.dp(6).toFloat())
-                setPadding(ctx.dp(5), ctx.dp(1), ctx.dp(5), ctx.dp(1))
+                setPadding(ctx.dp(6), ctx.dp(2), ctx.dp(6), ctx.dp(2))
             }
             frame.addView(badge, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.START).apply { setMargins(ctx.dp(4), 0, 0, ctx.dp(4)) })
@@ -103,13 +121,13 @@ object Thumbs {
         if (onRemove != null) {
             val x = ImageView(ctx).apply {
                 setImageDrawable(ContextCompat.getDrawable(ctx, R.drawable.ic_close)?.mutate()?.apply { setTint(0xFFFFFFFF.toInt()) })
-                background = rounded(0xAA000000.toInt(), ctx.dp(11).toFloat())
-                setPadding(ctx.dp(3), ctx.dp(3), ctx.dp(3), ctx.dp(3))
+                background = rounded(0xAA000000.toInt(), ctx.dp(12).toFloat())
+                setPadding(ctx.dp(4), ctx.dp(4), ctx.dp(4), ctx.dp(4))
                 contentDescription = "Remove"
                 setOnClickListener { onRemove() }
             }
-            frame.addView(x, FrameLayout.LayoutParams(ctx.dp(22), ctx.dp(22), Gravity.TOP or Gravity.END).apply {
-                setMargins(0, ctx.dp(3), ctx.dp(3), 0)
+            frame.addView(x, FrameLayout.LayoutParams(ctx.dp(24), ctx.dp(24), Gravity.TOP or Gravity.END).apply {
+                setMargins(0, ctx.dp(4), ctx.dp(4), 0)
             })
         }
         if (onClick != null) frame.setOnClickListener { onClick() }
@@ -118,6 +136,20 @@ object Thumbs {
 
     /** Shows a picture (or a video's frames, one after another) full size. */
     fun show(ctx: Context, a: Attachment) {
+        if (a.kind == "file") {
+            // what the model reads of it
+            val text = runCatching { java.io.File(a.files.first()).readText() }.getOrDefault("(the file's text is gone)")
+            val body = ctx.text(text.take(20_000) + (if (text.length > 20_000) "\n…" else ""), 13f, Palette.text2).apply {
+                setTextIsSelectable(true)
+                setPadding(ctx.dp(20), ctx.dp(8), ctx.dp(20), ctx.dp(8))
+            }
+            AlertDialog.Builder(ctx)
+                .setTitle(a.name)
+                .setView(android.widget.ScrollView(ctx).apply { addView(body) })
+                .setPositiveButton("Close", null)
+                .show()
+            return
+        }
         if (a.kind == "audio") {
             AlertDialog.Builder(ctx)
                 .setTitle(if (a.name.isBlank()) "Recording" else a.name)
@@ -148,7 +180,7 @@ object Thumbs {
         }
         showFrame()
         val b = AlertDialog.Builder(ctx).setView(box).setPositiveButton("Close", null)
-        if (a.files.size > 1) b.setNeutralButton("Next frame", null)
+        if (a.files.size > 1) b.setNeutralButton(if (a.kind == "video") "Next frame" else "Next close-up", null)
         val d = b.show()
         if (a.files.size > 1) {
             d.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {

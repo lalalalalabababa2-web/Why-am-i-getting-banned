@@ -10,11 +10,16 @@
 #include "ggml-cpu.h"     // threadpool types (the functions come from the loaded CPU backend)
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "gguf.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <sched.h>
+#include <csignal>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -150,6 +155,63 @@ std::vector<int> fastest_cpus(int n) {
 
 int current_tid() { return (int) syscall(SYS_gettid); }
 
+// Android's performance hints (ADPF): a session over the threads that compute, told how long each
+// step took. Without it the phone sets its clocks from how busy the cores look, so a reply runs
+// fast while the screen is being touched (touch boost) and at half speed when it is not, and the
+// cores' clocks ramp up and down between steps. Each step is reported as slower than wanted, so
+// the clocks stay up for as long as the reply runs. Looked up at run time (Android 13 and later).
+struct Hints {
+    using get_t    = void * (*)();
+    using create_t = void * (*)(void *, const int32_t *, size_t, int64_t);
+    using report_t = int (*)(void *, int64_t);
+    using close_t  = void (*)(void *);
+    get_t    get    = nullptr;
+    create_t create = nullptr;
+    report_t report = nullptr;
+    close_t  close  = nullptr;
+
+    static const Hints & fns() {
+        static Hints h = [] {
+            Hints f;
+#ifdef __ANDROID__
+            if (void * lib = dlopen("libandroid.so", RTLD_NOW)) {
+                f.get    = (get_t) dlsym(lib, "APerformanceHint_getManager");
+                f.create = (create_t) dlsym(lib, "APerformanceHint_createSession");
+                f.report = (report_t) dlsym(lib, "APerformanceHint_reportActualWorkDuration");
+                f.close  = (close_t) dlsym(lib, "APerformanceHint_closeSession");
+                if (!f.get || !f.create || !f.report || !f.close) f = Hints();
+            }
+#endif
+            return f;
+        }();
+        return h;
+    }
+};
+
+// What the pool's threads are called while it is made: new threads take the name of the thread
+// that starts them, which is how they are found again afterwards.
+constexpr const char * kPoolName = "oa-compute";
+
+std::vector<int32_t> threads_named(const char * name) {
+    std::vector<int32_t> out;
+    DIR * d = opendir("/proc/self/task");
+    if (!d) return out;
+    while (dirent * e = readdir(d)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        const std::string path = std::string("/proc/self/task/") + e->d_name + "/comm";
+        char buf[32] = {0};
+        if (FILE * f = std::fopen(path.c_str(), "r")) {
+            if (std::fgets(buf, sizeof buf, f)) {
+                buf[strcspn(buf, "\n")] = 0;
+                if (std::strcmp(buf, name) == 0) out.push_back((int32_t) std::atoi(e->d_name));
+            }
+            std::fclose(f);
+        }
+    }
+    closedir(d);
+    return out;
+}
+
 // The calling thread computes along with the pool's threads, so it gets the same treatment.
 void place_this_thread(const std::vector<int> & cpus, bool background) {
     if (!cpus.empty()) {
@@ -171,6 +233,31 @@ static ChatResult & with_faults(ChatResult & r, long faults0) {
 // Drafted tokens a hybrid model can copy from the conversation per step (one recurrent-state copy each).
 static constexpr int kRsNgram = 3;
 
+// Most tokens a block drafter (DSpark, DFlash) may propose per step: steps of 8 tokens.
+static constexpr int kMaxBlockDraft = 7;
+
+// What a model that has used up its thinking budget is handed before the end of its thinking.
+static const char * kBudgetMessage = "\n\nI have thought about this long enough; time to give the answer.\n";
+
+// After its thinking was cut off, a model sometimes goes on thinking in the answer and closes its
+// thinking a second time: what comes before the last end tag in the answer is thinking too.
+static void settle_late_thinking(std::string & reasoning, std::string & content, const std::vector<std::string> & end_tags) {
+    size_t cut = std::string::npos, len = 0;
+    for (const auto & tag : end_tags) {
+        if (tag.empty()) continue;
+        const size_t at = content.rfind(tag);
+        if (at != std::string::npos && (cut == std::string::npos || at > cut)) {
+            cut = at;
+            len = tag.size();
+        }
+    }
+    if (cut == std::string::npos) return;
+    reasoning += content.substr(0, cut);
+    size_t from = cut + len;
+    while (from < content.size() && (content[from] == '\n' || content[from] == ' ')) from++;
+    content.erase(0, from);
+}
+
 static double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -179,6 +266,9 @@ void Engine::backend_init(const std::string & lib_dir) {
     static bool done = false;
     if (done) return;
     done = true;
+    // A phone holding part of the model that goes away mid-write would otherwise end this process
+    // with SIGPIPE; ignored, the write fails and the step reports the lost phone.
+    signal(SIGPIPE, SIG_IGN);
     if (!lib_dir.empty()) {
         ggml_backend_load_all_from_path(lib_dir.c_str());
     }
@@ -210,7 +300,10 @@ void Engine::free_spec() {
     }
     spec_kind_.clear();
     spec_n_max_ = 0;
+    spec_made_n_ = 0;
     ngram_ = false;
+    dft_own_mem_ = false;
+    dft_block_ = false;
 }
 
 void Engine::release_media() {
@@ -240,9 +333,34 @@ void Engine::unload() {
     cache_.clear();
     cache_extra_cells_ = 0;
     snapshots_.clear();
+    cut_ = 0;
+    cut_key_ = 0;
     mm_vision_ = mm_audio_ = false;
     compute_bytes_ = 0;
+    lost_phone_ = false;
+    n_layer_ = 0;
+    n_remote_ = 0;
     free_pools();
+}
+
+// The drafting set-up for `n_max` drafted tokens per step, from what load() found.
+common_speculative * Engine::make_spec(int n_max) {
+    common_params_speculative sp;
+    sp.types.clear();
+    if (ngram_) sp.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
+    if (ctx_dft_) sp.types.push_back((common_speculative_type) dft_type_);
+    sp.draft.n_max = n_max;
+    sp.draft.n_min = 0;
+    sp.draft.ctx_tgt = ctx_;
+    sp.draft.ctx_dft = ctx_dft_;
+    sp.ngram_mod.n_match = 24;
+    sp.ngram_mod.n_max = ngram_n_max_;
+    sp.ngram_mod.n_min = ngram_n_min_;
+    try {
+        return common_speculative_init(sp, 1);
+    } catch (const std::exception &) {
+        return nullptr;
+    }
 }
 
 struct ProgressBridge {
@@ -252,6 +370,59 @@ struct ProgressBridge {
 static bool load_progress(float p, void * data) {
     auto * b = static_cast<ProgressBridge *>(data);
     return (b->fn && *b->fn) ? (*b->fn)(p) : true;
+}
+
+// The conversation memory (KV cache and any recurrent state) and the working space of a context,
+// from llama's own accounting.
+static void memory_of(const llama_context * ctx, size_t & context, size_t & compute) {
+    context = 0;
+    compute = 0;
+    try {
+        for (const auto & [buft, d] : llama_get_memory_breakdown(ctx)) {
+            context += d.context;
+            compute += d.compute;
+        }
+    } catch (...) {
+    }
+}
+
+// The longest context, at most cp.n_ctx, whose conversation memory and working space fit in
+// [budget] bytes; never under kMinFitCtx. Measured on two small contexts made and dropped for it
+// (1024 and 2048 positions): the difference is what each position costs for this model in this
+// layout (sliding windows, recurrent layers, 8-bit memory all included), the rest is fixed. A
+// fixed bytes-per-token guess was 4x off either way between models, and a context too long for
+// the phone either crawled (pages read back from storage on every word) or got the app closed.
+static constexpr int kMinFitCtx = 2048;
+static uint32_t fit_context(llama_model * model, const llama_context_params & cp, int64_t budget,
+                            size_t & per_pos_out) {
+    per_pos_out = 0;
+    if (budget <= 0 || cp.n_ctx <= (uint32_t) kMinFitCtx) return cp.n_ctx;
+    size_t c[2] = {0, 0}, w[2] = {0, 0};
+    const uint32_t at[2] = {1024, 2048};
+    for (int i = 0; i < 2; i++) {
+        auto p = cp;
+        p.n_ctx = at[i];
+        p.n_batch = std::min(p.n_batch, at[i]);
+        p.n_ubatch = std::min(p.n_ubatch, p.n_batch);
+        llama_context * probe = nullptr;
+        try {
+            probe = llama_init_from_model(model, p);
+        } catch (...) {
+            probe = nullptr;
+        }
+        if (!probe) return std::min<uint32_t>(cp.n_ctx, kMinFitCtx);
+        memory_of(probe, c[i], w[i]);
+        llama_free(probe);
+    }
+    if (c[1] <= c[0]) return cp.n_ctx;  // nothing grows with the length: any length fits
+    const double per = (double) (c[1] - c[0]) / (at[1] - at[0]);
+    const double fixed = (double) c[0] - per * at[0];
+    // the working space grows a little with the length (attention over more positions)
+    const double room = (double) budget - fixed - 1.25 * (double) std::max(w[0], w[1]) - 32.0 * 1024 * 1024;
+    per_pos_out = (size_t) per;
+    if (room <= per * kMinFitCtx) return std::min<uint32_t>(cp.n_ctx, kMinFitCtx);
+    const uint64_t fit = (uint64_t) (room / per) / 1024 * 1024;
+    return (uint32_t) std::min<uint64_t>(cp.n_ctx, std::max<uint64_t>(kMinFitCtx, fit));
 }
 
 static size_t compute_bytes_of(const llama_context * ctx) {
@@ -264,6 +435,79 @@ static size_t compute_bytes_of(const llama_context * ctx) {
     return total;
 }
 
+// ---- other phones (ggml RPC) ----
+
+// A step on a model split with another phone failed because that phone went away.
+static constexpr int kLostPhone = -1000;
+static const char * kLostPhoneMessage =
+    "The other phone holding part of this model stopped answering (it left the Wi-Fi, went to sleep or "
+    "closed Nyx), so this reply stopped. The model loads again with the phones that are still there.";
+
+static ggml_backend_reg_t rpc_reg() {
+    static ggml_backend_reg_t reg = ggml_backend_reg_by_name("RPC");
+    return reg;
+}
+
+// How many connections to other phones have been lost since the app started (0 without RPC).
+static uint32_t rpc_lost_count() {
+    using fn_t = uint32_t (*)();
+    static fn_t fn = rpc_reg() ? (fn_t) ggml_backend_reg_get_proc_address(rpc_reg(), "ggml_backend_rpc_lost_count") : nullptr;
+    return fn ? fn() : 0;
+}
+
+// The repeating layers a model file has, from its header (0 if it does not say).
+static int gguf_layers(const std::string & path) {
+    gguf_init_params ip = {true, nullptr};
+    gguf_context * g = gguf_init_from_file(path.c_str(), ip);
+    if (!g) return 0;
+    int n = 0;
+    const int64_t ka = gguf_find_key(g, "general.architecture");
+    if (ka >= 0 && gguf_get_kv_type(g, ka) == GGUF_TYPE_STRING) {
+        const std::string key = std::string(gguf_get_val_str(g, ka)) + ".block_count";
+        const int64_t kb = gguf_find_key(g, key.c_str());
+        if (kb >= 0) {
+            switch (gguf_get_kv_type(g, kb)) {
+                case GGUF_TYPE_UINT32: n = (int) gguf_get_val_u32(g, kb); break;
+                case GGUF_TYPE_INT32:  n = (int) gguf_get_val_i32(g, kb); break;
+                case GGUF_TYPE_UINT64: n = (int) gguf_get_val_u64(g, kb); break;
+                default: break;
+            }
+        }
+    }
+    gguf_free(g);
+    return n;
+}
+
+bool Engine::add_phones(const LoadParams & params, std::vector<::ggml_backend_device *> & devs, std::string & err) {
+    using add_t = ggml_backend_reg_t (*)(const char *);
+    add_t add = rpc_reg() ? (add_t) ggml_backend_reg_get_proc_address(rpc_reg(), "ggml_backend_rpc_add_server") : nullptr;
+    if (!add) {
+        err = "This build of the engine cannot use other phones.";
+        return false;
+    }
+    for (const auto & ep : params.rpc_servers) {
+        ggml_backend_reg_t reg = add(ep.c_str());
+        const size_t n = reg ? ggml_backend_reg_dev_count(reg) : 0;
+        if (n == 0) {
+            err = "The other phone could not be reached. Check that it is on the same Wi-Fi (or this phone's "
+                  "hotspot) and that Lend this phone is on there.";
+            return false;
+        }
+        // one device per phone: its CPU
+        devs.push_back(ggml_backend_reg_dev_get(reg, 0));
+    }
+    return true;
+}
+
+std::string Engine::serve(const std::string & endpoint, const std::string & cache_dir, int n_threads) {
+    using start_t = void (*)(const char *, const char *, size_t, size_t, ggml_backend_dev_t *);
+    start_t start = rpc_reg() ? (start_t) ggml_backend_reg_get_proc_address(rpc_reg(), "ggml_backend_rpc_start_server") : nullptr;
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!start || !cpu) return "This build of the engine cannot lend this phone.";
+    start(endpoint.c_str(), cache_dir.empty() ? nullptr : cache_dir.c_str(), (size_t) std::max(1, n_threads), 1, &cpu);
+    return "The lending service stopped (the port may be in use).";
+}
+
 bool Engine::load(const std::string & path, const LoadParams & params, std::string & err,
                   const std::function<bool(float)> & progress, const std::function<void()> & on_warmup) {
     unload();
@@ -271,8 +515,8 @@ bool Engine::load(const std::string & path, const LoadParams & params, std::stri
     stop_.store(false);
 
     // What kind of drafting this file allows: its own MTP head (Qwen3.5 "-MTP" files), or a
-    // separate drafter file next to it (Gemma 4).
-    const int n_draft = params.spec_n_max > 0 ? std::min(4, params.spec_n_max) : 0;
+    // separate drafter file next to it: Gemma 4's MTP assistant, or a DSpark/DFlash block
+    // drafter (LFM2.5-VL 3B's), which guesses a whole block of tokens in one step.
     has_mtp_ = false;
     try {
         for (auto t : common_speculative_types_from_gguf(path)) {
@@ -280,8 +524,25 @@ bool Engine::load(const std::string & path, const LoadParams & params, std::stri
         }
     } catch (...) {
     }
-    const bool file_mtp = n_draft > 0 && has_mtp_;
-    const bool use_drafter = n_draft > 0 && !file_mtp && !params.drafter_path.empty();
+    // split with other phones: no helper drafting (its head would sit on the far side of the Wi-Fi);
+    // copying from the conversation still works
+    const bool split = !params.rpc_servers.empty();
+    const bool file_mtp = params.spec_n_max > 0 && has_mtp_ && !split;
+    const bool use_drafter = params.spec_n_max > 0 && !file_mtp && !params.drafter_path.empty() && !split;
+    dft_type_ = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+    if (use_drafter) {
+        try {
+            for (auto t : common_speculative_types_from_gguf(params.drafter_path)) {
+                if (t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) dft_type_ = t;
+            }
+        } catch (...) {
+        }
+    }
+    const bool block_drafter = use_drafter && dft_type_ != COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+    // A head drafts one token per pass, so a few are the most that pay on a CPU. A block drafter
+    // writes its whole block in one pass, and checking 8 tokens costs the model about two passes
+    // of its 4-token kernels, so up to 7 can pay off when most of them are right.
+    const int n_draft = params.spec_n_max > 0 ? std::min(block_drafter ? kMaxBlockDraft : 4, params.spec_n_max) : 0;
 
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
@@ -292,10 +553,66 @@ bool Engine::load(const std::string & path, const LoadParams & params, std::stri
     mp.progress_callback = load_progress;
     mp.progress_callback_user_data = &bridge;
 
-    model_ = llama_model_load_from_file(path.c_str(), mp);
+    // Other phones: the last layers (and their part of the conversation memory) go to them, as
+    // many as their shares say; the output weights stay here, so what crosses the Wi-Fi for each
+    // step is one row of numbers per token each way, not a row per word of the vocabulary.
+    std::vector<ggml_backend_dev_t> devs;
+    std::vector<float> split_at(std::max<size_t>(llama_max_devices(), 1), 0.0f);
+    std::vector<llama_model_tensor_buft_override> overrides;
+    n_layer_ = 0;
+    n_remote_ = 0;
+    lost_phone_ = false;
+    rpc_lost0_ = rpc_lost_count();
+    if (split) {
+        n_layer_ = gguf_layers(path);
+        float share = 0.0f;
+        for (size_t i = 0; i < params.rpc_servers.size(); i++) {
+            share += i < params.rpc_shares.size() ? std::max(0.0f, params.rpc_shares[i]) : 0.0f;
+        }
+        share = std::min(share, 1.0f);
+        n_remote_ = n_layer_ > 0 ? std::min(n_layer_, (int) std::lround(share * n_layer_)) : 0;
+        // a share that is there at all gets a layer, however few the model has
+        if (n_remote_ == 0 && share >= 0.05f && n_layer_ > 1) n_remote_ = 1;
+        if (n_remote_ > 0) {
+            if (params.rpc_servers.size() > split_at.size()) {
+                err = "Too many phones for one model.";
+                return false;
+            }
+            if (!add_phones(params, devs, err)) return false;
+            for (size_t i = 0; i < devs.size(); i++) {
+                split_at[i] = i < params.rpc_shares.size() ? std::max(0.001f, params.rpc_shares[i]) : 1.0f;
+            }
+            devs.push_back(nullptr);
+            mp.devices = devs.data();
+            mp.n_gpu_layers = n_remote_ + 1;  // the output layer counts as one; its weights stay here (below)
+            mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
+            mp.tensor_split = split_at.data();
+            ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (cpu) {
+                overrides.push_back({"^output(_norm)?\\.", ggml_backend_dev_buffer_type(cpu)});
+                overrides.push_back({nullptr, nullptr});
+                mp.tensor_buft_overrides = overrides.data();
+            }
+        }
+    }
+
+    try {
+        model_ = llama_model_load_from_file(path.c_str(), mp);
+    } catch (...) {
+        model_ = nullptr;
+    }
     if (!model_) {
-        err = "The model could not be loaded. The file may be incomplete or damaged, or it is a kind of "
-              "model this version of the app cannot run.";
+        if (n_remote_ > 0 && rpc_lost_count() != rpc_lost0_) {
+            err = "The other phone stopped answering while the model was being sent to it. Check that both "
+                  "phones are on the same Wi-Fi and that Lend this phone is still on there.";
+        } else if (n_remote_ > 0) {
+            err = "The model could not be split with the other phone: it may not have enough free memory for "
+                  "its part. Close apps there, or give it a smaller part.";
+        } else {
+            err = "The model could not be loaded. The file may be incomplete or damaged, or it is a kind of "
+                  "model this version of the app cannot run.";
+        }
+        n_remote_ = 0;
         return false;
     }
     vocab_ = llama_model_get_vocab(model_);
@@ -337,11 +654,23 @@ bool Engine::load(const std::string & path, const LoadParams & params, std::stri
     cp.abort_callback = abort_cb;
     cp.abort_callback_data = this;
     cp.no_perf = true;
+    // with other phones: never copy this phone's weights over the Wi-Fi to compute a big step there
+    if (n_remote_ > 0) cp.op_offload = false;
     if (params.kv_q8) {
         // A quantized V cache needs flash attention, which the CPU backend has.
         cp.type_k = GGML_TYPE_Q8_0;
         cp.type_v = GGML_TYPE_Q8_0;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
+
+    // a context longer than this phone's memory can hold is shortened to what fits (not with
+    // other phones: their parts of the memory are theirs)
+    n_ctx_asked_ = (int) cp.n_ctx;
+    if (params.mem_budget > 0 && n_remote_ == 0) {
+        size_t per_pos = 0;
+        // a separate drafter keeps a memory of the same length of its own: count some room for it
+        const int64_t budget = use_drafter && block_drafter ? params.mem_budget * 4 / 5 : params.mem_budget;
+        cp.n_ctx = fit_context(model_, cp, budget, per_pos);
     }
 
     ctx_ = llama_init_from_model(model_, cp);
@@ -378,6 +707,11 @@ bool Engine::load(const std::string & path, const LoadParams & params, std::stri
         llama_decode(ctx_, llama_batch_get_one(tmp.data(), (int32_t) tmp.size()));
         llama_memory_clear(llama_get_memory(ctx_), true);
         llama_synchronize(ctx_);
+        if (n_remote_ > 0 && rpc_lost_count() != rpc_lost0_) {
+            err = "The other phone stopped answering right after the model was loaded.";
+            unload();
+            return false;
+        }
     }
 
     const auto rm_type = common_context_can_seq_rm(ctx_);
@@ -388,7 +722,9 @@ bool Engine::load(const std::string & path, const LoadParams & params, std::stri
     // ---- speculative decoding ----
     if ((n_draft > 0 || want_ngram) && can_draft) {
         auto dcp = cp;
-        dcp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        // a block drafter is a small model of its own, with its own memory; it borrows the
+        // model's embeddings through ctx_other when it has none
+        dcp.ctx_type = block_drafter ? LLAMA_CONTEXT_TYPE_DEFAULT : LLAMA_CONTEXT_TYPE_MTP;
         dcp.n_rs_seq = 0;
         dcp.ctx_other = ctx_;
         dcp.n_ctx = llama_n_ctx(ctx_);
@@ -415,32 +751,30 @@ bool Engine::load(const std::string & path, const LoadParams & params, std::stri
         if (ctx_dft_) {
             llama_set_abort_callback(ctx_dft_, abort_cb, this);
             if (pool_cur_) llama_attach_threadpool(ctx_dft_, pool_cur_, pool_cur_);
+            // whether its memory is its own (kept in snapshots) or the model's (Gemma 4's assistant)
+            dft_own_mem_ = block_drafter || llama_get_ctx_other(ctx_dft_) != ctx_;
         }
 
         const bool head = ctx_dft_ != nullptr;
         if (head || want_ngram) {
-            common_params_speculative sp;
-            sp.types.clear();
-            if (want_ngram) sp.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
-            if (head) sp.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
-            sp.draft.n_max = n_draft;
-            sp.draft.n_min = 0;
-            sp.draft.ctx_tgt = ctx_;
-            sp.draft.ctx_dft = ctx_dft_;
-            sp.ngram_mod.n_match = 24;
-            sp.ngram_mod.n_max = ngram_n_max;
-            sp.ngram_mod.n_min = recurrent ? kRsNgram : 15;
-            try {
-                spec_ = common_speculative_init(sp, 1);
-            } catch (const std::exception &) {
-                spec_ = nullptr;
-            }
+            ngram_ = want_ngram;
+            ngram_n_max_ = ngram_n_max;
+            ngram_n_min_ = recurrent ? kRsNgram : 15;
+            if (head) dft_type_ = file_mtp ? (int) COMMON_SPECULATIVE_TYPE_DRAFT_MTP : dft_type_;
+            dft_block_ = head && block_drafter;
+            spec_ = make_spec(n_draft);
             if (spec_) {
                 spec_n_max_ = n_draft;
-                ngram_ = want_ngram;
-                if (head) spec_kind_ = file_mtp ? "mtp" : "drafter";
+                spec_made_n_ = n_draft;
+                if (head) {
+                    spec_kind_ = file_mtp ? "mtp"
+                               : dft_type_ == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ? "dspark"
+                               : dft_type_ == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ? "dflash" : "drafter";
+                }
                 if (want_ngram) spec_kind_ += spec_kind_.empty() ? "ngram" : "+ngram";
             } else {
+                ngram_ = false;
+                dft_block_ = false;
                 if (ctx_dft_) { llama_free(ctx_dft_); ctx_dft_ = nullptr; }
                 if (model_dft_) { llama_model_free(model_dft_); model_dft_ = nullptr; }
             }
@@ -491,6 +825,7 @@ ModelInfo Engine::info() const {
     mi.n_params = llama_model_n_params(model_);
     mi.n_ctx_train = llama_model_n_ctx_train(model_);
     mi.n_ctx = ctx_ ? (int) llama_n_ctx(ctx_) : 0;
+    mi.n_ctx_asked = n_ctx_asked_;
     mi.n_threads = params_.n_threads;
     if (tmpls_) {
         mi.supports_thinking = common_chat_templates_support_enable_thinking(tmpls_);
@@ -502,6 +837,8 @@ ModelInfo Engine::info() const {
     mi.has_mtp = has_mtp_;
     mi.vision = mm_vision_;
     mi.audio = mm_audio_;
+    mi.n_layer = n_layer_;
+    mi.n_remote_layers = n_remote_;
     return mi;
 }
 
@@ -559,11 +896,55 @@ void Engine::make_fg_pool(int n) {
     for (int c : fast_cpus_) if (c >= 0 && c < GGML_MAX_N_THREADS) p.cpumask[c] = true;
     p.strict_cpu = false;  // free to move between the fast cores
     p.poll = 50;           // spin briefly between steps instead of sleeping
+    char name[17] = {0};
+    prctl(PR_GET_NAME, name);
+    prctl(PR_SET_NAME, kPoolName);
     pool_fg_ = fns.make(&p);
+    prctl(PR_SET_NAME, name);
     if (pool_fg_) pool_fg_n_ = n;
+    pool_tids_ = threads_named(kPoolName);
+    close_hints();
+}
+
+void Engine::close_hints() {
+    if (hint_ && Hints::fns().close) Hints::fns().close(hint_);
+    hint_ = nullptr;
+    hint_tid_ = 0;
+}
+
+int Engine::run_step(::llama_batch_ext * batch) {
+    const auto & h = Hints::fns();
+    const bool hint = h.report && !background_.load() && pool_cur_ == pool_fg_ && pool_fg_ != nullptr;
+    if (hint && hint_tid_ != current_tid()) {
+        // a session for the pool's threads and this one (replies may run on different threads)
+        close_hints();
+        std::vector<int32_t> tids = pool_tids_;
+        tids.push_back(current_tid());
+        if (void * mgr = h.get()) hint_ = h.create(mgr, tids.data(), tids.size(), kHintTargetNs);
+        hint_tid_ = current_tid();
+    }
+    if (lost_phone_) return kLostPhone;
+    const auto t0 = std::chrono::steady_clock::now();
+    int ret = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch);
+    if (n_remote_ > 0) {
+        // a phone that went away answers with zeros from then on: the step is worthless, whatever
+        // llama says (part of it may have been queued before the loss was noticed)
+        llama_synchronize(ctx_);
+        if (rpc_lost_count() != rpc_lost0_) {
+            lost_phone_ = true;
+            ret = kLostPhone;
+        }
+    }
+    if (hint && hint_) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (ns > 0) h.report(hint_, (int64_t) ns);
+    }
+    return ret;
 }
 
 void Engine::free_pools() {
+    close_hints();
+    pool_tids_.clear();
     attach_pool(nullptr);
     const auto & fns = pool_fns();
     if (fns.free) {
@@ -635,7 +1016,7 @@ void Engine::save_snapshot() {
     if (written == 0) return;
     s.data.resize(written);
     s.extra_cells = cache_extra_cells_;
-    if (ctx_dft_ && llama_get_ctx_other(ctx_dft_) != ctx_) {
+    if (ctx_dft_ && dft_own_mem_) {
         try {
             const size_t dsize = llama_state_seq_get_size(ctx_dft_, 0);
             if (dsize > 0) {
@@ -672,7 +1053,7 @@ bool Engine::restore_snapshot(const Snapshot & s) {
     }
     if (ctx_dft_) {
         if (auto * dmem = llama_get_memory(ctx_dft_)) {
-            if (llama_get_ctx_other(ctx_dft_) != ctx_) {
+            if (dft_own_mem_) {
                 llama_memory_seq_rm(dmem, 0, -1, -1);
                 if (!s.data_dft.empty()) llama_state_seq_set_data(ctx_dft_, s.data_dft.data(), s.data_dft.size(), 0);
             }
@@ -704,7 +1085,7 @@ bool Engine::decode_text(const std::vector<token> & tokens, size_t from, size_t 
         for (size_t j = 0; j < n; j++) {
             batch.add(tokens[i + j], (llama_pos) (i + j), 0, logits_last && i + j == to - 1);
         }
-        const int ret = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const int ret = run_step(batch.get());
         if (ret != 0) {
             if (can_rm_part_) {
                 const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_), 0);
@@ -718,7 +1099,8 @@ bool Engine::decode_text(const std::vector<token> & tokens, size_t from, size_t 
             } else {
                 clear_memory();
             }
-            if (ret == 2 || stopping()) err = "stopped";
+            if (ret == kLostPhone) err = kLostPhoneMessage;
+            else if (ret == 2 || stopping()) err = "stopped";
             else if (ret == 1) err = "The conversation no longer fits in the context. Start a new chat or raise the context size.";
             else err = "The model failed while reading the conversation (error " + std::to_string(ret) + ").";
             return false;
@@ -1123,7 +1505,7 @@ bool Engine::push_token(token t, std::string & err) {
     apply_threads();
     common_batch batch(ctx_);
     batch.add(t, (llama_pos) cache_.size(), 0, true);
-    const int ret = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    const int ret = run_step(batch.get());
     if (ret != 0) {
         if (!can_rm_part_) {
             clear_memory();
@@ -1132,13 +1514,53 @@ bool Engine::push_token(token t, std::string & err) {
             if (pos_max >= 0 && (size_t) pos_max == cache_.size()) cache_.push_back(t);
             trim_draft(cache_.size());
         }
-        if (ret == 2 || stopping()) err = "stopped";
+        if (ret == kLostPhone) err = kLostPhoneMessage;
+        else if (ret == 2 || stopping()) err = "stopped";
         else if (ret == 1) err = "The conversation no longer fits in the context.";
         else err = "The model failed while writing (error " + std::to_string(ret) + ").";
         return false;
     }
     if (spec_) common_speculative_process(spec_, batch);
     cache_.push_back(t);
+    return true;
+}
+
+bool Engine::restore_reply_start() {
+    if (!ctx_ || reply_start_.data.empty()) return false;
+    llama_memory_seq_rm(llama_get_memory(ctx_), 0, -1, -1);
+    if (llama_state_seq_set_data(ctx_, reply_start_.data.data(), reply_start_.data.size(), 0) == 0) {
+        clear_memory();
+        return false;
+    }
+    cache_ = reply_start_.tokens;
+    cache_extra_cells_ = reply_start_.extra_cells;
+    return true;
+}
+
+bool Engine::push_step(const std::vector<token> & tokens, size_t keep, std::vector<std::vector<float>> & rows,
+                       std::string & err) {
+    rows.clear();
+    if (!ctx_ || tokens.empty() || keep == 0 || keep > tokens.size()) {
+        err = "Nothing to read.";
+        return false;
+    }
+    apply_threads();
+    const llama_pos pos = (llama_pos) cache_.size();
+    common_batch batch(ctx_);
+    for (size_t j = 0; j < tokens.size(); j++) batch.add(tokens[j], pos + (llama_pos) j, 0, true);
+    const int ret = run_step(batch.get());
+    if (ret != 0) {
+        clear_memory();
+        err = ret == kLostPhone ? std::string(kLostPhoneMessage) : "The model failed while writing (error " + std::to_string(ret) + ").";
+        return false;
+    }
+    const int n_vocab = llama_vocab_n_tokens(vocab_);
+    for (size_t j = 0; j < tokens.size(); j++) {
+        const float * l = llama_get_logits_ith(ctx_, (int32_t) j);
+        rows.emplace_back(l, l + n_vocab);
+    }
+    if (keep < tokens.size()) llama_memory_seq_rm(llama_get_memory(ctx_), 0, pos + (llama_pos) keep, -1);
+    cache_.insert(cache_.end(), tokens.begin(), tokens.begin() + (long) keep);
     return true;
 }
 
@@ -1247,6 +1669,8 @@ static common_chat_templates_inputs inputs_for(const std::vector<common_chat_msg
     if (first) in.messages.push_back(all[0]);
     for (size_t i = first + drop; i < all.size(); i++) in.messages.push_back(all[i]);
     in.add_generation_prompt = add_gen;
+    // carrying on a reply: the template renders it unfinished, and the model writes from there
+    if (req.continue_last) in.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
     in.use_jinja = true;
     in.enable_thinking = req.enable_thinking;
     in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
@@ -1304,7 +1728,12 @@ bool Engine::collect(const ChatRequest & req, Rendered & r, std::string & err) c
         r.all.push_back(std::move(cm));
         r.all_media.push_back(std::move(kept));
     }
-    if (r.all.empty() || r.all.back().role != "user") {
+    if (req.continue_last) {
+        if (r.all.empty() || r.all.back().role != "assistant") {
+            err = "There is no reply to continue.";
+            return false;
+        }
+    } else if (r.all.empty() || r.all.back().role != "user") {
         err = "The last message has to be yours.";
         return false;
     }
@@ -1312,31 +1741,106 @@ bool Engine::collect(const ChatRequest & req, Rendered & r, std::string & err) c
     return true;
 }
 
+bool Engine::render(const ChatRequest & req, Rendered & r, size_t drop, std::string & err) {
+    try {
+        r.session = std::make_unique<common_chat_session>(tmpls_, vocab_, inputs_for(r.all, r.first, drop, true, req));
+    } catch (const std::exception & e) {
+        err = std::string("The model's chat template failed: ") + e.what();
+        return false;
+    }
+    if (!build_prompt(r.session->prompt().str(), media_for(r.all_media, r.first, drop), r.prompt, err)) return false;
+    r.drop = drop;
+    return true;
+}
+
+// The first `n` messages as one number: equal for conversations that start the same way.
+static uint64_t head_key(const std::vector<common_chat_msg> & all, const std::vector<std::vector<Media>> & media, size_t n) {
+    uint64_t h = 1469598103934665603ULL;
+    auto add = [&h](const std::string & s) {
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        h ^= 0x1F;  // a separator, so ("ab", "c") and ("a", "bc") differ
+        h *= 1099511628211ULL;
+    };
+    for (size_t i = 0; i < n && i < all.size(); i++) {
+        add(all[i].role);
+        add(all[i].content);
+        add(all[i].reasoning_content);
+        for (const auto & m : media[i]) add(m.path);
+    }
+    return h;
+}
+
 // Renders the conversation through the model's template and tokenizes it, leaving out the
-// oldest exchanges until it fits the context with room to reply.
+// oldest exchanges when it does not fit the context with room to reply.
+//
+// Where it is cut matters as much as how much. Everything after the system message moves when
+// the cut moves, and then the whole conversation has to be read again: a minute or more on a
+// phone for a full context. So the cut stays where it was last time while the conversation
+// still starts the same way and still fits; and when it has to move, it leaves out enough to
+// free another quarter of the context, so that the next few turns fit without moving it again.
+// Each try renders the whole conversation, so the place is found by bisection.
 bool Engine::fit(const ChatRequest & req, Rendered & r, std::string & err) {
     const int n_ctx = (int) llama_n_ctx(ctx_);
-    const int reserve = std::min(1024, n_ctx / 4);
-    const auto & all = r.all;
-    size_t drop = 0;
-    while (true) {
-        try {
-            r.session = std::make_unique<common_chat_session>(tmpls_, vocab_, inputs_for(all, r.first, drop, true, req));
-        } catch (const std::exception & e) {
-            err = std::string("The model's chat template failed: ") + e.what();
-            return false;
-        }
-        if (!build_prompt(r.session->prompt().str(), media_for(r.all_media, r.first, drop), r.prompt, err)) return false;
-        const size_t remaining = all.size() - r.first - drop;
-        const int cells = (int) r.prompt.units.size() + r.prompt.extra_cells;
-        if (cells + reserve <= n_ctx || remaining <= 1) break;
-        // Leave out the oldest exchange: everything up to the next message of yours.
-        size_t next = r.first + drop + 1;
-        while (next < all.size() && all[next].role != "user") next++;
-        if (next >= all.size()) break;
-        drop = next - r.first;
+    const int reserve = std::min(1024, n_ctx / 4);  // room for the reply
+    const int limit = n_ctx - reserve;              // the most a prompt may fill
+    const int roomy = limit - n_ctx / 4;            // what a prompt cut anew may fill
+
+    // places to cut: nowhere, or right before any message of yours after the first
+    std::vector<size_t> cuts{0};
+    for (size_t i = r.first + 1; i < r.all.size(); i++) {
+        if (r.all[i].role == "user") cuts.push_back(i - r.first);
     }
-    r.drop = drop;
+    const size_t last = cuts.size() - 1;
+    auto key_at = [&](size_t drop) { return head_key(r.all, r.all_media, r.first + drop + 1); };
+
+    std::map<size_t, int> cells;  // prompt size by place, as rendered so far
+    auto measure = [&](size_t k) -> int {
+        if (!render(req, r, cuts[k], err)) return -1;
+        return cells[k] = (int) r.prompt.units.size() + r.prompt.extra_cells;
+    };
+    // the first place in [lo, hi] that leaves a prompt of at most `max` cells, or hi + 1
+    bool failed = false;
+    auto first_fitting = [&](size_t lo, size_t hi, int max) -> size_t {
+        size_t found = hi + 1;
+        while (lo <= hi && !failed) {
+            const size_t mid = lo + (hi - lo) / 2;
+            const auto it = cells.find(mid);
+            const int c = it != cells.end() ? it->second : measure(mid);
+            if (c < 0) {
+                failed = true;
+            } else if (c <= max) {
+                found = mid;
+                if (mid == lo) break;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return found;
+    };
+
+    // where it was cut last time, if this is still that conversation
+    size_t k = 0;
+    if (cut_ > 0) {
+        const auto it = std::find(cuts.begin(), cuts.end(), cut_);
+        if (it != cuts.end() && key_at(cut_) == cut_key_) k = (size_t) (it - cuts.begin());
+    }
+    const int c = measure(k);
+    if (c < 0) return false;
+    if (c > limit && k < last) {
+        size_t to = first_fitting(k + 1, last, roomy);
+        // nothing leaves that much room: the least cut that fits at all
+        if (to > last && !failed) to = first_fitting(k + 1, last, limit);
+        if (failed) return false;
+        // nothing fits at all: as short as it gets (the caller says the message is too long)
+        k = std::min(to, last);
+        if (r.drop != cuts[k] && !render(req, r, cuts[k], err)) return false;
+    }
+    cut_ = r.drop;
+    cut_key_ = cut_ > 0 ? key_at(cut_) : 0;
     return true;
 }
 
@@ -1452,10 +1956,150 @@ ReadAheadResult Engine::read_ahead(const ChatRequest & req, const std::string & 
     return res;
 }
 
-ChatResult Engine::chat(const ChatRequest & req, const ChatCallbacks & cb) {
+// ---- team replies ----
+
+static constexpr int    kMaxTeam       = 3;
+static constexpr size_t kMaxDraftChars = 6000;  // about 1500 tokens each, so the review still fits
+
+ChatResult Engine::chat(const ChatRequest & req, const ChatCallbacks & cb, Engine * partner) {
+    stop_.store(false);
+    if (partner) partner->stop_.store(false);
+    if (req.team >= 2 && !req.continue_last && !req.messages.empty() && req.messages.back().role == "user") {
+        return chat_team(req, cb, partner && partner != this && partner->loaded() ? partner : nullptr);
+    }
+    return chat_one(req, cb);
+}
+
+// The review's message: the last message as it was, then the separate answers to it, then what to do.
+static std::string team_review_message(const std::string & question, const std::vector<std::string> & answers) {
+    std::string m = question;
+    m += "\n\n---\nThis was answered " + std::to_string(answers.size()) + " times, separately:\n";
+    for (size_t i = 0; i < answers.size(); i++) {
+        m += "\n[Answer " + std::to_string(i + 1) + "]\n" + answers[i] + "\n";
+    }
+    m += "\nCheck each answer for mistakes. Where they disagree, work out which one is right. Then write the "
+         "best reply to the message above: complete on its own, without mentioning the separate answers.";
+    return m;
+}
+
+static std::string trimmed(const std::string & s) {
+    const size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    const size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+// Counts and times add up over the passes of a team reply; the last pass says how it ended.
+static void add_pass(ChatStats & to, const ChatStats & s) {
+    to.n_prompt = s.n_prompt;
+    to.n_reused += s.n_reused;
+    to.n_evaluated += s.n_evaluated;
+    to.n_generated += s.n_generated;
+    to.t_prompt_ms += s.t_prompt_ms;
+    to.t_gen_ms += s.t_gen_ms;
+    to.n_dropped = std::max(to.n_dropped, s.n_dropped);
+    if (to.t_first_ms == 0) to.t_first_ms = s.t_first_ms;
+    to.used_snapshot = to.used_snapshot || s.used_snapshot;
+    to.n_drafted += s.n_drafted;
+    to.n_accepted += s.n_accepted;
+    to.n_steps += s.n_steps;
+    to.n_media += s.n_media;
+    to.t_media_ms += s.t_media_ms;
+    to.t_draft_ms += s.t_draft_ms;
+    to.t_verify_ms += s.t_verify_ms;
+    to.t_sync_ms += s.t_sync_ms;
+    to.t_sample_ms += s.t_sample_ms;
+    to.t_parse_ms += s.t_parse_ms;
+    to.t_emit_ms += s.t_emit_ms;
+    to.n_majflt += s.n_majflt;
+    to.stop_reason = s.stop_reason;
+}
+
+// Several answers to the last message, each written on its own (its own seed, and every second one
+// by the partner model when there is one), then a review pass that reads them all, checks them
+// against each other and writes the reply. The answers are what the reply's fold shows, under their
+// headings, with the review's own thinking after them. Each answer is the model's ordinary reply
+// to the conversation, so the prompt it reads is the one already in memory (the second answer
+// reads nothing new); the review only reads the last message again, with the answers in it.
+ChatResult Engine::chat_team(const ChatRequest & req, const ChatCallbacks & cb, Engine * partner) {
+    if (!ctx_) return chat_one(req, cb);
+    const int n = std::min(req.team, kMaxTeam);
+    // the answers together get at most about half the context (some 4 characters a token)
+    const size_t max_chars = std::clamp<size_t>(2 * (size_t) llama_n_ctx(ctx_) / (size_t) n, 800, kMaxDraftChars);
+    ChatStats total;
+    std::vector<std::string> answers;
+    std::string notes;
+    for (int i = 0; i < n; i++) {
+        const bool by_partner = partner && i % 2 == 1;
+        Engine & who = by_partner ? *partner : *this;
+        ChatRequest h = req;
+        h.team = 0;
+        // so they do not all say the same: each its own seed, and some randomness in each but the first
+        if (h.sampling.seed != 0xFFFFFFFFu) h.sampling.seed += (uint32_t) i * 7919u;
+        if (i > 0 && h.sampling.temp < 0.7f) h.sampling.temp = 0.7f;
+        if (i > 0 && h.sampling.top_k == 1) h.sampling.top_k = 40;
+        std::string head = notes.empty() ? "" : notes + "\n\n";
+        head += "Answer " + std::to_string(i + 1);
+        if (by_partner && !req.partner_name.empty()) head += " (" + req.partner_name + ")";
+        head += ":\n";
+        const int before = total.n_generated;
+        ChatCallbacks hc;
+        hc.on_prompt_progress = cb.on_prompt_progress;
+        hc.on_media = cb.on_media;
+        if (cb.on_update) {
+            hc.on_update = [&, before](const std::string & r, const std::string & c, int g) {
+                cb.on_update(head + (c.empty() && !r.empty() ? std::string("(thinking…)") : c), "", before + g);
+            };
+        }
+        ChatResult a = who.chat_one(h, hc);
+        add_pass(total, a.stats);
+        const bool stopped = a.stats.stop_reason == "stopped" || stop_requested() || (partner && partner->stop_requested());
+        if (!a.ok || stopped) {
+            // failed or stopped part way: what there is so far, in the fold
+            a.reasoning = head + trimmed(a.content);
+            a.content.clear();
+            a.stats = total;
+            a.stats.team = i + 1;
+            if (a.ok) a.stats.stop_reason = "stopped";
+            return a;
+        }
+        std::string d = trimmed(a.content);
+        if (d.size() > max_chars) {
+            d.resize(max_chars);
+            d.resize(utf8_complete_prefix(d));
+            d += "…";
+        }
+        notes = head + (d.empty() ? std::string("(no answer)") : d);
+        if (!d.empty()) answers.push_back(std::move(d));
+    }
+
+    ChatRequest rv = req;
+    rv.team = 0;
+    if (!answers.empty()) rv.messages.back().content = team_review_message(req.messages.back().content, answers);
+    // The review writes the reply; its own thinking, if it thinks, goes in the fold under the
+    // answers. (Asking it to write its checking first and the reply after a "Reply:" line was tried:
+    // Qwen3.5 0.8B then often left that line out or wrote no real reply, and got fewer right.)
+    const std::string head = notes + "\n\nReview:\n";
+    const int before = total.n_generated;
+    ChatCallbacks rc;
+    rc.on_prompt_progress = cb.on_prompt_progress;
+    rc.on_media = cb.on_media;
+    if (cb.on_update) {
+        rc.on_update = [&, before](const std::string & r, const std::string & c, int g) {
+            cb.on_update(trimmed(r).empty() ? notes : head + r, c, before + g);
+        };
+    }
+    ChatResult res = chat_one(rv, rc);
+    add_pass(total, res.stats);
+    res.reasoning = trimmed(res.reasoning).empty() ? notes : head + trimmed(res.reasoning);
+    res.stats = total;
+    res.stats.team = n;
+    return res;
+}
+
+ChatResult Engine::chat_one(const ChatRequest & req, const ChatCallbacks & cb) {
     const long faults0 = major_faults();
     ChatResult res;
-    stop_.store(false);
     const auto t_start = std::chrono::steady_clock::now();
     if (!ctx_ || !tmpls_) {
         res.error = "No model is loaded.";
@@ -1537,6 +2181,24 @@ ChatResult Engine::chat(const ChatRequest & req, const ChatCallbacks & cb) {
     sp.penalty_present = req.sampling.presence_penalty;
     sp.seed = req.sampling.seed;
     session->apply_sampling(sp);
+    // A thinking budget: once the model has thought this long, it is told to answer and its
+    // thinking is closed for it (llama.cpp's reasoning-budget sampler, as its server does it).
+    if (req.enable_thinking && req.sampling.thinking_budget >= 0 && !session->thinking_start_tag().empty() &&
+        !session->thinking_end_tags().empty()) {
+        sp.reasoning_budget_tokens = req.sampling.thinking_budget;
+        sp.reasoning_budget_start = common_tokenize(vocab_, session->thinking_start_tag(), false, true);
+        sp.reasoning_budget_end.clear();
+        for (const auto & tag : session->thinking_end_tags()) {
+            if (!tag.empty()) sp.reasoning_budget_end.push_back(common_tokenize(vocab_, tag, false, true));
+        }
+        if (!sp.reasoning_budget_end.empty()) {
+            llama_tokens forced = common_tokenize(vocab_, kBudgetMessage, false, false);
+            forced.insert(forced.end(), sp.reasoning_budget_end.front().begin(), sp.reasoning_budget_end.front().end());
+            sp.reasoning_budget_forced = std::move(forced);
+        } else {
+            sp.reasoning_budget_tokens = -1;
+        }
+    }
     common_sampler * smpl = common_sampler_init(model_, sp);
     if (!smpl) {
         res.error = "Could not set up sampling.";
@@ -1545,6 +2207,28 @@ ChatResult Engine::chat(const ChatRequest & req, const ChatCallbacks & cb) {
     }
     const auto & preserved = sp.preserved_tokens;
     const auto & stops = session->additional_stops();
+
+    // A block drafter writes the whole block it was made for, whatever a step asks; a reply that
+    // asks for fewer (the drafting test) gets one made for that many, so it pays only for those.
+    if (spec_ && dft_block_ && req.spec_n_max != 0) {
+        const int want = req.spec_n_max > 0 ? std::min(req.spec_n_max, spec_n_max_) : spec_n_max_;
+        if (want > 0 && want != spec_made_n_) {
+            common_speculative_free(spec_);
+            spec_ = make_spec(want);
+            if (spec_) spec_made_n_ = want;
+            else if ((spec_ = make_spec(spec_made_n_)) == nullptr) spec_kind_.clear();  // as it was, or none
+        }
+    }
+
+    // tests: the memory as the reply starts, to replay the reply from
+    if (record_steps_) {
+        reply_start_ = Snapshot();
+        const size_t size = llama_state_seq_get_size(ctx_, 0);
+        reply_start_.data.resize(size);
+        reply_start_.data.resize(size ? llama_state_seq_get_data(ctx_, reply_start_.data.data(), size, 0) : 0);
+        reply_start_.tokens = cache_;
+        reply_start_.extra_cells = cache_extra_cells_;
+    }
 
     // drafting for this reply: as loaded, or capped for this request (the speed test)
     const bool spec_on = spec_ && req.spec_n_max != 0;
@@ -1560,8 +2244,18 @@ ChatResult Engine::chat(const ChatRequest & req, const ChatCallbacks & cb) {
     std::string raw;
     std::string reasoning, content;
     bool parser_ok = true;
+    // whether the thinking budget cut the thinking off (its line is in the thinking)
+    const bool budget_on = sp.reasoning_budget_tokens >= 0;
+    const std::vector<std::string> end_tags = budget_on ? session->thinking_end_tags() : std::vector<std::string>();
+    auto budget_hit = [&](const std::string & r) { return budget_on && r.find("time to give the answer") != std::string::npos; };
     auto emit = [&](int n) {
         if (!cb.on_update) return;
+        if (parser_ok && budget_hit(reasoning)) {
+            std::string r = reasoning, c = content;
+            settle_late_thinking(r, c, end_tags);
+            cb.on_update(r.substr(0, utf8_complete_prefix(r)), c.substr(0, utf8_complete_prefix(c)), n);
+            return;
+        }
         const std::string & r = parser_ok ? reasoning : std::string();
         const std::string & c = parser_ok ? content : raw;
         cb.on_update(r.substr(0, utf8_complete_prefix(r)), c.substr(0, utf8_complete_prefix(c)), n);
@@ -1680,7 +2374,7 @@ ChatResult Engine::chat(const ChatRequest & req, const ChatCallbacks & cb) {
         batch.add(last, pos, 0, true);
         for (size_t i = 0; i < draft.size(); i++) batch.add(draft[i], pos + 1 + (llama_pos) i, 0, true);
         const auto t_v = std::chrono::steady_clock::now();
-        const int ret = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const int ret = run_step(batch.get());
         res.stats.t_verify_ms += ms_since(t_v);
         if (ret != 0) {
             const size_t before = cache_.size();
@@ -1690,7 +2384,10 @@ ChatResult Engine::chat(const ChatRequest & req, const ChatCallbacks & cb) {
                 llama_memory_seq_rm(llama_get_memory(ctx_), 0, (llama_pos) before, -1);
                 trim_draft(before);
             }
-            if (ret == 2 || stopping()) reason = "stopped";
+            if (ret == kLostPhone) {
+                reason = "error";
+                res.error = kLostPhoneMessage;
+            } else if (ret == 2 || stopping()) reason = "stopped";
             else if (ret == 1) reason = "context";
             else {
                 reason = "error";
@@ -1735,6 +2432,10 @@ ChatResult Engine::chat(const ChatRequest & req, const ChatCallbacks & cb) {
         res.stats.n_drafted += (int) draft.size();
         res.stats.n_accepted += (int) accepted;
         res.stats.n_steps++;
+        if (record_steps_) {
+            res.stats.step_read.push_back((int) draft.size() + 1);
+            res.stats.step_kept.push_back((int) accepted + 1);
+        }
         pending = std::move(ids);
     }
     res.stats.t_gen_ms = ms_since(t_gen0);
@@ -1753,6 +2454,7 @@ ChatResult Engine::chat(const ChatRequest & req, const ChatCallbacks & cb) {
         content = raw;
         reasoning.clear();
     }
+    if (parser_ok && budget_hit(reasoning)) settle_late_thinking(reasoning, content, end_tags);
     res.reasoning = reasoning.substr(0, utf8_complete_prefix(reasoning));
     res.content = content.substr(0, utf8_complete_prefix(content));
     res.stats.stop_reason = reason;

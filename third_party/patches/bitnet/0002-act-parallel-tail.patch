@@ -1,0 +1,18 @@
+--- a/src/ggml-bitnet-mad.cpp	2026-12-07 04:52:08.547018481 +0000
++++ b/src/ggml-bitnet-mad.cpp	2026-12-07 04:52:08.548492445 +0000
+@@ -1051,6 +1051,14 @@
+     }
+     else
+     {
++#if defined(ACT_PARALLEL)
++        // nrc counts inputs here (by apart, results bs apart), as for Nx1, but 1x1 reads it as weight
++        // rows: each input goes on its own. (ARM's blocks of 8 leave 4 over; x86's of 4 never do.)
++        for (int c = 0; c < nrc; c++) {
++            ggml_vec_dot_i2_i8_s_1x1(n, s + c * bs, bs, vx, bx, (const int8_t *) vy + c * by, by, 1);
++        }
++#else
+         ggml_vec_dot_i2_i8_s_1x1(n, s, bs, vx, bx, vy, by, nrc);
++#endif
+     }
+ }
+\ No newline at end of file

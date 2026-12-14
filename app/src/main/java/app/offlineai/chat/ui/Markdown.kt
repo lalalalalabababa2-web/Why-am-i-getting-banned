@@ -40,7 +40,8 @@ object Markdown {
     sealed class Block(val start: Int, val src: String) {
         class Text(start: Int, src: String) : Block(start, src)
         class Code(start: Int, src: String, val lang: String, val code: String, val closed: Boolean) : Block(start, src)
-        class Table(start: Int, src: String, val text: String) : Block(start, src)
+        /** [text]: the table lined up in plain text (for copying); [rows]: its cells as written, the header first. */
+        class Table(start: Int, src: String, val text: String, val rows: List<List<String>>) : Block(start, src)
     }
 
     /** Keyed by message and block; whether a long code block is folded. */
@@ -107,7 +108,7 @@ object Markdown {
                     rows += l
                     p = next(p)
                 }
-                out += Block.Table(start, src.substring(start, p), formatTable(rows))
+                out += Block.Table(start, src.substring(start, p), formatTable(rows), tableCells(rows))
                 pos = p
                 continue
             }
@@ -128,9 +129,31 @@ object Markdown {
         return out
     }
 
+    private val CELL_LINK = Regex("\\[([^\\]]*)\\]\\([^)]*\\)")
+    private val CELL_BREAK = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
+
+    /**
+     * A table cell as plain text: the table is drawn in a monospaced block, where `**bold**` or a
+     * link would show its markup and push the columns out of line.
+     */
+    private fun plainCell(cell: String): String {
+        var t = CELL_BREAK.replace(cell, " ")
+        t = CELL_LINK.replace(t) { it.groupValues[1] }
+        return MathText.pretty(t).replace("**", "").replace("__", "").replace("~~", "").replace("`", "").trim()
+    }
+
+    /** The cells of a table as written (markdown and all), without the rule under the header. */
+    private fun tableCells(rows: List<String>): List<List<String>> = rows.map { r ->
+        r.trim().removePrefix("|").removeSuffix("|").replace("\\|", "\u0000").split('|').map { it.replace('\u0000', '|').trim() }
+    }.filterNot { row -> row.all { c -> c.isNotEmpty() && c.all { it == '-' || it == ':' } } }
+
     /** Pads table cells so the columns line up in a monospaced font. */
     private fun formatTable(rows: List<String>): String {
-        val cells = rows.map { r -> r.trim('|').split('|').map { it.trim() } }
+        // "\|" is a | inside a cell, not a column edge
+        val cells = rows.map { r ->
+            r.trim().removePrefix("|").removeSuffix("|").replace("\\|", "\u0000").split('|')
+                .map { plainCell(it.replace('\u0000', '|')) }
+        }
         val isRule = { row: List<String> -> row.all { c -> c.isNotEmpty() && c.all { it == '-' || it == ':' } } }
         val cols = cells.maxOf { it.size }
         val widths = IntArray(cols)
@@ -164,7 +187,8 @@ object Markdown {
             val existing = if (k < container.childCount) container.getChildAt(k) else null
             val fits = when (b) {
                 is Block.Text -> existing is TextView
-                is Block.Code, is Block.Table -> existing is CodeBlockView
+                is Block.Code -> existing is CodeBlockView
+                is Block.Table -> existing is TableView
             }
             if (existing != null && !fits) {
                 // the shape changed from here on (rare while streaming): rebuild the rest
@@ -173,6 +197,7 @@ object Markdown {
             val view = if (existing != null && fits) existing else {
                 val v = when (b) {
                     is Block.Text -> paragraphView(ctx, textColor)
+                    is Block.Table -> TableView(ctx)
                     else -> CodeBlockView(ctx, options)
                 }
                 container.addView(v, lp(MATCH, WRAP).apply { if (k > 0) topMargin = ctx.dp(if (b is Block.Text) 8 else 10) })
@@ -187,7 +212,7 @@ object Markdown {
                     }
                 }
                 is Block.Code -> (view as CodeBlockView).bind(k, b.lang.ifEmpty { "code" }, b.code, b.closed, host)
-                is Block.Table -> (view as CodeBlockView).bind(k, "table", b.text, true, host)
+                is Block.Table -> (view as TableView).bind(b, host) { cell -> safeParagraph(ctx, cell) }
             }
             k++
         }
@@ -196,11 +221,57 @@ object Markdown {
 
     private val TAG_SRC = app.offlineai.chat.R.id.tag_src
 
+    /**
+     * A table drawn as a table: a rounded card with a tinted header row and hairlines between
+     * rows, its columns lined up, scrolling sideways when it is wider than the screen. A long
+     * press copies it as text.
+     */
+    class TableView(ctx: Context) : android.widget.HorizontalScrollView(ctx) {
+        private val table = android.widget.TableLayout(ctx)
+        private var shown: String? = null
+
+        init {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            background = rounded(Palette.surface1, ctx.dp(14).toFloat(), ctx.dp(1), Palette.border)
+            clipToOutline = true
+            // a narrow table fills the card, its columns spread out: the header's tint stopped at
+            // the last column and left the rest of the card's top row bare
+            isFillViewport = true
+            table.isStretchAllColumns = true
+            addView(table, android.widget.FrameLayout.LayoutParams(WRAP, WRAP))
+        }
+
+        fun bind(b: Block.Table, host: Host, style: (String) -> CharSequence) {
+            if (shown == b.src) return
+            shown = b.src
+            table.removeAllViews()
+            val ctx = context
+            val maxCell = (resources.displayMetrics.widthPixels * 0.6f).toInt()
+            b.rows.forEachIndexed { r, row ->
+                if (r > 0) table.addView(View(ctx).apply { setBackgroundColor(Palette.border) }, android.widget.TableLayout.LayoutParams(MATCH, 1))
+                val tr = android.widget.TableRow(ctx)
+                if (r == 0) tr.setBackgroundColor(Palette.surface2)
+                for (cell in row) {
+                    tr.addView(ctx.text(style(cell), 14f, Palette.text, bold = r == 0).apply {
+                        setPadding(ctx.dp(14), ctx.dp(10), ctx.dp(14), ctx.dp(10))
+                        maxWidth = maxCell
+                        setOnTouchListener(linkTouch)
+                    })
+                }
+                table.addView(tr)
+            }
+            setOnLongClickListener { host.copy("table", b.text); true }
+            table.setOnLongClickListener { host.copy("table", b.text); true }
+        }
+    }
+
     private fun paragraphView(ctx: Context, color: Int): TextView = ctx.text(color = color).apply {
         // Not selectable on purpose: a selectable text view scrolls the chat to its cursor
         // whenever its text changes. "Select text" on a message opens it where it can be selected.
         setTextIsSelectable(false)
         isFocusable = false
+        setOnTouchListener(linkTouch)
     }
 
     private fun safeParagraph(ctx: Context, src: String): CharSequence = try {
@@ -213,10 +284,12 @@ object Markdown {
     private val BULLET = Regex("^[-*+]\\s+(.*)$")
     private val NUMBERED = Regex("^(\\d+[.)])\\s+(.*)$")
     private val RULE = Regex("^([-*_])\\1{2,}$")
+    private val TASK = Regex("^\\[([ xX])\\]\\s+")
 
     private fun paragraph(ctx: Context, src: String): CharSequence {
         val sb = SpannableStringBuilder()
-        val lines = src.trimEnd().split('\n')
+        // maths written as LaTeX ($\frac{3}{4}$, \boxed{51}) shown as readable text
+        val lines = MathText.pretty(src).trimEnd().split('\n')
         for ((idx, raw) in lines.withIndex()) {
             if (idx > 0) sb.append('\n')
             val trimmed = raw.trimStart()
@@ -238,9 +311,17 @@ object Markdown {
                     sb.setSpan(ForegroundColorSpan(Palette.borderStrong), lineStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
                 bullet != null -> {
-                    sb.append("•  ")
-                    inline(sb, bullet.groupValues[1])
-                    hang(ctx, sb, lineStart, indent, "•  ")
+                    // "- [ ] to do" and "- [x] done" are a checklist
+                    val body = bullet.groupValues[1]
+                    val task = TASK.find(body)
+                    val label = when {
+                        task == null -> "•  "
+                        task.groupValues[1].isBlank() -> "☐  "
+                        else -> "☑  "
+                    }
+                    sb.append(label)
+                    inline(sb, if (task == null) body else body.substring(task.range.last + 1))
+                    hang(ctx, sb, lineStart, indent, label)
                 }
                 numbered != null -> {
                     val label = numbered.groupValues[1] + " "
@@ -271,10 +352,97 @@ object Markdown {
         sb.setSpan(LeadingMarginSpan.Standard(lead, lead + labelWidth), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
     }
 
+    /** A link in a reply: opens in the phone's browser. */
+    class LinkSpan(val url: String) : android.text.style.ClickableSpan() {
+        override fun onClick(widget: View) = open(widget, url)
+        override fun updateDrawState(ds: android.text.TextPaint) {
+            ds.color = Palette.accent
+            ds.isUnderlineText = false
+        }
+    }
+
+    /**
+     * [2] in a reply to a message searched on the web: opens that page. The pages are on a view
+     * around it (the reply's row, tag_sources); without them it is plain text.
+     */
+    class CitationSpan(val n: Int) : android.text.style.ClickableSpan() {
+        override fun onClick(widget: View) {
+            var v: View? = widget
+            while (v != null) {
+                val list = v.getTag(app.offlineai.chat.R.id.tag_sources) as? List<*>
+                if (list != null) {
+                    (list.getOrNull(n - 1) as? app.offlineai.chat.data.WebSource)?.let { open(widget, it.url) }
+                    return
+                }
+                v = v.parent as? View
+            }
+        }
+
+        override fun updateDrawState(ds: android.text.TextPaint) {
+            ds.color = Palette.accent
+            ds.isUnderlineText = false
+        }
+    }
+
+    private fun open(v: View, url: String) {
+        runCatching {
+            v.context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+        }.onFailure {
+            android.widget.Toast.makeText(v.context, "No app here can open web pages.", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * Taps on a link or citation in a text view open it; any other touch goes on to the view's
+     * other handlers (a long press still opens the message's menu). A link movement method would
+     * make the view focusable and scroll the chat.
+     */
+    val linkTouch = View.OnTouchListener { v, e ->
+        val tv = v as? TextView ?: return@OnTouchListener false
+        val text = tv.text as? Spanned ?: return@OnTouchListener false
+        if (e.action != android.view.MotionEvent.ACTION_DOWN && e.action != android.view.MotionEvent.ACTION_UP) return@OnTouchListener false
+        val layout = tv.layout ?: return@OnTouchListener false
+        val x = e.x - tv.totalPaddingLeft + tv.scrollX
+        val y = (e.y - tv.totalPaddingTop + tv.scrollY).toInt()
+        val line = layout.getLineForVertical(y)
+        if (x < layout.getLineLeft(line) || x > layout.getLineRight(line)) return@OnTouchListener false
+        val off = layout.getOffsetForHorizontal(line, x)
+        val span = text.getSpans(off, off, android.text.style.ClickableSpan::class.java).firstOrNull() ?: return@OnTouchListener false
+        if (e.action == android.view.MotionEvent.ACTION_UP) span.onClick(tv)
+        true
+    }
+
+    private val CITATION = Regex("""^\[(\d{1,2})\](?!\()""")
+    private val URL_END = Regex("""[\s<>"'`]""")
+
     private fun inline(sb: SpannableStringBuilder, s: String) {
         var i = 0
         while (i < s.length) {
             val c = s[i]
+            // [2]: a source of a web search, tappable
+            if (c == '[') {
+                val m = CITATION.find(s.substring(i, minOf(s.length, i + 6)))
+                if (m != null) {
+                    val st = sb.length
+                    sb.append(m.value)
+                    sb.setSpan(CitationSpan(m.groupValues[1].toInt()), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    i += m.value.length
+                    continue
+                }
+            }
+            // a bare web address, tappable (trailing punctuation left out)
+            if ((c == 'h') && (s.startsWith("https://", i) || s.startsWith("http://", i))) {
+                var end = URL_END.find(s, i)?.range?.first ?: s.length
+                while (end > i && s[end - 1] in ".,;:!?)]}*_") end--
+                val url = s.substring(i, end)
+                if (url.length > 10) {
+                    val st = sb.length
+                    sb.append(url)
+                    sb.setSpan(LinkSpan(url), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    i = end
+                    continue
+                }
+            }
             if (c == '`') {
                 val end = s.indexOf('`', i + 1)
                 if (end > i) {
@@ -318,19 +486,30 @@ object Markdown {
                     continue
                 }
             }
-            // [text](link): keep the text, show where it points
+            // [text](link): the text, tappable (a web address opens in the browser)
+            // (also "[text] (link)", and links with brackets or spaces in them, as models write)
             if (c == '[') {
-                val close = s.indexOf("](", i + 1)
-                val paren = if (close > 0) s.indexOf(')', close + 2) else -1
-                if (close > i && paren > close) {
+                val close = s.indexOf(']', i + 1)
+                var open = close + 1
+                if (close > 0 && open < s.length - 1 && s[open] == ' ' && s.startsWith("(http", open + 1)) open++
+                var paren = -1
+                if (close > i && open < s.length && s[open] == '(') {
+                    var depth = 0
+                    var j = open
+                    while (j < s.length && s[j] != '\n') {
+                        if (s[j] == '(') depth++
+                        if (s[j] == ')' && --depth == 0) { paren = j; break }
+                        j++
+                    }
+                }
+                if (paren > close) {
                     val st = sb.length
                     sb.append(s, i + 1, close)
-                    sb.setSpan(ForegroundColorSpan(Palette.accent), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    val url = s.substring(close + 2, paren)
-                    if (url.isNotBlank() && url != s.substring(i + 1, close)) {
-                        val us = sb.length
-                        sb.append(" (").append(url).append(")")
-                        sb.setSpan(ForegroundColorSpan(Palette.text3), us, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    val url = s.substring(open + 1, paren).trim().replace(" ", "%20")
+                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                        sb.setSpan(LinkSpan(url), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    } else {
+                        sb.setSpan(ForegroundColorSpan(Palette.accent), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                     i = paren + 1
                     continue

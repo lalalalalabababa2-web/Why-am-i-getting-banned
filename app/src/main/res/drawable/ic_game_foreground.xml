@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Two table-tennis bats crossed (red and black rubber, wooden handles) and an orange ball above
+     them. Each bat is drawn upright around the point where the handles cross (54,70), then turned:
+     the red one to the left, the black one to the right. All of it inside the adaptive icon's safe
+     circle (radius 33 around the centre). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="1.08" android:scaleY="1.08" android:pivotX="54" android:pivotY="55">
+    <!-- the black bat, behind -->
+    <group android:rotation="34" android:pivotX="54" android:pivotY="70">
+        <path android:fillColor="#B9783F" android:pathData="M50.6,57 L57.4,57 L57.4,79 Q57.4,82.6 54,82.6 Q50.6,82.6 50.6,79 Z" />
+        <path android:fillColor="#9A5F2C" android:pathData="M53.2,59 L54.6,59 L54.6,81 L53.2,81 Z" />
+        <path android:fillColor="#6D4C41" android:pathData="M54,46 m-14.5,0 a14.5,14.5 0 1,0 29,0 a14.5,14.5 0 1,0 -29,0" />
+        <path android:fillColor="#263238" android:pathData="M54,46 m-13,0 a13,13 0 1,0 26,0 a13,13 0 1,0 -26,0" />
+        <path android:fillColor="#455A64" android:pathData="M48.5,37.5 a10,10 0 0 1 10.5,-2.4 a12.5,12.5 0 0 0 -13,7.6 a10,10 0 0 1 2.5,-5.2 Z" />
+    </group>
+    <!-- the red bat, in front -->
+    <group android:rotation="-34" android:pivotX="54" android:pivotY="70">
+        <path android:fillColor="#C68A4E" android:pathData="M50.6,57 L57.4,57 L57.4,79 Q57.4,82.6 54,82.6 Q50.6,82.6 50.6,79 Z" />
+        <path android:fillColor="#A56A35" android:pathData="M53.2,59 L54.6,59 L54.6,81 L53.2,81 Z" />
+        <path android:fillColor="#7A3A1C" android:pathData="M54,46 m-14.5,0 a14.5,14.5 0 1,0 29,0 a14.5,14.5 0 1,0 -29,0" />
+        <path android:fillColor="#D32F2F" android:pathData="M54,46 m-13,0 a13,13 0 1,0 26,0 a13,13 0 1,0 -26,0" />
+        <path android:fillColor="#E85A52" android:pathData="M48.5,37.5 a10,10 0 0 1 10.5,-2.4 a12.5,12.5 0 0 0 -13,7.6 a10,10 0 0 1 2.5,-5.2 Z" />
+    </group>
+    <!-- the ball between the blades, lit from the top left -->
+    <path android:fillColor="#E67A00" android:pathData="M54,29 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+    <path android:fillColor="#FFA726" android:pathData="M53.2,28.2 m-4.6,0 a4.6,4.6 0 1,0 9.2,0 a4.6,4.6 0 1,0 -9.2,0" />
+    <path android:fillColor="#FFE0B2" android:pathData="M51.4,26.4 m-1.5,0 a1.5,1.5 0 1,0 3,0 a1.5,1.5 0 1,0 -3,0" />
+    </group>
+</vector>

@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cpu/arch/arm/quants.c b/ggml/src/ggml-cpu/arch/arm/quants.c
-index 4df806ce..50fe0975 100644
+index f16505b2..e32c5897 100644
 --- a/ggml/src/ggml-cpu/arch/arm/quants.c
 +++ b/ggml/src/ggml-cpu/arch/arm/quants.c
 @@ -15,6 +15,12 @@
@@ -15,7 +15,7 @@ index 4df806ce..50fe0975 100644
  #define GROUP_MAX_EPS 1e-15f
  #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
  #define GROUP_MAX_EPS_IQ2_S 1e-8f
-@@ -140,6 +146,10 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
+@@ -138,6 +144,10 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
  //===================================== Dot products =================================
  
  void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -26,7 +26,7 @@ index 4df806ce..50fe0975 100644
      const int qk = QK1_0;  // 128
      const int nb = n / qk;
  
-@@ -222,6 +232,10 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
+@@ -220,6 +230,10 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
  }
  
  void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -38,7 +38,7 @@ index 4df806ce..50fe0975 100644
      const int nb = n / qk;
  
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 39920c77..876cc138 100644
+index ba075ff8..1a1d6f18 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -232,13 +232,25 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -67,24 +67,27 @@ index 39920c77..876cc138 100644
      },
      [GGML_TYPE_Q4_0] = {
          .from_float               = quantize_row_q4_0,
-@@ -1176,13 +1188,25 @@ static inline void ggml_deinterleave_f32(
+@@ -1176,13 +1188,28 @@ static inline void ggml_deinterleave_f32(
          int64_t n,
          size_t bs,
          int nrc) {
 -    GGML_ASSERT(nrc >= 1 && nrc <= 2);
-+    GGML_ASSERT(nrc >= 1 && nrc <= 4);  // Offline AI: 4 for the 4x4 kernels in q1q2-neon.inc
++    GGML_ASSERT(nrc == 1 || nrc == 2 || nrc == 4);
  
      if (nrc == 1) {
          memcpy(dst0, src, n * sizeof(float));
          return;
      }
  
-+    if (nrc == 4) {  // Offline AI: four streams of rows, dst1 - dst0 apart
-+        const ptrdiff_t rs = dst1 - dst0;
++    if (nrc == 4) {
++        // Offline AI: four row streams (dst0 + r * (dst1 - dst0)) by four columns, from 4x4 kernels
++        // that wrote s[row + col * 16] (q1q2-neon.inc)
++        const ptrdiff_t stream = dst1 - dst0;
 +        for (int64_t i = 0; i < n; ++i) {
 +            for (int r = 0; r < 4; ++r) {
++                float * d = dst0 + r * stream;
 +                for (int c = 0; c < 4; ++c) {
-+                    dst0[r * rs + c * bs + i] = src[4*i + r + c*16];
++                    d[c * bs + i] = src[4*i + r + 16*c];
 +                }
 +            }
 +        }
@@ -94,7 +97,7 @@ index 39920c77..876cc138 100644
      for (int64_t i = 0; i < n; ++i) {
          dst0[i     ] = src[2*i + 0     ];
          dst1[i     ] = src[2*i + 1     ];
-@@ -1237,8 +1261,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+@@ -1237,8 +1264,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
      const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
  
      // attempt to reduce false-sharing (does not seem to make a difference)
@@ -105,7 +108,7 @@ index 39920c77..876cc138 100644
  
      const int64_t nr0_split = (ir0_end - ir0_start) / num_rows_per_vec_dot; // rows per stream
      const int64_t ir0_end_split = ir0_start + nr0_split;
-@@ -1275,6 +1299,19 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+@@ -1275,6 +1302,19 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                  //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
                  //}
  
@@ -125,7 +128,7 @@ index 39920c77..876cc138 100644
                  for (int64_t ir0 = iir0; ir0 < iir0 + blck_0_split && ir0 < ir0_end_split; ++ir0) {
                      vec_dot(ne00, &tmp[(ir0 - iir0) * num_rows_per_vec_dot], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 * nr0_split : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                  }
-@@ -1525,6 +1562,14 @@ UseGgmlGemm2:;
+@@ -1473,6 +1513,14 @@ UseGgmlGemm2:;
          nchunk0 = nr0 > nr1 ? nth : 1; // parallelize by src0 rows
          nchunk1 = nr0 > nr1 ? 1 : nth; // parallelize by src1 rows
      }
@@ -140,7 +143,7 @@ index 39920c77..876cc138 100644
  
      // The number of elements in each chunk
      const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-@@ -1548,8 +1593,11 @@ UseGgmlGemm2:;
+@@ -1496,8 +1544,11 @@ UseGgmlGemm2:;
  
          // these checks are needed to avoid crossing dim1 boundaries
          // can be optimized, but the logic would become more complicated, so keeping it like this for simplicity
