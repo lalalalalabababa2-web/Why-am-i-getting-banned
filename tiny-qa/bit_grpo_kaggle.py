@@ -327,6 +327,14 @@ if CUDA and torch.cuda.device_count() >= 2 and os.environ.get("GPUS") != "1":
         replica = None
         log("second GPU not used:", str(e)[:200])
 
+# One short reply from each copy in turn before the threads start: some kernels set themselves up on first use, and
+# two threads doing that at once fails ("lazy wrapper should be called at most once"). A session that skips the base
+# check (results.json already has it) would otherwise reach that first use in both threads together.
+if replica is not None:
+    for m in (model, replica):
+        sample(m, [chat([{"role": "user", "content": "Hi"}], False)], 4, 2, 1)
+rep_fails = 0
+
 
 def sync_replica():
     if replica is None:
@@ -338,7 +346,7 @@ def sync_replica():
 
 
 def sample_all(prompts, max_new, n, bs):
-    global replica
+    global replica, rep_fails
     if replica is None or len(prompts) < 2:
         return sample(model, prompts, max_new, n, bs)
     h = len(prompts) // 2
@@ -348,8 +356,10 @@ def sample_all(prompts, max_new, n, bs):
             b = ex.submit(sample, replica, prompts[h:], max_new, n, bs)
             return a.result() + b.result()
     except Exception as e:
-        log("second GPU failed, carrying on with one:", str(e)[:200])
-        replica = None
+        rep_fails += 1                                # a one-off failure only costs this step's second half
+        if rep_fails >= 3:
+            replica = None
+        log("second GPU failed" + (", carrying on with one:" if replica is None else " this step:"), str(e)[:200])
         return sample(model, prompts, max_new, n, bs)
 
 
