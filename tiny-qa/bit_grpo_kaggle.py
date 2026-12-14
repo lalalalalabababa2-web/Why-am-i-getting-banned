@@ -43,7 +43,8 @@ Bit 4B (Qwen3.5-4B, abliterated, with its identity): GRPO_BASE=bit4b/base starts
 instead of v2.1 (results.json calls it "base", or GRPO_REF), GRPO_CLAIMS_THINK=0 asks the claims with thinking off
 (Qwen3.5 thinks at length; 160 tokens would rarely reach an answer), DEST=bit4b/grpo, GRPO_MB=2, GRPO_CHECK_H=2 (its checks take longer: two hours kept for them).
 GRPO_BREVITY (0.3 from a GRPO_BASE, else 0): a right answer's reward shrinks by up to that much with its length (all of
-it at the kind's token limit), so of two right answers the shorter one wins; wrong answers stay at 0.
+it at the kind's token limit), so of two right answers the shorter one wins; wrong answers stay at 0. Only for the
+kinds in GRPO_BREVITY_KINDS (claims, choice, pushback, facts, grammar, translate): maths and code keep their working.
 """
 import json, math, os, random, re, subprocess, sys, tempfile, threading, time, uuid, zlib
 from collections import Counter, defaultdict
@@ -70,6 +71,9 @@ CLAIMS_THINK = E("CLAIMS_THINK", "1") == "1"        # claims with thinking on (B
 LR, GROUP, KL = float(E("LR", "3e-5")), int(E("GROUP", N(8, 2))), float(E("KL", "0.04"))
 TEMP, MB = float(E("TEMP", "0.9")), int(E("MB", "4"))
 BREVITY = float(E("BREVITY", "0.3" if BASE_DIR else "0"))   # Qwen3.5 rambles: shorter right answers score higher
+# not for maths and code: there the working is what gets the answer right (Bit 4B after session 1, told to be
+# brief, wrote 52 tokens on GSM8K and fell from 80% to 65%)
+BREVITY_KINDS = set(E("BREVITY_KINDS", "claims,choice,pushback,facts,grammar,translate").split(","))
 # prompts per step, by kind: coding, maths and claims weigh most (session 1, steps 1-628, was maths 2, code 2,
 # claims 2, choice 1, pushback 1, at lr 2e-5)
 MIX = ({"maths": 2, "code": 1, "apps": 2, "claims": 2, "choice": 1, "facts": 1, "grammar": 1, "translate": 1} if not SMOKE else
@@ -130,7 +134,7 @@ def table(repo, prefix, splits=("train",)):
     return rows
 
 
-log("session start", "(smoke)" if SMOKE else "", f"budget {B} h, group {GROUP}, lr {LR}, KL {KL}, temp {TEMP}, brevity {BREVITY}")
+log("session start", "(smoke)" if SMOKE else "", f"budget {B} h, group {GROUP}, lr {LR}, KL {KL}, temp {TEMP}, brevity {BREVITY} on {','.join(sorted(BREVITY_KINDS))}")
 
 # ---------------------------------------------------------------- model: v2.1 + a new LoRA that starts at zero
 if os.environ.get("MODEL_DIR"):
@@ -876,7 +880,9 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     items = []                                     # (prompt ids, completion ids, advantage)
     for t, ss, rs in zip(tasks, samples, rewards):
         stats["r_" + t["kind"]] += rs               # logged before the length term: the scores themselves
-        rs = [r * (1 - BREVITY * min(1.0, len(s["ids"]) / MAXNEW[t["kind"]])) if r > 0 else r for r, s in zip(rs, ss)]
+        if t["kind"] in BREVITY_KINDS:
+            rs = [r * (1 - BREVITY * min(1.0, len(s["ids"]) / MAXNEW[t["kind"]])) if r > 0 else r
+                  for r, s in zip(rs, ss)]
         mean = sum(rs) / len(rs)
         if max(rs) - min(rs) < 1e-6:
             stats["flat"].append(1)
