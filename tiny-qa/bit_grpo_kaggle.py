@@ -46,7 +46,7 @@ GRPO_BREVITY (0.3 from a GRPO_BASE, else 0): a right answer's reward shrinks by 
 it at the kind's token limit), so of two right answers the shorter one wins; wrong answers stay at 0. Only for the
 kinds in GRPO_BREVITY_KINDS (claims, choice, pushback, facts, grammar, translate): maths and code keep their working.
 """
-import json, math, os, random, re, subprocess, sys, tempfile, threading, time, uuid, zlib
+import faulthandler, json, math, os, random, re, subprocess, sys, tempfile, threading, time, traceback, uuid, zlib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -82,6 +82,7 @@ MAXNEW = {"maths": N(400, 40), "code": N(512, 64), "apps": N(512, 64), "claims":
           "pushback": N(96, 16), "facts": N(96, 16), "grammar": N(160, 32), "translate": N(96, 24)}
 THINK = dict.fromkeys(MAXNEW, False) | {"claims": CLAIMS_THINK}
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")   # less fragmentation on a 15 GB T4
 import torch
 import pyarrow.parquet as pq
 from huggingface_hub import HfApi, CommitOperationAdd, hf_hub_download, snapshot_download
@@ -124,6 +125,29 @@ def upload(keys, msg):
         log("uploaded", ", ".join(keys))
     except Exception as e:
         log("UPLOAD FAILED (files kept in", WORK, "):", str(e)[:300])
+
+
+# The log goes up every 15 minutes whatever the main loop is doing, and a crash uploads its traceback: a session
+# that dies or hangs on Kaggle shows why in the work repo, not only in the notebook's own output.
+def _heartbeat():
+    while True:
+        time.sleep(900)
+        try:
+            api.upload_file(path_or_fileobj=F["log"], path_in_repo=f"{DEST}/grpo.log", repo_id=REPO,
+                            commit_message="GRPO: log")
+        except Exception:
+            pass
+
+
+def _died(t, e, tb):
+    log("STOPPED:", "".join(traceback.format_exception(t, e, tb)))
+    upload(["log"], "GRPO: log (stopped)")
+    sys.__excepthook__(t, e, tb)
+
+
+if not NO_UPLOAD:
+    threading.Thread(target=_heartbeat, daemon=True).start()
+sys.excepthook = _died
 
 
 def table(repo, prefix, splits=("train",)):
@@ -784,6 +808,8 @@ if REF not in results:
     if CUDA and HALF != torch.float32 and not SMOKE and results[REF]["gsm8k_test_first150_no_think"]["right"] < 95:
         log(REF, "scores far below its CPU numbers in fp16: switching to fp32")
         if BASE_DIR:
+            log("fp16 looks broken and this model does not fit a T4 in fp32: stopping")
+            upload(["results", "log"], f"GRPO: {REF} broken in fp16")
             raise SystemExit("fp16 looks broken and this model does not fit a T4 in fp32: stopping")
         results[REF + "_fp16"] = results.pop(REF)
         HALF = torch.float32
@@ -863,6 +889,8 @@ pool = ThreadPoolExecutor(max(2, os.cpu_count() or 2))
 last_save, last_up, stats = time.time(), time.time(), defaultdict(list)
 while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     t_step = time.time()
+    # a step that takes more than 30 minutes is stuck: every thread's stack goes into the log (and up with it)
+    faulthandler.dump_traceback_later(1800, file=LOGF)
     tasks = next_tasks()
     set_scale(loras, TRAIN_SCALE)
     if replica is not None:
@@ -928,7 +956,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     state["step"] += 1
     stats["t_gen"].append(t_gen)
     stats["t_train"].append(time.time() - t0)
-    if state["step"] % N(10, 1) == 0:
+    if state["step"] % N(10, 1) == 0 or state["step"] <= 3:     # the first steps one by one: their timing
         mean = lambda v: sum(v) / max(1, len(v))
         log(f"step {state['step']}: reward " + " ".join(f"{k[2:]} {mean(v):.2f}" for k, v in sorted(stats.items()) if k.startswith("r_")) +
             f" | no signal {mean(stats['flat']):.0%} | KL {mean(stats['kl']):.4f} | length {mean(stats['len']):.0f}"
@@ -945,6 +973,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         save_all()
         upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
         last_up = time.time()
+faulthandler.cancel_dump_traceback_later()
 save_all()
 log(f"training stopped at step {state['step']} ({state.get('prompts', state['step'] * 8)} prompts so far)")
 upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
