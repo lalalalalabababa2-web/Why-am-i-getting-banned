@@ -100,7 +100,9 @@ class SettingsActivity : AppCompatActivity() {
         }
         if (s.engineFilter == null || s.engineFilter == EngineRuntime.MNN) {
             choice("MNN runs on",
-                "The graphics chip (OpenCL) can be faster on phones with a strong one; the processor works on every phone.$reloadNote",
+                "The graphics chip (OpenCL) can be faster on phones with a strong one; the processor works on every phone. " +
+                    "Qwen3.5-style models (Bit 4B) always run on the processor: on the graphics chip they never get past " +
+                    "reading the prompt.$reloadNote",
                 listOf("Processor (CPU)", "Graphics chip (GPU)"), if (s.mnnGpu) 1 else 0) {
                 s.mnnGpu = it == 1
             }

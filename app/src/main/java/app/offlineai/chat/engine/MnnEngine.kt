@@ -34,6 +34,8 @@ class MnnBackend(private val cacheDir: String) : AltBackend {
     override val runtime = Runtime.MNN
     private var dir = File("")
     private var config: LoadConfig? = null
+    private var onGpu = false
+    private var gpuSkipped = false
 
     override fun load(path: String, config: LoadConfig, onProgress: (Float) -> Boolean): String? {
         MnnEngine.unavailable?.let { return it }
@@ -42,9 +44,11 @@ class MnnBackend(private val cacheDir: String) : AltBackend {
         val json = File(dir, "config.json")
         if (!json.isFile) return "This MNN model has no config.json: download it again."
         textOnly(File(dir, "llm_config.json"))
+        gpuSkipped = config.gpu && deltaRule(json)
+        onGpu = config.gpu && !gpuSkipped
         onProgress(0.1f)
         val cache = File(cacheDir, "mnn").apply { mkdirs() }
-        return MnnEngine.nativeLoad(json.path.toByteArray(), config.nCtx, config.nThreads, config.gpu, cache.path.toByteArray())
+        return MnnEngine.nativeLoad(json.path.toByteArray(), config.nCtx, config.nThreads, onGpu, cache.path.toByteArray())
             ?.toString(Charsets.UTF_8)
             .also { if (it == null) onProgress(1f) }
     }
@@ -61,12 +65,29 @@ class MnnBackend(private val cacheDir: String) : AltBackend {
         if (t != s) f.writeText(t)
     }
 
+    /**
+     * Whether the model has gated delta-rule layers (Qwen3.5, Qwen3-Next: linear attention): on the graphics
+     * chip MNN never got past reading the prompt with one (Bit 4B on a Galaxy S24 FE, minutes at 0%), while
+     * the processor answers in seconds. Its graph file names that layer type, so a scan of it tells.
+     */
+    private fun deltaRule(config: File): Boolean = try {
+        val graph = File(dir, JSONObject(config.readText()).optString("llm_model", "llm.mnn"))
+        graph.isFile && graph.length() < 64L * 1024 * 1024 &&
+            String(graph.readBytes(), Charsets.ISO_8859_1).contains("gated_delta_rule")
+    } catch (e: Exception) {
+        false
+    }
+
     override fun info(): ModelInfo {
         val c = config
         return ModelInfo(
             name = dir.name.removeSuffix(".mnn"),
             arch = "mnn",
-            desc = "MNN-LLM on the " + if (c?.gpu == true) "graphics chip (OpenCL)" else "processor",
+            desc = "MNN-LLM on the " + when {
+                onGpu -> "graphics chip (OpenCL)"
+                gpuSkipped -> "processor (this model's linear-attention layers stall on the graphics chip)"
+                else -> "processor"
+            },
             sizeBytes = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() },
             nParams = 0,
             nCtxTrain = c?.nCtx ?: 0,
