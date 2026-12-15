@@ -41,11 +41,24 @@ class MnnBackend(private val cacheDir: String) : AltBackend {
         this.config = config
         val json = File(dir, "config.json")
         if (!json.isFile) return "This MNN model has no config.json: download it again."
+        textOnly(File(dir, "llm_config.json"))
         onProgress(0.1f)
         val cache = File(cacheDir, "mnn").apply { mkdirs() }
         return MnnEngine.nativeLoad(json.path.toByteArray(), config.nCtx, config.nThreads, config.gpu, cache.path.toByteArray())
             ?.toString(Charsets.UTF_8)
             .also { if (it == null) onProgress(1f) }
+    }
+
+    /**
+     * This build's MNN has no picture or sound side (MNN_BUILD_LLM_OMNI is off, and this engine sends
+     * only text), and MNN refuses to load a model exported with one at all. Such a model (Qwen3.5,
+     * Qwen3-VL, ...) is switched to text only in its llm_config.json, so it opens as a plain LLM.
+     */
+    private fun textOnly(f: File) {
+        if (!f.isFile) return
+        val s = f.readText()
+        val t = s.replace(Regex("\"(is_visual|is_audio)\"\\s*:\\s*true"), "\"\$1\": false")
+        if (t != s) f.writeText(t)
     }
 
     override fun info(): ModelInfo {
