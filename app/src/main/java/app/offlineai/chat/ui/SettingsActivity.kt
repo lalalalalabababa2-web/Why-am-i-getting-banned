@@ -262,7 +262,8 @@ class SettingsActivity : AppCompatActivity() {
             s.videoFrames = Settings.VIDEO_FRAMES[it]
         }
         group.addView(note("Pictures and sound need a model that can take them (Gemma 4, Qwen3.5, Qwen3-VL, LFM2.5-VL, " +
-            "Ministral 3, Bonsai) and its picture support, downloaded from the Models screen. Sound: up to ${Settings.MAX_SOUND_SECONDS} " +
+            "Ministral 3, Bonsai) and its picture support, downloaded from the Models screen (a model imported from the " +
+            "phone: its mmproj file, added there too). Sound: up to ${Settings.MAX_SOUND_SECONDS} " +
             "seconds, Gemma 4 models only."))
 
         section("Replies")
