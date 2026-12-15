@@ -667,6 +667,11 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
                 sheet.item("Add picture support", R.drawable.ic_image, "A ${ModelStore.formatBytes(extra.sizeBytes)} download for ${local.displayName}") {
                     startActivity(Intent(this, ModelsActivity::class.java))
                 }
+            } else if (local.catalog == null && local.file.isFile && local.file.name.endsWith(".gguf", ignoreCase = true) && !local.hasPictures) {
+                // imported from the phone: its picture file (mmproj) is picked on the Models screen
+                sheet.item("Add picture support", R.drawable.ic_image, "Give ${local.displayName} its mmproj file, on the Models screen") {
+                    startActivity(Intent(this, ModelsActivity::class.java))
+                }
             } else {
                 sheet.item("${local.displayName} cannot see pictures", R.drawable.ic_image, enabled = false)
                 sheet.item("Models that can", R.drawable.ic_chip) { startActivity(Intent(this, ModelsActivity::class.java)) }

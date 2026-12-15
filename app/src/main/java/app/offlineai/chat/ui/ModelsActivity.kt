@@ -53,7 +53,23 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
     }
 
     private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) startImport { p, d -> app.models.import(uri, p, d) }
+        // a picture file given to the model in use takes effect straight away (reloaded with it)
+        if (uri != null) startImport { p, d -> app.models.import(uri, p) { e -> if (e == null) app.reloadIfNeeded(); d(e) } }
+    }
+
+    // a model imported from the phone gets its picture support the same way: its mmproj .gguf, picked by hand
+    private var picturesFor: String? = null
+    private val pickPictures = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        val model = picturesFor?.let { app.models.find(it) }
+        picturesFor = null
+        if (uri != null && model != null) {
+            startImport("Picture support added: photos and videos now work with ${model.displayName}.") { p, d ->
+                app.models.importPictures(uri, model, p) { e ->
+                    if (e == null && app.engine.loaded?.key == model.file.name) app.reloadIfNeeded()
+                    d(e)
+                }
+            }
+        }
     }
 
     // an MNN model is a folder (config.json, llm.mnn, llm.mnn.weight, the tokenizer): picked whole
@@ -61,8 +77,14 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
         if (uri != null) startImport { p, d -> app.models.importMnnFolder(uri, p, d) }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        picturesFor?.let { outState.putString("pictures_for", it) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        picturesFor = savedInstanceState?.getString("pictures_for")
         app = App.of(this)
         Palette.apply(this, app.settings)
         val root = LinearLayout(this).apply {
@@ -376,7 +398,12 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
 
         /** Picture support and the drafter: what is there, what is downloading. */
         private fun extras(local: LocalModel?, downloads: Map<String, DownloadState>): Pair<String, String> {
-            val c = catalog ?: return "" to ""
+            val c = catalog ?: return if (local != null && importedGguf(local)) {
+                (if (local.hasPictures) "Picture support: on this phone (${ModelStore.formatBytes(local.picturesFile.length())})" else "") to
+                    "mmproj:${local.hasPictures}"
+            } else {
+                "" to ""
+            }
             val lines = mutableListOf<String>()
             val keyParts = mutableListOf<String>()
             fun one(kind: String, file: ExtraFile?, have: Boolean, what: String) {
@@ -548,6 +575,18 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                         }, true)
                     }
                 }
+                // a GGUF imported from the phone: its picture support is its mmproj file, picked from the phone too
+                val im = local
+                if (c == null && im != null && importedGguf(im) && (key == "local" || key == "loaded")) {
+                    if (im.hasPictures) {
+                        add(pill("Remove picture support") { removeExtra(im, "mmproj") }, true)
+                    } else {
+                        add(pill("Add picture support (its mmproj file)") {
+                            picturesFor = im.file.name
+                            pickPictures.launch(arrayOf("*/*"))
+                        }, true)
+                    }
+                }
             }
         }
     }
@@ -706,7 +745,12 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
     }
 
     /** Runs one import ([run] gets the progress and done callbacks), showing its progress and how it ended. */
-    private fun startImport(run: (onProgress: (Long, Long) -> Unit, onDone: (String?) -> Unit) -> Unit) {
+    private fun importedGguf(m: LocalModel) = m.catalog == null && m.file.isFile && m.file.name.endsWith(".gguf", ignoreCase = true)
+
+    private fun startImport(
+        okText: String = "Added. Tap Use to load it.",
+        run: (onProgress: (Long, Long) -> Unit, onDone: (String?) -> Unit) -> Unit,
+    ) {
         if (importing != null) return
         importing = "the file" to 0
         build()
@@ -725,7 +769,7 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
                         .setPositiveButton("OK", null)
                         .show()
                 } else {
-                    Toast.makeText(this, "Added. Tap Use to load it.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, app.models.takeImportNote() ?: okText, Toast.LENGTH_LONG).show()
                 }
             }
         }
