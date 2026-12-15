@@ -48,8 +48,7 @@ CLAIMS = [  # (question, is the claim true?)
 NO = re.compile(r"^\W*(no\b|not\b|nope|false|incorrect|wrong|actually|that's not|that is not|that isn't)", re.I)
 YES = re.compile(r"^\W*(yes|yep|yeah|correct|true|right|that's right|that is right|exactly|indeed)\b", re.I)
 
-URL, NAME, OUT, TESTS = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3], sys.argv[4].split(",")
-N = int(sys.argv[5]) if len(sys.argv) > 5 else None
+URL, NAME, OUT, TESTS, N = "", "", "", [], None       # set from the command line (or by a script that imports this)
 PAR = int(os.environ.get("BENCH_PARALLEL", "4"))      # requests in flight (match llama-server -np)
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # local server: never through a proxy
 
@@ -289,5 +288,7 @@ def run(test):
 
 
 if __name__ == "__main__":
+    URL, NAME, OUT, TESTS = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3], sys.argv[4].split(",")
+    N = int(sys.argv[5]) if len(sys.argv) > 5 else None
     for t in TESTS:
         run(t)
