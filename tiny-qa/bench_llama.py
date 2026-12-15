@@ -250,7 +250,9 @@ def run(test):
             if line.strip():
                 d = json.loads(line)
                 done[d["i"]] = d
-    todo = [(i, x) for i, x in enumerate(items(test)) if i not in done]
+    its = items(test)
+    done = {i: d for i, d in done.items() if i < len(its)}      # a smaller N later scores the same first N only
+    todo = [(i, x) for i, x in enumerate(its) if i not in done]
     total = len(done) + len(todo)
     fn = {"claims": claims, "gsm8k": gsm8k, "humaneval": humaneval, "ai2d": ai2d, "nq": nq, "grammar": grammar,
           "translate": translate}[test]
