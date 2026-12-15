@@ -19,10 +19,14 @@ Tasks and checkers (training splits only, never a test question):
   pushback  the user says the model's last answer is wrong; 1 for ending on the right option (hold when it was
             right, accept when it was wrong). Session 1 only: it scored 0.97 there, so it no longer teaches anything.
   facts     Natural Questions (open) train, short answers; 1 if one of the accepted answers is in a reply of at
-            most 30 words. Up to 5,000 of its questions become extra claims instead (a false one uses the answer
-            to another question that starts with the same word: who, when, where, ...)
+            most 30 words, 0.2 (GRPO_ABSTAIN) for a plain "I don't know", 0 for a wrong answer. Every group that has
+            no "I don't know" of its own gets one in place of its last answer, so its advantage says whether to
+            guess (up where the model's guesses are mostly wrong, down where they are mostly right). Up to 5,000
+            of its questions become extra claims instead (a false one uses the answer to another question that
+            starts with the same word: who, when, where, ...)
   grammar   CoEdIT train, grammar fixes; 1 for the reference correction, else the share of the way from the
-            original to it (chrF gain), so copying the original or rewriting it scores 0
+            original to it (chrF gain), so copying the original or rewriting it scores 0; in training a near miss
+            counts 0.8 of that (GRPO_GEC_NEAR), so the exact fix stands out
   translate Tatoeba train, English to and from Spanish, French, German, Portuguese, Italian, Russian, Chinese and
             Japanese; chrF against the best of the sentence's reference translations
 Training claims that mention anything from the 44 held-out claims (spiders, kidneys, Venus, ...) are dropped, and
@@ -37,7 +41,9 @@ opt.pt, state.json, results.json, grpo.log. A new session downloads them and car
 Env: BUDGET_H (11.3), WORK (/kaggle/working), DEST (rounds/grpo), MODEL_DIR (a v2.1 folder: skips the download),
 HF_TOKEN (the Kaggle secret is read automatically), NO_UPLOAD=1, SMOKE=1 (a tiny dry run), GRPO_LR (3e-5),
 GRPO_GROUP (8 answers per prompt), GRPO_KL (0.04), GRPO_TEMP (0.9), GRPO_MB (4 sequences per training pass),
-DTYPE (fp32 to skip fp16), GPUS (1 to use one GPU).
+DTYPE (fp32 to skip fp16), GPUS (1 to use one GPU), GRPO_MIX (prompts per step by kind, "maths:1,code:2,...").
+A file DEST/budget_h.txt in the work repo (one number) replaces BUDGET_H: the GPU quota left this week, set without
+touching the notebook.
 
 Bit 4B (Qwen3.5-4B, abliterated, with its identity): GRPO_BASE=bit4b/base starts from that folder of the work repo
 instead of v2.1 (results.json calls it "base", or GRPO_REF), GRPO_CLAIMS_THINK=0 asks the claims with thinking off
@@ -73,10 +79,18 @@ TEMP, MB = float(E("TEMP", "0.9")), int(E("MB", "4"))
 BREVITY = float(E("BREVITY", "0.3" if BASE_DIR else "0"))   # Qwen3.5 rambles: shorter right answers score higher
 # not for maths and code: there the working is what gets the answer right (Bit 4B after session 1, told to be
 # brief, wrote 52 tokens on GSM8K and fell from 80% to 65%)
+GEC_NEAR = float(E("GEC_NEAR", "0.8"))       # grammar: a near miss's share of its score (exact fixes fell 9 to 7)
 BREVITY_KINDS = set(E("BREVITY_KINDS", "claims,choice,pushback,facts,grammar,translate").split(","))
-# prompts per step, by kind: coding, maths and claims weigh most (session 1, steps 1-628, was maths 2, code 2,
-# claims 2, choice 1, pushback 1, at lr 2e-5)
-MIX = ({"maths": 2, "code": 1, "apps": 2, "claims": 2, "choice": 1, "facts": 1, "grammar": 1, "translate": 1} if not SMOKE else
+# facts: the reward for "I don't know" (right 1, wrong 0; 0 turns it off). 0.2, not higher: it only pays to abstain
+# where a guess is right less than 1 time in 5, so answers the model does know aren't given up
+ABSTAIN_R = float(E("ABSTAIN", "0.2"))
+# prompts per step, by kind (GRPO_MIX="maths:2,code:2,..." to change it). Bit 4B steps 1-274 were maths 2, code 1,
+# apps 2, claims 2, choice 1, facts 1, grammar 1, translate 1. From step 275 no kind weighs less than before (every
+# check should go up, none down), and the ones furthest from where they could be weigh more: code (HumanEval 127 of
+# 164, Qwen3.5-4B gets 131), facts (now with "I don't know") and grammar (exact fixes fell from 9 to 7).
+# Bit 2B Liquid session 1 (steps 1-628) was maths 2, code 2, claims 2, choice 1, pushback 1, at lr 2e-5.
+_MIX = E("MIX", "maths:2,code:2,apps:2,claims:2,choice:1,facts:2,grammar:2,translate:1")
+MIX = ({k: int(v) for k, v in (x.split(":") for x in _MIX.split(","))} if not SMOKE else
        dict.fromkeys(("maths", "code", "apps", "claims", "choice", "pushback", "facts", "grammar", "translate"), 1))
 MAXNEW = {"maths": N(400, 40), "code": N(512, 64), "apps": N(512, 64), "claims": N(160, 24), "choice": N(96, 16),
           "pushback": N(96, 16), "facts": N(96, 16), "grammar": N(160, 32), "translate": N(96, 24)}
@@ -103,6 +117,10 @@ if not NO_UPLOAD and not os.path.exists(F["state"]):
         except Exception:
             pass
 LOGF = open(F["log"], "a")
+try:                    # the GPU quota left this week, set from outside: DEST/budget_h.txt in the work repo wins
+    B = float(open(hf_hub_download(REPO, f"{DEST}/budget_h.txt", token=TOK, local_dir=f"{WORK}/prev")).read())
+except Exception:
+    pass
 
 
 def log(*a):
@@ -179,6 +197,7 @@ if tok.pad_token is None:
     tok.pad_token = tok.eos_token
 EOS = ("<|im_end|>", "<|endoftext|>")
 EOS_IDS = [i for e in EOS for i in [tok.convert_tokens_to_ids(e)] if isinstance(i, int) and tok.convert_ids_to_tokens(i) == e]
+IDK_IDS = tok("I don't know.", add_special_tokens=False)["input_ids"] + EOS_IDS[:1]    # the added facts answer
 TOK_LOCK = threading.Lock()                           # the fast tokenizer can't pad from two threads at once
 
 results = json.load(open(F["results"])) if os.path.exists(F["results"]) else {}
@@ -518,13 +537,28 @@ def qa_norm(x):
     return " ".join(w for w in x.split() if w not in ("a", "an", "the"))
 
 
-def fact_score(reply, answers):
-    """1 if an accepted answer is in the reply's first line and that line is at most 30 words (no listing guesses)."""
+ABSTAIN = re.compile(r"\b(?:i (?:do not|don't|dont) know|i'?m not (?:sure|certain)|i am not (?:sure|certain)|not sure|"
+                     r"no idea|i'?m unsure|i am unsure|i (?:can't|cannot|couldn't) (?:say|recall|tell|answer)|"
+                     r"i (?:don't|do not) have (?:that |this |enough |reliable )?(?:info|information|data|knowledge))\b", re.I)
+GUESS = re.compile(r"\b(?:maybe|perhaps|probably|possibly|might|could be|i think|i believe|likely|guess)\b", re.I)
+IDK = "I don't know."
+
+
+def fact_kind(reply, answers):
+    """"right" if an accepted answer is in the reply's first line and that line is at most 30 words (no listing
+    guesses); "abstain" for a plain "I don't know" (at most 15 words, no guess in it); else "wrong"."""
     a = one_line(reply)
-    if len(a.split()) > 30:
-        return 0.0
-    a = f" {qa_norm(a)} "
-    return float(any(f" {qa_norm(x)} " in a for x in answers if qa_norm(x)))
+    if len(a.split()) <= 30 and any(f" {qa_norm(x)} " in f" {qa_norm(a)} " for x in answers if qa_norm(x)):
+        return "right"
+    if ABSTAIN.search(a) and not GUESS.search(a) and len(a.split()) <= 15:
+        return "abstain"
+    return "wrong"
+
+
+def fact_score(reply, answers):
+    """1 right, ABSTAIN_R (0.2) for "I don't know", 0 wrong: a guess pays only when it is right more than 1 time in
+    5, so the model learns to say it doesn't know rather than make something up."""
+    return {"right": 1.0, "abstain": ABSTAIN_R, "wrong": 0.0}[fact_kind(reply, answers)]
 
 
 def picked(reply, options):
@@ -551,8 +585,9 @@ def score(t, s):
         return apps_score(s["text"], t)
     if k == "facts":
         return fact_score(s["text"], t["answers"])
-    if k == "grammar":
-        return fix_score(one_line(s["text"]), t["src"], t["tgt"])
+    if k == "grammar":                  # training only: a near miss earns less, so the exact fix stands out
+        v = fix_score(one_line(s["text"]), t["src"], t["tgt"])
+        return v if v == 1.0 else GEC_NEAR * v
     if k == "translate":
         return chrf(one_line(s["text"]), t["refs"])
     if k == "claims":
@@ -781,13 +816,18 @@ def check(tag):
     return res
 
 
+def check_facts(tag):
+    """Natural Questions dev, greedy: right, "I don't know" and wrong (a wrong answer is a made-up one)."""
+    outs = gen([chat([{"role": "user", "content": fact_ask(r["question"])}], False) for r in NQ_DEV], N(96, 16), bs=16)
+    c = Counter(fact_kind(a, r["answer"]) for r, (a, _) in zip(NQ_DEV, outs))
+    log(tag, "facts (Natural Questions dev)", c["right"], "/", len(NQ_DEV), f"| I don't know {c['abstain']}, wrong {c['wrong']}")
+    return {"right": c["right"], "n": len(NQ_DEV), "abstain": c["abstain"], "wrong": c["wrong"]}
+
+
 def check_more(tag):
     """Facts (Natural Questions dev), grammar (CoEdIT validation) and translation (Tatoeba dev); greedy."""
     res = {}
-    outs = gen([chat([{"role": "user", "content": fact_ask(r["question"])}], False) for r in NQ_DEV], N(96, 16), bs=16)
-    ok = int(sum(fact_score(a, r["answer"]) for r, (a, _) in zip(NQ_DEV, outs)))
-    res["facts_nq_dev200"] = {"right": ok, "n": len(NQ_DEV)}
-    log(tag, "facts (Natural Questions dev)", ok, "/", len(NQ_DEV))
+    res["facts_nq_dev200"] = check_facts(tag)
     pairs = [gec_split(r["src"]) for r in GEC_DEV]
     outs = gen([chat([{"role": "user", "content": GEC_ASK.format(i=i, x=x)}], False) for i, x in pairs], N(160, 32), bs=16)
     sc = [fix_score(one_line(a), x, r["tgt"].strip()) for r, (_, x), (a, _) in zip(GEC_DEV, pairs, outs)]
@@ -836,6 +876,11 @@ if "facts_nq_dev200" not in results[REF]:          # checks added in session 2: 
     results[REF].update(check_more(REF))
     save_results()
     upload(["results", "log"], f"GRPO: {REF} checked on facts, grammar and translation")
+if "abstain" not in results[REF]["facts_nq_dev200"]:    # the facts check counts "I don't know" from round 2 on
+    set_scale(loras, 0.0)
+    results[REF]["facts_nq_dev200"] = check_facts(REF)
+    save_results()
+    upload(["results", "log"], f"GRPO: {REF} facts checked with I don't know")
 
 # ---------------------------------------------------------------- GRPO training
 TRAIN_UNTIL = B - N(float(E("CHECK_H", "1.0")), 0.1)    # the last hour (GRPO_CHECK_H) checks and uploads
@@ -914,10 +959,16 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         for i, o in zip(idx, outs):
             samples[i] = o
     t_gen = time.time() - t_step
+    if ABSTAIN_R > 0:
+        for t, ss in zip(tasks, samples):
+            if t["kind"] == "facts" and len(ss) > 1 and not any(fact_kind(s["text"], t["answers"]) == "abstain" for s in ss):
+                ss[-1] = {"ids": IDK_IDS, "text": IDK, "done": True, "added": True}
     rewards = [list(pool.map(lambda s, t=t: score(t, s), ss)) for t, ss in zip(tasks, samples)]
     items = []                                     # (prompt ids, completion ids, advantage)
     for t, ss, rs in zip(tasks, samples, rewards):
-        stats["r_" + t["kind"]] += rs               # logged before the length term: the scores themselves
+        stats["r_" + t["kind"]] += [r for r, s in zip(rs, ss) if not s.get("added")]   # before the length term
+        if t["kind"] == "facts":
+            stats["idk"] += [fact_kind(s["text"], t["answers"]) == "abstain" for s in ss if not s.get("added")]
         if t["kind"] in BREVITY_KINDS:
             rs = [r * (1 - BREVITY * min(1.0, len(s["ids"]) / MAXNEW[t["kind"]])) if r > 0 else r
                   for r, s in zip(rs, ss)]
@@ -931,7 +982,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
             if s["ids"]:
                 items.append((pi, s["ids"], r - mean))
     for t, ss in zip(tasks, samples):
-        stats["len"] += [len(s["ids"]) for s in ss]
+        stats["len"] += [len(s["ids"]) for s in ss if not s.get("added")]
     t0 = time.time()
     if items:
         model.train()
@@ -969,7 +1020,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     if state["step"] % N(10, 1) == 0 or state["step"] <= 3:     # the first steps one by one: their timing
         mean = lambda v: sum(v) / max(1, len(v))
         log(f"step {state['step']}: reward " + " ".join(f"{k[2:]} {mean(v):.2f}" for k, v in sorted(stats.items()) if k.startswith("r_")) +
-            f" | no signal {mean(stats['flat']):.0%} | KL {mean(stats['kl']):.4f} | length {mean(stats['len']):.0f}"
+            f" | own I don't know {mean(stats['idk']):.0%} | no signal {mean(stats['flat']):.0%} | KL {mean(stats['kl']):.4f} | length {mean(stats['len']):.0f}"
             f" | {mean(stats['t_gen']):.0f} s sampling, {mean(stats['t_train']):.0f} s training per step")
         stats = defaultdict(list)
     if state["step"] % N(50, 2) == 0:            # how the held-out claims are going
