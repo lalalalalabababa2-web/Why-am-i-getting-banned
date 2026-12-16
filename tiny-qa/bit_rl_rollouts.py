@@ -10,13 +10,16 @@ bit_cpu_sft_data.py's training-split pools (decontaminated against every check s
   maths      the final number is right            code     MBPP tests pass
   claims     the yes / no is right                facts    right 1, wrong 0, "I don't know." IDK_REWARD
   grammar    the bench's fix score                translate chrF against the reference
-facts groups also get one "I don't know." candidate, so a question the model mostly misses pulls towards abstaining
-and one it mostly knows pulls away from it. grammar / translate groups also get the reference answer (score 1).
+With RL_IDK_CANDIDATE=1, facts groups also get one "I don't know." candidate (off by default: in round 1 the
+model missed most training fact questions, the candidate won 227 of 261 groups, and the trained model then abstained
+on nearly every fact question, including ones it knew: nq 47 -> 7 of 200).
+grammar / translate groups also get the reference answer (score 1).
 These extra candidates are weighted against the model's own mean but are not part of it, so a good own answer is not
 pushed down just because the reference scores higher.
 Two answers first; when both score full marks the group is skipped (nothing to learn), else two more.
 An answer cut off by the token limit scores 0. Groups are saved as they finish (OUT.all), so a stopped run carries on.
 Env: RL_SEED (23), RL_K (4 answers per group), RL_TEMP (0.9), RL_PAR (8 requests in flight), RL_IDK_REWARD (0.2),
+     RL_IDK_CANDIDATE (0),
      RL_SIZES (JSON, per-kind prompt counts).
 Each OUT line: {"kind", "msgs", "answer", "w"}.
 """
@@ -34,6 +37,7 @@ L, B = D.L, D.B
 E = lambda k, d: os.environ.get("RL_" + k, d)
 SEED, K, TEMP = int(E("SEED", "23")), int(E("K", "4")), float(E("TEMP", "0.9"))
 PAR, IDK_R = int(E("PAR", "8")), float(E("IDK_REWARD", "0.2"))
+IDK_CAND = E("IDK_CANDIDATE", "0") == "1"
 SIZES = {"grammar": 160, "translate": 192, "facts": 240, "maths": 280, "code": 100, "claims": 80}
 SIZES |= json.loads(E("SIZES", "{}"))
 MAXTOK = {"maths": B.CHAT_TOKENS, "code": B.CHAT_TOKENS, "facts": 96, "claims": 160, "grammar": 160, "translate": 96}
@@ -83,7 +87,7 @@ def group(t):
         a, done = sample(t["msgs"], MAXTOK[t["kind"]])
         a = L.answer_part(a)                          # the reply after the (empty) think block the prompt already has
         c.append({"a": a, "r": score(t, a, done), "own": True})
-    if t["kind"] == "facts":
+    if t["kind"] == "facts" and IDK_CAND:
         c.append({"a": IDK, "r": IDK_R, "own": False})
     elif t["kind"] in ("grammar", "translate"):
         c.append({"a": t["answer"].strip(), "r": 1.0, "own": False})
