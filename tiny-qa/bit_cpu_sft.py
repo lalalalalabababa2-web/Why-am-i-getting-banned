@@ -9,6 +9,8 @@ bf16 weights with autocast (the CPU's AMX units do the matmuls), LoRA weights an
 checkpointing, loss on the reply tokens only, the reply in the chat template's no-thinking form, exactly as the app
 asks. Saves OUT_DIR/lora.safetensors every SAVE steps and at the end; a stopped run carries on from it.
 Env: LR (default 5e-5), ACCUM (8), SAVE (10), MAXLEN (768), LIMIT (first N lines, for a speed check).
+A line may carry a weight "w" (default 1): its reply's loss is multiplied by it, so bit_rl_rollouts.py's lines
+(w = the answer's score minus its group's mean) make this a policy-gradient RL step: minus weights push answers down.
 """
 import json
 import math
@@ -49,7 +51,7 @@ for r in rows:
     pi = tok(p, add_special_tokens=False)["input_ids"]
     ai = tok(r["answer"].strip() + END, add_special_tokens=False)["input_ids"]
     if len(pi) + len(ai) <= MAXLEN:
-        ex.append((pi, ai, r["kind"]))
+        ex.append((pi, ai, r["kind"], float(r.get("w", 1.0))))
 log(f"{len(ex)} of {len(rows)} examples fit in {MAXLEN} tokens; kinds",
     {k: sum(e[2] == k for e in ex) for k in sorted({e[2] for e in ex})})
 
@@ -105,7 +107,8 @@ def save(step):
     out = {}
     for n, l in loras.items():
         out[n + ".lora_a"], out[n + ".lora_b"] = l.a.detach().contiguous(), l.b.detach().contiguous()
-    save_file(out, resume + ".tmp", metadata={"rank": "16", "alpha": "32"})
+    rank = next(iter(loras.values())).a.shape[0]
+    save_file(out, resume + ".tmp", metadata={"rank": str(rank), "alpha": str(2 * rank)})   # scale 2, as loaded
     os.replace(resume + ".tmp", resume)
     torch.save(opt.state_dict(), os.path.join(OUT, "opt.pt"))
     json.dump({"step": step, "total": total}, open(os.path.join(OUT, "state.json"), "w"))
@@ -119,13 +122,13 @@ while step < total:
     batch, loss_sum, ntok = order[step * ACCUM:(step + 1) * ACCUM], 0.0, 0
     n_ans = sum(len(ex[i][1]) for i in batch)
     for i in batch:
-        pi, ai, _ = ex[i]
+        pi, ai, _, w = ex[i]
         ids = torch.tensor([pi + ai])
         lab = torch.tensor([[-100] * len(pi) + ai])
         with torch.autocast("cpu", dtype=torch.bfloat16):
             logits = m(input_ids=ids, logits_to_keep=len(ai) + 1).logits[:, :-1].float()
         loss = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), lab[:, -len(ai):].reshape(-1),
-                                                 reduction="sum") / n_ans
+                                                 reduction="sum") * w / n_ans
         loss.backward()
         loss_sum += loss.item() * n_ans
         ntok += len(ai)

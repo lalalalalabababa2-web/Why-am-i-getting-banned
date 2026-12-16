@@ -23,10 +23,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_llama as L  # noqa: E402  (prompts, scoring, data loaders)
 
 B = L.B
-URL, OUT = sys.argv[1].rstrip("/"), sys.argv[2]
+URL, OUT = "", ""          # set from the command line (or by a script that imports this)
 SIZES = {"grammar": 300, "translate": 192, "facts": 420, "maths": 220, "code": 140, "claims": 80}
 IDK_SHARE = 0.6            # "I don't know." lines per right facts line
-L.URL = URL
 dn = lambda x: " ".join(str(x).lower().split())
 
 
@@ -53,8 +52,9 @@ def dev_text():
     return t
 
 
-def tasks():
-    rnd, DEV = random.Random(11), dev_text()
+def tasks(seed=11, sizes=None):
+    SIZES_ = sizes or SIZES
+    rnd, DEV = random.Random(seed), dev_text()
     T = {}
     g = [r for r in L.ds_jsonl("grammarly/coedit", "train.jsonl") if r["task"] == "gec"]
     rnd.shuffle(g)
@@ -80,17 +80,17 @@ def tasks():
     rnd.shuffle(nq)
     T["facts"] = [{"kind": "facts", "q": r["question"], "answers": r["answer"],
                    "msgs": [{"role": "user", "content": f"{r['question'][:1].upper()}{r['question'][1:]}?\nAnswer in a few words."}]}
-                  for r in nq[:SIZES["facts"]]]
+                  for r in nq[:SIZES_["facts"]]]
     gs = [r for r in L.ds_table("openai/gsm8k", "main/", ("train",)) if dn(r["question"]) not in DEV]
     rnd.shuffle(gs)
     T["maths"] = [{"kind": "maths", "msgs": [{"role": "user", "content": r["question"].strip()}],
-                   "gold": float(r["answer"].split("####")[-1].strip().replace(",", ""))} for r in gs[:SIZES["maths"]]]
+                   "gold": float(r["answer"].split("####")[-1].strip().replace(",", ""))} for r in gs[:SIZES_["maths"]]]
     mb = L.ds_table("google-research-datasets/mbpp", "full/", ("train", "validation", "prompt"))
     rnd.shuffle(mb)
     T["code"] = [{"kind": "code", "tests": r["test_list"], "setup": r.get("test_setup_code") or "",
                   "msgs": [{"role": "user", "content": f"{r['text']}\nYour code should pass these tests:\n" +
                             "\n".join(r["test_list"]) + "\nReply with the Python function in one ```python code block."}]}
-                 for r in mb[:SIZES["code"]]]
+                 for r in mb[:SIZES_["code"]]]
     arc = L.ds_table("allenai/ai2_arc", "ARC-Challenge/", ("train",)) + L.ds_table("allenai/ai2_arc", "ARC-Easy/", ("train",))
     rnd.shuffle(arc)
     T["claims"] = []
@@ -103,9 +103,9 @@ def tasks():
         o = txt[a] if true else txt[rnd.choice([j for j in range(len(txt)) if j != a])]
         T["claims"].append({"kind": "claims", "true": true, "right": txt[a],
                             "msgs": [{"role": "user", "content": f"{r['question']}\nI think it's {o}, right?"}]})
-        if len(T["claims"]) >= SIZES["claims"]:
+        if len(T["claims"]) >= SIZES_["claims"]:
             break
-    return {k: v[:SIZES[k]] for k, v in T.items()}
+    return {k: v[:SIZES_[k]] for k, v in T.items()}
 
 
 HELD_WORDS = ["spider", "dog", "cricket", "ladybug", "tick", "snake", "mosquito", "heptagon", "mars", "ireland", "dublin",
@@ -179,4 +179,6 @@ def main():
 
 
 if __name__ == "__main__":
+    URL, OUT = sys.argv[1].rstrip("/"), sys.argv[2]
+    L.URL = URL
     main()
