@@ -1,5 +1,6 @@
 // sdtest <model> <prompt> <out.ppm> [width height steps cfg seed threads sampler taesd scheduler llm vae]
 // With an llm (text encoder) given, <model> is the diffusion model of a model in parts (FLUX.2 klein, Z-Image).
+#include <algorithm>
 #include "stable-diffusion.h"
 #include <chrono>
 #include <cmath>
@@ -68,6 +69,11 @@ int main(int argc, char ** argv) {
         gp.vae_tiling_params.enabled = true;
         gp.vae_tiling_params.tile_size_w = gp.vae_tiling_params.tile_size_h = 320;
         gp.vae_tiling_params.target_overlap = 0.2f;
+    }
+    if (std::getenv("SDTEST_SKIP") && steps >= 10) {  // as the app's "Skip similar steps"
+        sd_cache_params_init(&gp.cache);
+        gp.cache.mode = SD_CACHE_SPECTRUM;
+        gp.cache.spectrum_warmup_steps = std::max(3, steps / 5);
     }
     sd_set_generation_progress_callback(ctx, gen_progress_cb, nullptr);
     sd_set_preview_callback(preview_cb, PREVIEW_PROJ, 1, true, false, nullptr);
