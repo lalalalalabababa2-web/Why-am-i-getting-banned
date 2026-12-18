@@ -99,6 +99,39 @@ object GgufScan {
         }
     }
 
+    /**
+     * The tensors in a GGUF file: each name with its dimensions (GGUF order: the first is the
+     * innermost). Throws if it is not a GGUF file. Reads only the header.
+     */
+    fun tensors(file: File): List<Pair<String, LongArray>> {
+        BufferedInputStream(FileInputStream(file), 1 shl 16).use { input ->
+            val d = DataInputStream(input)
+            val magic = ByteArray(4)
+            d.readFully(magic)
+            require(String(magic, Charsets.US_ASCII) == "GGUF") { "not a GGUF file" }
+            val version = d.u32()
+            require(version in 2..3) { "GGUF version $version" }
+            val nTensors = d.u64()
+            val nKv = d.u64()
+            require(nTensors in 0..1_000_000 && nKv in 0..1_000_000) { "bad header" }
+            repeat(nKv.toInt()) {
+                d.str()
+                d.skipValue(d.u32())
+            }
+            val out = ArrayList<Pair<String, LongArray>>(nTensors.toInt())
+            for (i in 0 until nTensors.toInt()) {
+                val name = d.str()
+                val nd = d.u32()
+                require(nd in 0..8) { "bad tensor" }
+                val dims = LongArray(nd.toInt()) { d.u64() }
+                d.u32()  // type
+                d.u64()  // offset
+                out += name to dims
+            }
+            return out
+        }
+    }
+
     private class CountingInput(private val inner: InputStream) : InputStream() {
         var count = 0L
         override fun read(): Int = inner.read().also { if (it >= 0) count++ }

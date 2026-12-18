@@ -276,6 +276,27 @@ class Settings(context: Context) {
         get() = int("picture_shape", 0)
         set(v) = put("picture_shape", v)
 
+    /** How many pictures one tap makes (1 to 4, each with its own seed). */
+    var pictureCount: Int
+        get() = int("picture_count", 1).coerceIn(1, 4)
+        set(v) = put("picture_count", v.coerceIn(1, 4))
+
+    /** The user's own words kept out of every picture. */
+    var pictureAvoid: String
+        get() = str("picture_avoid", "")
+        set(v) = put("picture_avoid", v)
+
+    /** Guidance picked for a model (null: the model's own). */
+    fun pictureCfg(id: String): Float? = prefs.getFloat("picture_cfg_$id", -1f).takeIf { it > 0f }
+    fun setPictureCfg(id: String, v: Float?) = prefs.edit().apply {
+        if (v == null) remove("picture_cfg_$id") else putFloat("picture_cfg_$id", v)
+    }.apply()
+
+    /** How much a photo to start from is changed: 0 light, 1 medium, 2 strong. */
+    var photoStrength: Int
+        get() = int("photo_strength", 1).coerceIn(0, 2)
+        set(v) = put("photo_strength", v)
+
     // ---- sampling
     var useRecommendedSampling: Boolean
         get() = bool("recommended_sampling", true)

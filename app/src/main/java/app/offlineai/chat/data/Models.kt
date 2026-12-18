@@ -900,7 +900,10 @@ class ModelStore(private val context: Context) {
         val part = localUri?.let { Uri.parse(it).path }?.let { File(it) } ?: File(dir, "$fileName.part")
         // The size the server announced is the reference; a file cut short is caught here.
         // the pictures' tiny decoder is not a GGUF file: only its size is checked
-        val problem = if (fileName.endsWith(".safetensors") || fileName.endsWith(".litertlm") || folderOf(fileName) != null) {
+        val problem = if (fileName.startsWith("pictures/custom/") || fileName.startsWith("pictures/loras/")) {
+            // a picture model or LoRA the user brought: GGUF or safetensors, read again once in place
+            if (serverSize > 0 && part.length() != serverSize) "The download is incomplete. Try again." else checkModelFile(part)
+        } else if (fileName.endsWith(".safetensors") || fileName.endsWith(".litertlm") || folderOf(fileName) != null) {
             if (serverSize > 0 && part.length() != serverSize) "The download is incomplete. Try again." else null
         } else {
             checkGguf(part, if (serverSize > 0) serverSize else null)
@@ -1064,6 +1067,57 @@ class ModelStore(private val context: Context) {
                         }
                     } else null) ?: run {
                         val target = File(dir, name)
+                        target.delete()
+                        if (part.renameTo(target)) null else "The file could not be moved into place."
+                    }
+                }
+            } catch (e: Exception) {
+                e.message ?: "The file could not be copied."
+            }
+            if (error != null) part.delete()
+            main.post { onDone(error) }
+        }.start()
+    }
+
+    /** A picked file's name and size, as its provider says (either may be missing). */
+    fun nameAndSize(uri: Uri): Pair<String?, Long> {
+        var name: String? = null
+        var size = -1L
+        try {
+            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val si = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (ni >= 0) name = c.getString(ni)
+                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                }
+            }
+        } catch (e: Exception) {
+            // the copy still works without them
+        }
+        return name to size
+    }
+
+    /**
+     * Copies a picked file into the models folder as [key] (a picture model or LoRA the user
+     * brought), checking it is a GGUF or safetensors file. Runs on its own thread; [onDone] gets
+     * what went wrong, or null.
+     */
+    fun importAs(uri: Uri, key: String, size: Long, onProgress: (Long, Long) -> Unit, onDone: (String?) -> Unit) {
+        Thread {
+            val target = File(dir, key)
+            target.parentFile?.mkdirs()
+            val part = File(dir, "$key.part")
+            val error = try {
+                val free = freeBytes()
+                if (size > 0 && free in 0 until size + 64L * 1024 * 1024) {
+                    "Not enough free space for this file."
+                } else {
+                    context.contentResolver.openInputStream(uri).use { input ->
+                        if (input == null) throw IllegalStateException("The file could not be opened.")
+                        pump(input, part, progress(size, onProgress))
+                    }
+                    checkModelFile(part) ?: run {
                         target.delete()
                         if (part.renameTo(target)) null else "The file could not be moved into place."
                     }
@@ -1293,6 +1347,26 @@ class ModelStore(private val context: Context) {
             }
         }
 
+        /** A GGUF or safetensors file (what the picture engine reads); why not, or null. */
+        fun checkModelFile(file: File): String? {
+            if (!file.isFile) return "The file is missing."
+            return try {
+                RandomAccessFile(file, "r").use { f ->
+                    if (f.length() < 1024) return "The file is too small to be a model (the link may lead to a web page)."
+                    val head = ByteArray(9)
+                    f.readFully(head)
+                    if (String(head, 0, 4, Charsets.US_ASCII) == "GGUF") return null
+                    var len = 0L
+                    for (i in 7 downTo 0) len = (len shl 8) or (head[i].toLong() and 0xff)
+                    if (len in 2 until f.length() && head[8] == '{'.code.toByte()) null
+                    else "This is not a .safetensors or .gguf model file. If it came from a link, the link has to lead to " +
+                        "the file itself (on Hugging Face, the download arrow next to the file; on Civitai, the Download button's link)."
+                }
+            } catch (e: Exception) {
+                "The file could not be read."
+            }
+        }
+
         /** Turns a pasted link into a direct file link and a file name, or explains what is wrong. */
         fun parseLink(raw: String): Pair<String, String>? {
             var url = raw.trim()
@@ -1317,7 +1391,8 @@ class ModelStore(private val context: Context) {
             DownloadManager.ERROR_UNHANDLED_HTTP_CODE -> "The server stopped the download. Try again."
             DownloadManager.ERROR_CANNOT_RESUME -> "The download could not resume. Start it again."
             404 -> "The file was not found at that link."
-            401, 403 -> "That file needs a sign-in on Hugging Face, so it cannot be downloaded here."
+            401, 403 -> "That file needs a sign-in on its site (Hugging Face or Civitai), so it cannot be downloaded here. " +
+                "Download it in your browser and add it from the file instead."
             else -> "The download failed (code $reason)."
         }
 

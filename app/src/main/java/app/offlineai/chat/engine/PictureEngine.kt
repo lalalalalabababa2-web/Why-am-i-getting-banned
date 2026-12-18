@@ -46,6 +46,19 @@ object PictureEngine {
         /** The flow shift (video models; 0 for the library's default). */
         val shift: Float = 0f,
         val videoOut: java.io.File? = null,
+        /**
+         * A photo to start from, already at [width] x [height]: redrawn from (img2img, [strength]
+         * of it changes, 0 to 1), or looked at by an editing model ([photoAsReference], FLUX.2 klein).
+         */
+        val photo: Bitmap? = null,
+        val strength: Float = 0.6f,
+        val photoAsReference: Boolean = false,
+        /** LoRAs: file path to weight. */
+        val loras: List<Pair<String, Float>> = emptyList(),
+        /** CLIP layers skipped (0: the model's own). */
+        val clipSkip: Int = 0,
+        /** Where the photo is handed over as raw RGB (the engine's own cache folder). */
+        val scratch: java.io.File? = null,
     )
 
     interface Events {
@@ -69,8 +82,11 @@ object PictureEngine {
         val model: String, val decoder: String? = null, val llm: String? = null, val vae: String? = null,
         /** Wan's text encoder (UMT5-XXL). */
         val t5: String? = null,
+        /** Weights converted as they load ("q8_0", "q4_0"; "" as in the file): for big full-precision files. */
+        val wtype: String = "",
     ) {
         fun spec(): String = JSONObject().apply {
+            if (wtype.isNotEmpty()) put("wtype", wtype)
             if (llm != null || t5 != null) put("diffusion", model) else put("model", model)
             if (llm != null) put("llm", llm)
             if (t5 != null) put("t5xxl", t5)
@@ -84,7 +100,7 @@ object PictureEngine {
         stopped = false
         worker.execute {
             val t0 = System.currentTimeMillis()
-            val key = "${files.model}|${files.decoder.orEmpty()}|${files.llm.orEmpty()}|${files.vae.orEmpty()}|${files.t5.orEmpty()}|$threads"
+            val key = "${files.model}|${files.decoder.orEmpty()}|${files.llm.orEmpty()}|${files.vae.orEmpty()}|${files.t5.orEmpty()}|${files.wtype}|$threads"
             var error: String? = null
             if (loadedKey != key) {
                 loadedKey = ""
@@ -106,6 +122,22 @@ object PictureEngine {
                     .put("tiled", request.tiled)
                     .put("frames", request.frames)
                     .put("shift", request.shift.toDouble())
+                if (request.clipSkip > 0) json.put("clip_skip", request.clipSkip)
+                if (request.loras.isNotEmpty()) {
+                    json.put("loras", org.json.JSONArray().apply {
+                        request.loras.forEach { (path, w) -> put(JSONObject().put("path", path).put("weight", w.toDouble())) }
+                    })
+                }
+                val photo = request.photo
+                var raw: java.io.File? = null
+                if (photo != null && request.scratch != null) {
+                    raw = java.io.File(request.scratch, "photo-${System.nanoTime()}.rgb")
+                    val ok = runCatching { writeRgb(photo, raw) }.isSuccess
+                    if (!ok) error = "The photo to start from could not be prepared."
+                    val im = JSONObject().put("path", raw.path).put("width", photo.width).put("height", photo.height)
+                    if (request.photoAsReference) json.put("refs", org.json.JSONArray().put(im))
+                    else json.put("init", im).put("strength", request.strength.toDouble())
+                }
                 val listener = object : PictureListener {
                     override fun onProgress(stage: String, done: Long, total: Long) {
                         main.post { events.onProgress(stage, done, total) }
@@ -116,7 +148,8 @@ object PictureEngine {
                         main.post { events.onPreview(bmp) }
                     }
                 }
-                val out = nativeGenerate(json.toString().toByteArray(), listener)
+                val out = if (error == null) nativeGenerate(json.toString().toByteArray(), listener) else null
+                raw?.delete()
                 if (out != null && request.frames > 0 && out.size > 4) {
                     // [width, height, frames, fps, pixels of every frame...]
                     val w = out[0]
@@ -134,7 +167,7 @@ object PictureEngine {
                     val w = out[0]
                     val h = out[1]
                     picture = Bitmap.createBitmap(out, 2, w, w, h, Bitmap.Config.ARGB_8888)
-                } else {
+                } else if (error == null) {
                     // empty when it was cancelled
                     error = String(nativeLastError()).ifBlank { null }
                 }
@@ -142,6 +175,27 @@ object PictureEngine {
             val ms = System.currentTimeMillis() - t0
             busy = false
             main.post { events.onDone(picture, error, ms) }
+        }
+    }
+
+    /** A bitmap as raw RGB bytes, row by row (what pictures.cpp reads). */
+    private fun writeRgb(b: Bitmap, to: java.io.File) {
+        to.parentFile?.mkdirs()
+        val w = b.width
+        val h = b.height
+        val row = IntArray(w)
+        val out = ByteArray(w * 3)
+        java.io.BufferedOutputStream(to.outputStream(), 1 shl 16).use { o ->
+            for (y in 0 until h) {
+                b.getPixels(row, 0, w, 0, y, w, 1)
+                for (x in 0 until w) {
+                    val c = row[x]
+                    out[x * 3] = (c shr 16 and 255).toByte()
+                    out[x * 3 + 1] = (c shr 8 and 255).toByte()
+                    out[x * 3 + 2] = (c and 255).toByte()
+                }
+                o.write(out)
+            }
         }
     }
 

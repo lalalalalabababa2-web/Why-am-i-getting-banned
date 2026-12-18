@@ -4,7 +4,9 @@ import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Outline
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +16,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.util.LruCache
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -22,6 +25,8 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -32,6 +37,8 @@ import app.offlineai.chat.App
 import app.offlineai.chat.R
 import app.offlineai.chat.data.Disguise
 import app.offlineai.chat.data.ModelStore
+import app.offlineai.chat.data.MyPictures
+import app.offlineai.chat.data.PhotoMode
 import app.offlineai.chat.data.Picture
 import app.offlineai.chat.data.PictureCatalog
 import app.offlineai.chat.data.PictureModel
@@ -39,6 +46,7 @@ import app.offlineai.chat.data.PictureStyles
 import app.offlineai.chat.engine.PictureEngine
 import app.offlineai.chat.engine.PictureJobs
 import java.io.File
+import java.util.concurrent.Executors
 import kotlin.random.Random
 
 /**
@@ -76,6 +84,27 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     /** A video's length (only for video models). */
     private lateinit var lengthChip: TextView
     private var lastSeed = 0L
+    /** Start from a photo, and the composer's other options. */
+    private lateinit var photoChip: TextView
+    private lateinit var moreChip: TextView
+    /** The photo to start from (its long side at most 1024 px), or null. */
+    private var photo: Bitmap? = null
+    /** A file being copied in, as shown in the studio card ("Copying … 40%"). */
+    private var importing: String? = null
+    /** The user's models and LoRAs whose files are being read right now. */
+    private val checking = mutableSetOf<String>()
+    /** Reading files and pictures off the main thread. */
+    private val background = Executors.newSingleThreadExecutor { r -> Thread(r, "pictures-ui").apply { priority = Thread.NORM_PRIORITY - 1 } }
+
+    private val pickModelFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) importFile(uri, lora = false)
+    }
+    private val pickLoraFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) importFile(uri, lora = true)
+    }
+    private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        if (uri != null) loadPhoto(uri)
+    }
     private val poll = object : Runnable {
         override fun run() {
             refreshSetup()
@@ -143,6 +172,11 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         // in sight: a finished picture shows here instead of in a notification
         jobs.screenVisible = true
         onPicturesChanged()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        background.shutdown()
     }
 
     override fun onStop() {
@@ -237,10 +271,14 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         shapeChip = chip("") { pickShape() }
         stepsChip = chip("") { pickSteps() }
         lengthChip = chip("") { pickLength() }
+        photoChip = chip("") { photoSheet() }
+        moreChip = chip("") { options() }
+        chips.addView(photoChip)
         chips.addView(styleChip)
         chips.addView(shapeChip)
         chips.addView(lengthChip)
         chips.addView(stepsChip)
+        chips.addView(moreChip)
         wrap.addView(chips, lp(MATCH, WRAP))
 
         val box = LinearLayout(this).apply {
@@ -298,7 +336,25 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         stepsChip.text = if (m == null) "Steps" else "Steps: ${stepsFor(m)}"
         lengthChip.visibility = if (m?.video == true) View.VISIBLE else View.GONE
         lengthChip.text = "Length: ${lengthName(app.settings.wanFrames)}"
-        prompt.hint = if (m?.video == true) "Describe a video" else "Describe a picture"
+        val mode = m?.photoMode ?: PhotoMode.NONE
+        photoChip.visibility = if (mode == PhotoMode.NONE) View.GONE else View.VISIBLE
+        photoChip.text = when {
+            photo == null -> "+ Photo"
+            mode == PhotoMode.REFERENCE -> "Photo: edit"
+            else -> "Photo: " + STRENGTHS[app.settings.photoStrength].first
+        }
+        val lorasOn = if (m != null) MyPictures.activeLoras(m, app.models.dir).size else 0
+        moreChip.text = listOfNotNull(
+            "More",
+            "×${app.settings.pictureCount}".takeIf { app.settings.pictureCount > 1 && m?.video != true },
+            "$lorasOn LoRA${if (lorasOn > 1) "s" else ""}".takeIf { lorasOn > 0 },
+        ).joinToString(" · ")
+        prompt.hint = when {
+            m?.video == true -> "Describe a video"
+            photo != null && mode == PhotoMode.REFERENCE -> "Say what to change in the photo"
+            photo != null && mode == PhotoMode.REDRAW -> "Describe the new picture"
+            else -> "Describe a picture"
+        }
     }
 
     // ------------------------------------------------------------------ models
@@ -315,7 +371,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
 
     /** Memory [m] needs at its own size even when the picture is decoded in tiles, when that is more than the phone can give. */
     private fun tooBigBy(m: PictureModel): Long? =
-        m.memoryFor(m.native, m.native, tiled = true).takeIf { it > memoryBudget() }
+        m.memoryFor(m.native, m.native, tiled = true, weights = m.loadedBytes(m.sizeBytes)).takeIf { it > memoryBudget() }
 
     /** A line on how [m] fits this phone's memory; null when it fits with room to spare. */
     private fun memoryNote(m: PictureModel): String? {
@@ -323,7 +379,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         return when {
             need != null -> "Too big for this phone: needs about ${ModelStore.formatBytes(need)} of memory, " +
                 "it has ${ModelStore.formatBytes(app.totalRam)} in all"
-            m.memoryFor(m.native, m.native) > memoryBudget() -> "Tight on this phone: the picture is decoded in parts, a little slower"
+            m.memoryFor(m.native, m.native, weights = m.loadedBytes(m.sizeBytes)) > memoryBudget() -> "Tight on this phone: the picture is decoded in parts, a little slower"
             else -> null
         }
     }
@@ -353,8 +409,21 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             return
         }
         if (!modelFile(m).isFile && !app.models.isDownloading(m.key)) {
+            if (m.custom && m.customUrl == null) {
+                toast("${m.name}'s file is gone. Remove it and add it again.")
+                return
+            }
             app.models.download(m.url, m.key, m.name)?.let { toast(it); return }
         }
+        fetchHelpers(m)
+        app.settings.pictureModel = m.id
+        refreshChips()
+        refreshSetup()
+    }
+
+    /** The decoder and the shared parts [m] needs that are not on the phone yet. */
+    private fun fetchHelpers(m: PictureModel) {
+        if (app.settings.offlineOnly) return
         val d = m.decoder
         if (d != null && !File(app.models.dir, d.key).isFile && !app.models.isDownloading(d.key)) {
             app.models.download(d.url, d.key, "Picture decoder")
@@ -362,55 +431,592 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         for (p in m.parts) {
             if (!jobs.partFile(p).isFile && !app.models.isDownloading(p.key)) app.models.download(p.url, p.key, p.label)
         }
-        app.settings.pictureModel = m.id
-        refreshChips()
-        refreshSetup()
+    }
+
+    private fun modelState(m: PictureModel): String = when {
+        ready(m) -> "${stepsFor(m)} step${if (stepsFor(m) > 1) "s" else ""} · on this phone"
+        app.models.isDownloading(m.key) || m.parts.any { app.models.isDownloading(it.key) } ||
+            m.decoder?.let { app.models.isDownloading(it.key) } == true -> "Downloading…"
+        m.custom && modelFile(m).isFile -> "${ModelStore.formatBytes(m.parts.filter { !jobs.partFile(it).isFile }.sumOf { it.sizeBytes })} of helper files to download"
+        else -> "${ModelStore.formatBytes(m.sizeBytes + m.parts.filter { !jobs.partFile(it).isFile }.sumOf { it.sizeBytes })} download"
     }
 
     private fun pickModel() {
         val sheet = Sheet(this, "Picture or video model", "Each runs here on the phone, offline.")
         val current = currentModel()
-        for (m in PictureCatalog.all) {
-            if (m === PictureCatalog.videos.first()) sheet.divider()
-            val state = when {
-                ready(m) -> "${m.steps} step${if (m.steps > 1) "s" else ""} · on this phone"
-                app.models.isDownloading(m.key) || m.parts.any { app.models.isDownloading(it.key) } -> "Downloading…"
-                else -> "${ModelStore.formatBytes(m.sizeBytes + m.parts.filter { !jobs.partFile(it).isFile }.sumOf { it.sizeBytes })} download"
-            }
+        fun add(m: PictureModel) {
             val note = memoryNote(m)?.let { "\n$it" }.orEmpty()
             val icon = if (m.video) R.drawable.ic_video else R.drawable.ic_image
-            sheet.item(if (m.video) "${m.name} (video)" else m.name, icon, "$state$note\n${m.blurb}", checked = m.id == current?.id) {
+            sheet.item(if (m.video) "${m.name} (video)" else m.name, icon, "${modelState(m)}$note\n${m.blurb}", checked = m.id == current?.id) {
                 // (a download sets it once it starts: one that is too big may be called off)
                 if (ready(m)) app.settings.pictureModel = m.id else download(m)
                 refreshChips()
                 refreshSetup()
             }
         }
-        if (PictureCatalog.all.any { ready(it) }) {
-            sheet.divider().item("Remove a model", R.drawable.ic_close, "Frees its space") { removeModel() }
+        PictureCatalog.models.forEach { add(it) }
+        sheet.divider()
+        PictureCatalog.videos.forEach { add(it) }
+        val mine = MyPictures.mine
+        if (mine.isNotEmpty()) {
+            sheet.view(sheetLabel("Your models"), 0)
+            for (my in mine) {
+                if (my.ready) add(my.toModel())
+                else sheet.item(my.name, R.drawable.ic_file, myState(my), danger = my.problem != null) { mySettings(my.id) }
+            }
+            sheet.item("Settings for your models", R.drawable.ic_settings, "Kind, guidance, size, memory, rename, remove") { manageMine() }
+        }
+        sheet.divider()
+        sheet.item("Add your own model", R.drawable.ic_add,
+            "Any Stable Diffusion 1.5, SDXL, Pony or Illustrious model, FLUX.2 klein 4B or Z-Image fine-tunes, and Wan2.1 1.3B " +
+                "video, from a link (Hugging Face, Civitai) or a file on this phone") { addMine() }
+        sheet.item("LoRAs", R.drawable.ic_bookmark, loraSummary()) { pickLoras() }
+        if (PictureCatalog.all.any { modelFile(it).isFile }) {
+            sheet.item("Remove a model", R.drawable.ic_close, "Frees its space") { removeModel() }
         }
         sheet.show()
+    }
+
+    /** A small gray heading inside a sheet. */
+    private fun sheetLabel(s: String): TextView = text(s.uppercase(), 12f, Palette.text3).apply {
+        letterSpacing = 0.04f
+        setPadding(dp(24), dp(14), dp(24), dp(4))
     }
 
     private fun removeModel() {
         val sheet = Sheet(this, "Remove a picture model")
         for (m in PictureCatalog.all.filter { modelFile(it).isFile }) {
             sheet.item(m.name, R.drawable.ic_close, ModelStore.formatBytes(modelFile(m).length()), danger = true) {
-                jobs.dropModel(m.id)
-                PictureEngine.unload()
-                modelFile(m).delete()
-                // a decoder no model on the phone uses any more goes too
-                for (d in PictureCatalog.Decoder.entries) {
-                    if (PictureCatalog.all.none { it.decoder == d && modelFile(it).isFile }) File(app.models.dir, d.key).delete()
-                }
-                // and a text encoder or decoder no model on the phone shares any more
-                for (p in PictureCatalog.Part.entries) {
-                    if (PictureCatalog.all.none { p in it.parts && modelFile(it).isFile }) jobs.partFile(p).delete()
+                if (m.custom) removeMine(m.id) else {
+                    jobs.dropModel(m.id)
+                    PictureEngine.unload()
+                    modelFile(m).delete()
+                    cleanHelpers()
                 }
                 refreshChips()
                 refreshSetup()
             }
         }
+        sheet.show()
+    }
+
+    /** Decoders and shared parts that no model on the phone uses any more. */
+    private fun cleanHelpers() {
+        val here = PictureCatalog.all.filter { modelFile(it).isFile }
+        for (d in PictureCatalog.Decoder.entries) {
+            if (here.none { it.decoder == d }) File(app.models.dir, d.key).delete()
+        }
+        for (p in PictureCatalog.Part.entries) {
+            if (here.none { p in it.parts }) jobs.partFile(p).delete()
+        }
+    }
+
+    // ------------------------------------------------------------------ the user's own models
+
+    private fun myState(my: MyPictures.Mine): String = when {
+        my.problem != null -> my.problem
+        my.id in MyPictures.copying -> "Copying to the app…"
+        app.models.isDownloading(my.key) -> "Downloading…"
+        my.id in checking -> "Reading what kind of model it is…"
+        my.kind == null -> "Waiting for its file"
+        else -> my.kind.label
+    }
+
+    private fun addMine() {
+        if (app.settings.offlineOnly) {
+            Sheet(this, "Add your own model")
+                .item("From a file on this phone", R.drawable.ic_file, "A .safetensors or .gguf file") { pickModelFile.launch(arrayOf("*/*")) }
+                .show()
+            return
+        }
+        Sheet(this, "Add your own model",
+            "The app reads what kind of model it is and downloads the helper files it needs (text encoder, decoder).")
+            .item("From a link", R.drawable.ic_download, "Hugging Face, Civitai or any link to a .safetensors or .gguf file") { askLink(lora = false) }
+            .item("From a file on this phone", R.drawable.ic_file, "A .safetensors or .gguf file you downloaded") { pickModelFile.launch(arrayOf("*/*")) }
+            .show()
+    }
+
+    private fun askLink(lora: Boolean) {
+        val field = EditText(this).apply {
+            hint = if (lora) "https://civitai.com/models/… or huggingface.co/…" else "https://huggingface.co/…/model.safetensors"
+            setTextColor(Palette.text)
+            setHintTextColor(Palette.text3)
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val nameField = EditText(this).apply {
+            hint = "Name (optional)"
+            setTextColor(Palette.text)
+            setHintTextColor(Palette.text3)
+            isSingleLine = true
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(field, lp(MATCH, WRAP))
+            addView(nameField, lp(MATCH, WRAP))
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (lora) "Add a LoRA from a link" else "Add a model from a link")
+            .setMessage("Paste the link to the file. On Hugging Face, open the file and copy its link; on Civitai, the model page's link works.")
+            .setView(box)
+            .setPositiveButton("Download") { _, _ ->
+                val url = MyPictures.directLink(field.text.toString())
+                if (url == null) {
+                    AlertDialog.Builder(this).setTitle("That link won't work")
+                        .setMessage("It has to start with https://.").setPositiveButton("OK", null).show()
+                    return@setPositiveButton
+                }
+                val fromUrl = Uri.parse(url).lastPathSegment.orEmpty()
+                val fileName = when {
+                    url.contains("civitai.com/api/download/models/") -> "civitai-${fromUrl}.safetensors"
+                    fromUrl.isBlank() -> "model.safetensors"
+                    else -> fromUrl
+                }
+                val name = nameField.text.toString().trim().ifEmpty { MyPictures.niceName(fileName) }
+                val (id, key) = MyPictures.newKey(if (lora) "loras" else "custom", fileName, app.models.dir)
+                val error = app.models.download(url, key, name)
+                if (error != null) {
+                    toast(error)
+                    return@setPositiveButton
+                }
+                if (lora) MyPictures.putLora(MyPictures.Lora(id, name, key, url))
+                else MyPictures.put(MyPictures.Mine(id, name, key, url))
+                toast("Downloading $name. The app reads what it is once it is here.")
+                refreshSetup()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Copies a picked model or LoRA file into the app; it is read once it is in place. */
+    private fun importFile(uri: Uri, lora: Boolean) {
+        if (importing != null) {
+            toast("Wait for the file being copied to finish.")
+            return
+        }
+        val (picked, size) = app.models.nameAndSize(uri)
+        val fileName = picked ?: if (lora) "lora.safetensors" else "model.safetensors"
+        val name = MyPictures.niceName(fileName)
+        val (id, key) = MyPictures.newKey(if (lora) "loras" else "custom", fileName, app.models.dir)
+        if (lora) MyPictures.putLora(MyPictures.Lora(id, name, key, null)) else MyPictures.put(MyPictures.Mine(id, name, key, null))
+        MyPictures.copying += id
+        importing = "Copying $name… 0%"
+        refreshSetup()
+        app.models.importAs(uri, key, size, { done, total ->
+            val pct = if (total > 0) (done * 100 / total).toInt() else 0
+            importing = "Copying $name… $pct%"
+            if (!isDestroyed) refreshSetup()
+        }) { error ->
+            MyPictures.copying -= id
+            importing = null
+            if (error != null) {
+                if (lora) MyPictures.removeLora(id) else MyPictures.remove(id)
+            }
+            if (isDestroyed) return@importAs
+            if (error != null) {
+                AlertDialog.Builder(this).setTitle("Could not add it").setMessage(error).setPositiveButton("OK", null).show()
+            }
+            refreshSetup()
+        }
+    }
+
+    /**
+     * The user's models and LoRAs whose files have arrived but not been read yet: what kind each
+     * is, read off the main thread; then its settings, and its helper files downloaded.
+     */
+    private fun checkMine() {
+        val dir = app.models.dir
+        for (my in MyPictures.mine) {
+            if (my.kind != null || my.problem != null || my.id in checking || my.id in MyPictures.copying) continue
+            val f = File(dir, my.key)
+            if (!f.isFile) {
+                if (!app.models.isDownloading(my.key)) {
+                    val why = app.models.failures.remove(my.key) ?: "The file did not arrive. Remove it and add it again."
+                    MyPictures.put(my.copy(problem = why))
+                }
+                continue
+            }
+            checking += my.id
+            background.execute {
+                val found = runCatching { MyPictures.detect(f) }.getOrElse { MyPictures.Found(problem = "The file could not be read.") }
+                val len = f.length()
+                main.post {
+                    checking -= my.id
+                    val now = MyPictures.byId(my.id) ?: return@post
+                    found(now, found, len)
+                }
+            }
+        }
+        for (l in MyPictures.loras) {
+            if (l.sizeBytes > 0 || l.problem != null || l.id in checking || l.id in MyPictures.copying) continue
+            val f = File(dir, l.key)
+            if (!f.isFile) {
+                if (!app.models.isDownloading(l.key)) {
+                    val why = app.models.failures.remove(l.key) ?: "The file did not arrive. Remove it and add it again."
+                    MyPictures.putLora(l.copy(problem = why))
+                }
+                continue
+            }
+            checking += l.id
+            background.execute {
+                val found = runCatching { MyPictures.detect(f) }.getOrElse { MyPictures.Found(problem = "The file could not be read.") }
+                val len = f.length()
+                main.post {
+                    checking -= l.id
+                    val now = MyPictures.loraById(l.id) ?: return@post
+                    MyPictures.putLora(
+                        if (found.lora) now.copy(sizeBytes = len, kind = found.loraKind, on = true)
+                        else now.copy(sizeBytes = len, problem = "This is not a LoRA" + (if (found.kind != null) " but a whole model: add it with Add your own model." else "."))
+                    )
+                    if (found.lora && !isDestroyed) toast("${now.name} is ready and switched on.")
+                    if (!isDestroyed) refreshChips()
+                }
+            }
+        }
+    }
+
+    /** What reading a model's file found: its kind and settings, or why it cannot be used. */
+    private fun found(my: MyPictures.Mine, f: MyPictures.Found, len: Long) {
+        if (f.lora) {
+            MyPictures.remove(my.id)
+            MyPictures.putLora(MyPictures.Lora("lora-" + my.id, my.name, my.key, my.url, sizeBytes = len, kind = f.loraKind, on = true))
+            if (!isDestroyed) toast("${my.name} is a LoRA, not a whole model: it is now with your LoRAs, switched on.")
+            return
+        }
+        val kind = f.kind
+        if (kind == null) {
+            MyPictures.put(my.copy(problem = f.problem, sizeBytes = len))
+            if (!isDestroyed) refreshSetup()
+            return
+        }
+        val done = MyPictures.defaults(my.copy(sizeBytes = len), kind, f)
+        MyPictures.put(done)
+        val pm = done.toModel()
+        fetchHelpers(pm)
+        app.settings.pictureModel = pm.id
+        if (!isDestroyed) {
+            toast("${done.name}: ${kind.label}." + if (ready(pm)) " Ready to use." else " Downloading the helper files it needs.")
+            refreshChips()
+            refreshSetup()
+        }
+    }
+
+    private fun manageMine() {
+        val sheet = Sheet(this, "Your models")
+        for (my in MyPictures.mine) sheet.item(my.name, if (my.kind?.video == true) R.drawable.ic_video else R.drawable.ic_image, myState(my)) { mySettings(my.id) }
+        sheet.item("Add your own model", R.drawable.ic_add) { addMine() }
+        sheet.show()
+    }
+
+    /** One of the user's models: what it is and how it makes pictures, all changeable. */
+    private fun mySettings(id: String) {
+        val my = MyPictures.byId(id) ?: return
+        val sheet = Sheet(this, my.name, listOfNotNull(
+            my.kind?.label,
+            ModelStore.formatBytes(my.sizeBytes).takeIf { my.sizeBytes > 0 },
+            if (my.url != null) "from a link" else "from a file",
+        ).joinToString(" · "))
+        my.problem?.let { sheet.view(text(it, 14f, Palette.danger).apply { setPadding(0, 0, 0, dp(8)) }) }
+        val k = my.kind
+        val canPickKind = File(app.models.dir, my.key).isFile && my.id !in checking
+        if (canPickKind) {
+            sheet.item("What kind of model it is", R.drawable.ic_chip, k?.label ?: "Not known: pick one to try it") { pickKind(id) }
+        }
+        if (my.ready && k != null) {
+            val pm = my.toModel()
+            sheet.item("Steps", R.drawable.ic_refresh, "${stepsFor(pm)} (it starts at ${my.steps})") {
+                app.settings.pictureModel = id
+                refreshChips()
+                pickSteps()
+            }
+            sheet.item("Guidance", R.drawable.ic_think, "%.1f · how closely it follows your words; 1 for fast models".format(my.cfg)) {
+                choose("Guidance", listOf(1f, 1.5f, 2f, 3f, 4f, 5f, 5.5f, 6f, 7f, 8f).map { "%.1f".format(it) to null }, -1) { i ->
+                    val v = listOf(1f, 1.5f, 2f, 3f, 4f, 5f, 5.5f, 6f, 7f, 8f)[i]
+                    MyPictures.byId(id)?.let { MyPictures.put(it.copy(cfg = v)) }
+                    mySettings(id)
+                }
+            }
+            sheet.item("Sampler", R.drawable.ic_more, my.sampler + (my.scheduler.takeIf { it.isNotEmpty() }?.let { ", $it" } ?: "")) {
+                val opts = listOf("euler_a" to "", "euler" to "", "dpm++2m" to "karras", "dpm++2m" to "", "lcm" to "", "euler_a" to "karras")
+                choose("Sampler", opts.map { (a, b) -> (if (b.isEmpty()) a else "$a, $b") to null }, -1) { i ->
+                    MyPictures.byId(id)?.let { MyPictures.put(it.copy(sampler = opts[i].first, scheduler = opts[i].second)) }
+                    mySettings(id)
+                }
+            }
+            if (!k.video) {
+                sheet.item("Picture size", R.drawable.ic_image, "${my.native} × ${my.native} for a square") {
+                    val sizes = listOf(512, 640, 768, 896, 1024)
+                    choose("Picture size", sizes.map { "$it × $it" to (if (it > 768) "Slow, needs much more memory" else null) }, sizes.indexOf(my.native)) { i ->
+                        MyPictures.byId(id)?.let { MyPictures.put(it.copy(native = sizes[i])) }
+                        mySettings(id)
+                    }
+                }
+            }
+            if (k == MyPictures.Kind.SD1 || k == MyPictures.Kind.SD2 || k == MyPictures.Kind.SDXL) {
+                sheet.item("Tiny decoder", R.drawable.ic_chip, when {
+                    my.needsDecoder -> "On: the file has no decoder of its own"
+                    my.fast -> "On: faster, nearly the same to the eye"
+                    else -> "Off: the model's own decoder, slower"
+                }, enabled = !my.needsDecoder) {
+                    MyPictures.byId(id)?.let { MyPictures.put(it.copy(fast = !it.fast)) }
+                    MyPictures.byId(id)?.let { fetchHelpers(it.toModel()) }
+                    mySettings(id)
+                }
+                sheet.item("Skip the last CLIP layer", R.drawable.ic_think,
+                    if (my.clipSkip >= 2) "On (what Pony, Illustrious and anime models want)" else "Off") {
+                    MyPictures.byId(id)?.let { MyPictures.put(it.copy(clipSkip = if (it.clipSkip >= 2) 0 else 2)) }
+                    mySettings(id)
+                }
+            }
+            sheet.item("Make it smaller as it loads", R.drawable.ic_download, when (my.wtype) {
+                "" -> "Off: the weights as they are in the file"
+                "q8_0" -> "8-bit: about half the memory of 16-bit, the same to the eye"
+                "q4_0" -> "4-bit: about a quarter, a little softer"
+                else -> my.wtype
+            }) {
+                val opts = listOf("" to "As in the file", "q8_0" to "8-bit", "q5_0" to "5-bit", "q4_0" to "4-bit")
+                choose("Make it smaller as it loads", opts.map { it.second to null }, opts.indexOfFirst { it.first == my.wtype }) { i ->
+                    MyPictures.byId(id)?.let { MyPictures.put(it.copy(wtype = opts[i].first)) }
+                    PictureEngine.unload()
+                    mySettings(id)
+                }
+            }
+            sheet.item("Words it keeps out", R.drawable.ic_close, my.negative.ifEmpty { "None" }) {
+                askText("Words it keeps out", "Things to keep out of every picture this model makes (only used when guidance is above 1).", my.negative) { v ->
+                    MyPictures.byId(id)?.let { MyPictures.put(it.copy(negative = v)) }
+                    mySettings(id)
+                }
+            }
+        }
+        sheet.item("Rename", R.drawable.ic_bookmark) {
+            askText("Rename", null, my.name) { v ->
+                if (v.isNotBlank()) MyPictures.byId(id)?.let { MyPictures.put(it.copy(name = v.take(48))) }
+                refreshChips()
+                mySettings(id)
+            }
+        }
+        sheet.item("Remove", R.drawable.ic_close, "Deletes its file (${ModelStore.formatBytes(File(app.models.dir, my.key).length())})", danger = true) {
+            removeMine(id)
+        }
+        sheet.show()
+    }
+
+    private fun pickKind(id: String) {
+        val kinds = MyPictures.Kind.entries
+        val my = MyPictures.byId(id) ?: return
+        choose("What kind of model is it?", kinds.map { it.label to null }, kinds.indexOf(my.kind)) { i ->
+            val now = MyPictures.byId(id) ?: return@choose
+            val f = MyPictures.Found(kind = kinds[i], srcBits = now.srcBits, needsDecoder = now.needsDecoder,
+                gguf = File(app.models.dir, now.key).let { ModelStore.checkGguf(it, null) == null })
+            val done = MyPictures.defaults(now.copy(problem = null), kinds[i], f)
+            MyPictures.put(done)
+            fetchHelpers(done.toModel())
+            app.settings.pictureModel = id
+            refreshChips()
+            refreshSetup()
+            mySettings(id)
+        }
+    }
+
+    private fun removeMine(id: String) {
+        val my = MyPictures.byId(id) ?: return
+        jobs.dropModel(id)
+        PictureEngine.unload()
+        if (app.models.isDownloading(my.key)) app.models.cancel(my.key)
+        File(app.models.dir, my.key).delete()
+        File(app.models.dir, "${my.key}.part").delete()
+        MyPictures.remove(id)
+        if (app.settings.pictureModel == id) app.settings.pictureModel = ""
+        cleanHelpers()
+        refreshChips()
+        refreshSetup()
+    }
+
+    // ------------------------------------------------------------------ LoRAs
+
+    private fun loraSummary(): String {
+        val all = MyPictures.loras
+        val on = all.count { it.on && it.problem == null }
+        return when {
+            all.isEmpty() -> "Add-ons that teach a model a style, a face or a thing"
+            else -> "${all.size} added, $on on"
+        }
+    }
+
+    private fun pickLoras() {
+        val sheet = Sheet(this, "LoRAs", "Small add-ons that teach a model a style, a face or a thing. Each one works with the kind of model it was made for.")
+        for (l in MyPictures.loras) {
+            val f = File(app.models.dir, l.key)
+            val state = when {
+                l.problem != null -> l.problem
+                l.id in MyPictures.copying -> "Copying to the app…"
+                app.models.isDownloading(l.key) -> "Downloading…"
+                !f.isFile -> "Waiting for its file"
+                else -> (if (l.on) "On" else "Off") + " · strength %.2f".format(l.weight) + (l.kind?.let { " · for ${it.label}" } ?: "")
+            }
+            sheet.item(l.name, R.drawable.ic_bookmark, state, checked = l.on && l.problem == null) { loraSettings(l.id) }
+        }
+        if (!app.settings.offlineOnly) sheet.item("Add a LoRA from a link", R.drawable.ic_download, "Civitai or Hugging Face") { askLink(lora = true) }
+        sheet.item("Add a LoRA from a file", R.drawable.ic_file, "A .safetensors file") { pickLoraFile.launch(arrayOf("*/*")) }
+        sheet.show()
+    }
+
+    private fun loraSettings(id: String) {
+        val l = MyPictures.loraById(id) ?: return
+        val sheet = Sheet(this, l.name, l.kind?.let { "For ${it.label}" } ?: "For a model of the kind it was made for")
+        l.problem?.let { sheet.view(text(it, 14f, Palette.danger).apply { setPadding(0, 0, 0, dp(8)) }) }
+        if (l.problem == null) {
+            sheet.item(if (l.on) "Switch off" else "Switch on", R.drawable.ic_bookmark, if (l.on) "Used in every picture now" else "Not used now") {
+                MyPictures.loraById(id)?.let { MyPictures.putLora(it.copy(on = !it.on)) }
+                refreshChips()
+                pickLoras()
+            }
+            sheet.item("Strength", R.drawable.ic_think, "%.2f".format(l.weight)) {
+                val ws = listOf(0.25f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1f, 1.2f, 1.5f)
+                choose("Strength", ws.map { "%.2f".format(it) to (if (it == 1f) "As it was made" else null) }, ws.indexOf(l.weight)) { i ->
+                    MyPictures.loraById(id)?.let { MyPictures.putLora(it.copy(weight = ws[i])) }
+                    loraSettings(id)
+                }
+            }
+        }
+        sheet.item("Remove", R.drawable.ic_close, danger = true) {
+            if (app.models.isDownloading(l.key)) app.models.cancel(l.key)
+            File(app.models.dir, l.key).delete()
+            MyPictures.removeLora(id)
+            refreshChips()
+            pickLoras()
+        }
+        sheet.show()
+    }
+
+    // ------------------------------------------------------------------ small pickers
+
+    /** A list to pick one from; [onPick] gets its index. */
+    private fun choose(title: String, options: List<Pair<String, String?>>, selected: Int, onPick: (Int) -> Unit) {
+        val sheet = Sheet(this, title)
+        options.forEachIndexed { i, (label, detail) -> sheet.item(label, detail = detail, checked = i == selected) { onPick(i) } }
+        sheet.show()
+    }
+
+    private fun askText(title: String, message: String?, initial: String, onOk: (String) -> Unit) {
+        val field = EditText(this).apply {
+            setText(initial)
+            setTextColor(Palette.text)
+            setHintTextColor(Palette.text3)
+            setSelection(text.length)
+        }
+        val box = LinearLayout(this).apply {
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(field, lp(MATCH, WRAP))
+        }
+        AlertDialog.Builder(this).setTitle(title).apply { if (message != null) setMessage(message) }
+            .setView(box)
+            .setPositiveButton("OK") { _, _ -> onOk(field.text.toString().trim()) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------ starting from a photo
+
+    private fun photoSheet() {
+        val m = currentModel() ?: run { pickModel(); return }
+        if (photo == null) {
+            pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            return
+        }
+        val preview = ImageView(this).apply {
+            setImageBitmap(photo)
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            background = rounded(Palette.surface2, dp(16).toFloat())
+            clipToOutline = true
+            maxHeight = dp(220)
+        }
+        val sheet = Sheet(this, "Start from a photo",
+            if (m.photoMode == PhotoMode.REFERENCE) "${m.name} looks at the photo and changes what your words ask: \"make it night\", \"add a hat\", \"as a watercolour\"."
+            else "${m.name} redraws the photo with your words. The more it changes, the less of the photo is left.")
+        sheet.view(preview)
+        if (m.photoMode == PhotoMode.REDRAW) {
+            STRENGTHS.forEachIndexed { i, (name, detail) ->
+                sheet.item("Change it: $name", detail = detail, checked = i == app.settings.photoStrength) {
+                    app.settings.photoStrength = i
+                    refreshChips()
+                }
+            }
+        }
+        sheet.item("Pick another photo", R.drawable.ic_image) {
+            pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
+        sheet.item("Start from words alone", R.drawable.ic_close) {
+            photo = null
+            refreshChips()
+        }
+        sheet.show()
+    }
+
+    private fun loadPhoto(uri: Uri) {
+        background.execute {
+            val b = runCatching {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { decoder, info, _ ->
+                    val w = info.size.width
+                    val h = info.size.height
+                    val scale = minOf(1f, 1024f / maxOf(w, h))
+                    decoder.setTargetSize(maxOf(1, (w * scale).toInt()), maxOf(1, (h * scale).toInt()))
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                }
+            }.getOrNull()?.let { if (it.config != Bitmap.Config.ARGB_8888) it.copy(Bitmap.Config.ARGB_8888, false) else it }
+            main.post {
+                if (isDestroyed) return@post
+                if (b == null) toast("That photo could not be opened.")
+                else {
+                    photo = b
+                    // the shape nearest the photo's
+                    val r = b.width.toFloat() / b.height
+                    app.settings.pictureShape = when {
+                        r < 0.85f -> 1
+                        r > 1.18f -> 2
+                        else -> 0
+                    }
+                    refreshChips()
+                    toast(if (currentModel()?.photoMode == PhotoMode.REFERENCE) "Now say what to change." else "Now describe the new picture.")
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ more options
+
+    private fun options() {
+        val m = currentModel()
+        val sheet = Sheet(this, "More")
+        if (m?.video != true) {
+            sheet.item("How many at a time", R.drawable.ic_image,
+                "${app.settings.pictureCount} · each with its own seed, one after another") {
+                choose("How many at a time", (1..4).map { "$it" to (if (it == 1) null else "About $it times as long") }, app.settings.pictureCount - 1) { i ->
+                    app.settings.pictureCount = i + 1
+                    refreshChips()
+                }
+            }
+        }
+        if (m != null && !m.custom) {
+            val now = app.settings.pictureCfg(m.id)
+            sheet.item("Guidance", R.drawable.ic_think,
+                (now?.let { "%.1f".format(it) } ?: "%.1f (its own)".format(m.cfg)) + " · above 1 follows your words more closely and takes twice as long") {
+                val vs = listOf(m.cfg) + listOf(1f, 1.5f, 2f, 3f, 4f, 5f, 6f, 7f).filter { it != m.cfg }
+                choose("Guidance for ${m.name}", vs.mapIndexed { i, v -> "%.1f".format(v) to (if (i == 0) "What it was made for" else null) },
+                    if (now == null) 0 else vs.indexOf(now)) { i ->
+                    app.settings.setPictureCfg(m.id, if (i == 0) null else vs[i])
+                    refreshChips()
+                }
+            }
+        }
+        sheet.item("Words to keep out", R.drawable.ic_close, app.settings.pictureAvoid.ifEmpty { "None · used when guidance is above 1" }) {
+            askText("Words to keep out", "Kept out of every picture, for models with guidance above 1. For example: text, blurry, extra fingers.",
+                app.settings.pictureAvoid) { app.settings.pictureAvoid = it }
+        }
+        sheet.item("LoRAs", R.drawable.ic_bookmark, loraSummary()) { pickLoras() }
+        sheet.item("Add your own model", R.drawable.ic_add, "From a link or a file") { addMine() }
         sheet.show()
     }
 
@@ -420,8 +1026,16 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         setup.removeAllViews()
         val m = currentModel()
         val active = downloads.filter { it.fileName.startsWith("pictures/") }
+        importing?.let {
+            setup.addView(text(it, 13f, Palette.text2).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(2), dp(16), dp(2))
+            })
+        }
         for (d in active) {
             val name = PictureCatalog.all.firstOrNull { it.key == d.fileName }?.name
+                ?: MyPictures.mine.firstOrNull { it.key == d.fileName }?.name
+                ?: MyPictures.loras.firstOrNull { it.key == d.fileName }?.let { "LoRA ${it.name}" }
                 ?: PictureCatalog.Part.entries.firstOrNull { it.key == d.fileName }?.label ?: "Picture decoder"
             val pct = if (d.total > 0) (d.done * 100 / d.total).toInt() else 0
             setup.addView(text("Downloading $name… $pct% (${ModelStore.formatBytes(d.done)} of ${ModelStore.formatBytes(d.total)})",
@@ -430,7 +1044,9 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
                 setPadding(dp(16), dp(2), dp(16), dp(2))
             })
         }
-        app.models.failures.entries.filter { it.key.startsWith("pictures/") }.forEach { (k, why) ->
+        checkMine()
+        // (the user's own files show their failure in their own entry)
+        app.models.failures.entries.filter { it.key.startsWith("pictures/") && !it.key.startsWith("pictures/custom/") && !it.key.startsWith("pictures/loras/") }.forEach { (k, why) ->
             setup.addView(text("${k.substringAfter('/')}: $why", 13f, Palette.danger).apply { gravity = Gravity.CENTER })
         }
         if ((m == null || !ready(m)) && active.isEmpty()) {
@@ -590,9 +1206,16 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         val s = seed ?: Random.nextLong(1, Int.MAX_VALUE.toLong())
         lastSeed = s
         val queued = making
-        if (jobs.add(words, style.name, m, w, h, stepsFor(m), s, app.settings.wanFrames) == null) {
-            toast("Not making that: nothing sexual with children.")
-            return
+        val count = if (m.video) 1 else app.settings.pictureCount.coerceIn(1, 4)
+        val usePhoto = photo.takeIf { m.photoMode != PhotoMode.NONE }
+        val strength = STRENGTH_VALUES[app.settings.photoStrength.coerceIn(0, 2)]
+        val cfg = if (m.custom) null else app.settings.pictureCfg(m.id)
+        for (i in 0 until count) {
+            if (jobs.add(words, style.name, m, w, h, stepsFor(m), s + i, app.settings.wanFrames,
+                    photo = usePhoto, strength = strength, cfg = cfg, avoid = app.settings.pictureAvoid) == null) {
+                toast("Not making that: nothing sexual with children.")
+                return
+            }
         }
         hideKeyboard()
         grid.smoothScrollToPosition(0)
@@ -803,7 +1426,11 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     // ------------------------------------------------------------------ the grid
 
     private inner class Grid : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-        private val thumbs = HashMap<String, Bitmap?>()
+        /** Small pictures for the grid, made off the main thread and kept while they fit in 1/8 of the app's memory. */
+        private val thumbs = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 8 / 1024).toInt()) {
+            override fun sizeOf(key: String, value: Bitmap) = value.byteCount / 1024
+        }
+        private val loading = HashSet<String>()
 
         override fun getItemCount() = 1 + pictures.size
         override fun getItemViewType(position: Int) = if (position == 0) 0 else 1
@@ -835,12 +1462,36 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             iv.contentDescription = p.prompt.ifEmpty { "Picture" }
             iv.setOnClickListener { open(p) }
             val side = (resources.displayMetrics.widthPixels / 2).coerceAtMost(512)
-            iv.setImageBitmap(thumbs.getOrPut(p.id) { app.pictures.thumb(p, side) })
+            iv.tag = p.id
+            val have = thumbs.get(p.id)
+            iv.setImageBitmap(have)
+            if (have != null || !loading.add(p.id)) return
+            background.execute {
+                val b = runCatching { app.pictures.thumb(p, side) }.getOrNull()
+                main.post {
+                    loading.remove(p.id)
+                    if (b != null) thumbs.put(p.id, b)
+                    if (isDestroyed || b == null) return@post
+                    // the same view may show another picture by now
+                    if (iv.tag == p.id) iv.setImageBitmap(b) else {
+                        val at = pictures.indexOfFirst { it.id == p.id }
+                        if (at >= 0) notifyItemChanged(at + 1)
+                    }
+                }
+            }
         }
     }
 
     companion object {
         const val EXTRA_PROMPT = "prompt"
+
+        /** How much a picture made from a photo may change it: name, what it means. */
+        val STRENGTHS = listOf(
+            "a little" to "Keeps the photo's colours and shapes; changes the look",
+            "some" to "Keeps the layout; redraws the rest",
+            "a lot" to "Uses the photo as a rough guide",
+        )
+        val STRENGTH_VALUES = floatArrayOf(0.35f, 0.55f, 0.75f)
 
         /** Shapes near the models' own 512 × 512 (sides in steps of 64, about as many pixels). */
         val SHAPES = listOf(

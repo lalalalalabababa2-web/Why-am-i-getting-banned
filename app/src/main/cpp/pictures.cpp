@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -96,6 +97,30 @@ void preview_cb(int, int frame_count, sd_image_t * frames, bool, void *) {
     if (l->env->ExceptionCheck()) l->env->ExceptionClear();
 }
 
+// A picture handed over as a file of raw RGB bytes (width x height x 3), as PictureJobs writes it.
+struct Raw {
+    std::vector<uint8_t> px;
+    sd_image_t           im{};
+};
+
+bool read_raw(const json & j, Raw & out) {
+    if (!j.is_object()) return false;
+    const std::string path = j.value("path", std::string());
+    const int w = j.value("width", 0), h = j.value("height", 0);
+    if (path.empty() || w <= 0 || h <= 0 || w > 4096 || h > 4096) return false;
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.px.resize((size_t) w * h * 3);
+    const size_t got = fread(out.px.data(), 1, out.px.size(), f);
+    fclose(f);
+    if (got != out.px.size()) return false;
+    out.im.width = (uint32_t) w;
+    out.im.height = (uint32_t) h;
+    out.im.channel = 3;
+    out.im.data = out.px.data();
+    return true;
+}
+
 void unload_locked() {
     if (g_ctx) free_sd_ctx(g_ctx);
     g_ctx = nullptr;
@@ -126,7 +151,10 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeLoad(JNIEnv * env, jclass, jb
     const std::string vae = spec.value("vae", std::string());
     const std::string taesd = spec.value("taesd", std::string());
     const std::string t5 = spec.value("t5xxl", std::string());
-    const std::string key = path + "|" + diffusion + "|" + llm + "|" + vae + "|" + taesd + "|" + t5 + "|" + std::to_string(threads);
+    // "wtype": weights converted as they load ("q8_0", "q4_0", ...), for a big full-precision
+    // file brought by the user; "" keeps them as they are in the file
+    const std::string wtype = spec.value("wtype", std::string());
+    const std::string key = path + "|" + diffusion + "|" + llm + "|" + vae + "|" + taesd + "|" + t5 + "|" + wtype + "|" + std::to_string(threads);
     if (g_ctx && g_key == key) return nullptr;
     unload_locked();
     sd_set_log_callback(log_cb, nullptr);
@@ -142,6 +170,10 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeLoad(JNIEnv * env, jclass, jb
     cp.n_threads = threads > 0 ? threads : 4;
     cp.enable_mmap = true;   // the weights stay in the file: less memory, and loading is instant
     cp.diffusion_flash_attn = true;
+    if (!wtype.empty()) {
+        const sd_type_t t = str_to_sd_type(wtype.c_str());
+        if (t != SD_TYPE_COUNT) cp.wtype = t;
+    }
     g_ctx = new_sd_ctx(&cp);
     if (!g_ctx) {
         return to_bytes(env, g_error.empty() ? std::string("The picture model could not be loaded.") : g_error);
@@ -167,7 +199,8 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeLastError(JNIEnv * env, jclas
     return to_bytes(env, g_error);
 }
 
-// Makes one picture. [request] is JSON: prompt, negative, width, height, steps, cfg, seed, sampler.
+// Makes one picture. [request] is JSON: prompt, negative, width, height, steps, cfg, seed, sampler,
+// and optionally scheduler, tiled, clip_skip, init + strength, refs, loras (see below).
 // Returns [width, height, pixels (ARGB)...], or null (nativeLastError says why; "" when cancelled).
 // With "frames" above 0 (Wan), a video: [width, height, frames, fps, pixels of each frame...].
 JNIEXPORT jintArray JNICALL
@@ -222,6 +255,58 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeGenerate(JNIEnv * env, jclass
         const scheduler_t sc = str_to_scheduler(scheduler.c_str());
         if (sc != SCHEDULER_COUNT) gp.sample_params.scheduler = sc;
     }
+    if (req.contains("clip_skip")) gp.clip_skip = req.value("clip_skip", -1);
+
+    // starting from a photo: "init" (the picture is redrawn from it; "strength" is how much
+    // changes, 0 to 1) or "refs" (the photos an editing model such as FLUX.2 klein looks at)
+    Raw init;
+    std::vector<Raw> refs;
+    std::vector<sd_image_t> ref_images;
+    if (req.contains("init")) {
+        if (!read_raw(req["init"], init)) {
+            g_error = "The photo to start from could not be read.";
+            t_listener = nullptr;
+            return nullptr;
+        }
+        gp.init_image = init.im;
+        gp.strength = req.value("strength", 0.6f);
+    }
+    if (req.contains("refs") && req["refs"].is_array()) {
+        refs.resize(req["refs"].size());
+        for (size_t i = 0; i < refs.size(); i++) {
+            if (!read_raw(req["refs"][i], refs[i])) {
+                g_error = "The photo to start from could not be read.";
+                t_listener = nullptr;
+                return nullptr;
+            }
+            ref_images.push_back(refs[i].im);
+        }
+        gp.ref_images = ref_images.data();
+        gp.ref_images_count = (int) ref_images.size();
+    }
+    // LoRAs: [{"path": ..., "weight": 0.8}, ...]
+    std::vector<std::string> lora_paths;
+    std::vector<sd_lora_t> loras;
+    if (req.contains("loras") && req["loras"].is_array()) {
+        for (const auto & lj : req["loras"]) {
+            if (!lj.is_object()) continue;
+            const std::string lp = lj.value("path", std::string());
+            if (lp.empty()) continue;
+            lora_paths.push_back(lp);
+        }
+        size_t k = 0;
+        for (const auto & lj : req["loras"]) {
+            if (!lj.is_object() || lj.value("path", std::string()).empty()) continue;
+            sd_lora_t lr{};
+            lr.is_high_noise = false;
+            lr.multiplier = lj.value("weight", 1.0f);
+            lr.path = lora_paths[k++].c_str();
+            loras.push_back(lr);
+        }
+        gp.loras = loras.empty() ? nullptr : loras.data();
+        gp.lora_count = (uint32_t) loras.size();
+    }
+
     // decoding the picture in tiles keeps the memory it needs small on a phone. The library's
     // default (256 px tiles overlapping by half) decodes a 512 px picture 2.25 times over; 320 px
     // tiles overlapping by a fifth, 1.56 times, still with no seams.
@@ -242,6 +327,8 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeGenerate(JNIEnv * env, jclass
         vp.seed = gp.seed;
         vp.video_frames = frames;
         vp.sample_params = gp.sample_params;
+        vp.loras = gp.loras;
+        vp.lora_count = gp.lora_count;
         const float shift = req.value("shift", 0.0f);
         if (shift > 0) vp.sample_params.flow_shift = shift;
         // every frame is decoded at once: whole, 17 frames of 480 x 272 took 4.3 GB; in 256 px

@@ -52,11 +52,44 @@ data class PictureModel(
     val tae: PictureCatalog.Part? = null,
     val frames: Int = 0,
     val shift: Float = 0f,
+    /** A model the user added ([MyPictures]): its file in the models folder, and the link it came from. */
+    val customKey: String? = null,
+    val customUrl: String? = null,
+    /** Weights converted as they load ("q8_0", "q4_0"; "" as in the file). */
+    val wtype: String = "",
+    /** Bits per weight in a non-GGUF file (0 unknown): with [wtype], how big it is once loaded. */
+    val srcBits: Int = 0,
+    /** CLIP layers to skip (anime SDXL models like 2); 0 for the model's own. */
+    val clipSkip: Int = 0,
 ) {
     val video: Boolean get() = frames > 0
-    val url: String get() = "https://huggingface.co/$repo/resolve/main/$file?download=true"
+    val custom: Boolean get() = customKey != null
+    val url: String get() = customUrl ?: "https://huggingface.co/$repo/resolve/main/$file?download=true"
     /** Where it is kept: in the models folder, under pictures/ (so the chat model list leaves it alone). */
-    val key: String get() = "pictures/$file"
+    val key: String get() = customKey ?: "pictures/$file"
+
+    /** How it can start from a photo: redrawn from it, looked at by an editing model, or not at all (video). */
+    val photoMode: PhotoMode get() = when {
+        video -> PhotoMode.NONE
+        vae == PictureCatalog.Part.FLUX2_VAE -> PhotoMode.REFERENCE
+        else -> PhotoMode.REDRAW
+    }
+
+    /** The weights' size in memory for a file of [fileBytes]: smaller when they are converted as they load. */
+    fun loadedBytes(fileBytes: Long): Long {
+        if (wtype.isEmpty()) return fileBytes
+        val target = when (wtype) {
+            "q4_0", "q4_1", "q4_k" -> 4.6
+            "q5_0", "q5_1", "q5_k" -> 5.6
+            "q6_k" -> 6.6
+            "q8_0" -> 8.5
+            "f16", "bf16" -> 16.0
+            else -> return fileBytes
+        }
+        val src = if (srcBits > 0) srcBits.toDouble() else 16.0
+        // norms, biases and the decoder stay as they are: a little more than the bits alone say
+        return (fileBytes * minOf(1.0, target / src * 1.08)).toLong()
+    }
     /** Its other files: text encoder and decoder. */
     val parts: List<PictureCatalog.Part> get() = listOfNotNull(llm, vae, t5, tae)
     /** Everything it downloads (parts it shares with another model come once). */
@@ -89,6 +122,9 @@ data class PictureModel(
         return weights + rest + decode
     }
 }
+
+/** How a model starts from a photo. */
+enum class PhotoMode { NONE, REDRAW, REFERENCE }
 
 object PictureCatalog {
     const val MAX_STEPS = 30
@@ -234,8 +270,8 @@ object PictureCatalog {
         ),
     )
 
-    /** Everything the Pictures screen offers: pictures, then videos. */
-    val all: List<PictureModel> get() = models + videos
+    /** Everything the Pictures screen offers: pictures, then videos, then the user's own. */
+    val all: List<PictureModel> get() = models + videos + MyPictures.models
 
     fun byId(id: String?): PictureModel? = all.firstOrNull { it.id == id }
 }

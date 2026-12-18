@@ -88,6 +88,7 @@ class App : Application() {
         app.offlineai.chat.ui.Palette.apply(this, settings)
         models = ModelStore(this)
         app.offlineai.chat.data.GgufScan.init(this)
+        app.offlineai.chat.data.MyPictures.init(this)
         // what each model keeps in memory, read from its file once, before any screen asks
         Thread { runCatching { models.local().forEach { it.memBytes } } }.apply { priority = Thread.MIN_PRIORITY }.start()
         chats = ChatStore(this, crypto)

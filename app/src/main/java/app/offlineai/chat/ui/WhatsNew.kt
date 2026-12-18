@@ -7,9 +7,19 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 25
+    const val VERSION = 26
 
     private val ITEMS = listOf(
+        "Your own picture and video models" to "Pictures, the model chip, Add your own model: paste a link (Hugging Face or " +
+            "Civitai) or pick a .safetensors or .gguf file. Stable Diffusion 1.5, SDXL, Pony, Illustrious, FLUX.2 klein 4B " +
+            "and Z-Image fine-tunes, and Wan2.1 1.3B video. Nyx reads what kind it is, picks its settings and downloads the " +
+            "helper files it needs; big ones are made smaller as they load so they fit in memory.",
+        "LoRAs" to "Add LoRAs the same way and switch them on or off, each with its own strength. Each one is only used " +
+            "with the kind of model it was made for.",
+        "Start from a photo" to "The Photo chip: pick a photo and describe the new picture. With FLUX.2 klein, say what to " +
+            "change (\"make it night\", \"add a hat\").",
+        "More at once" to "The More chip: up to four pictures at a time, guidance, and words to keep out.",
+        "Smoother scrolling" to "Pictures in the grid are now loaded in the background.",
         "Choose the engine" to "Settings, Inference engine: llama.cpp, bitnet.cpp (Microsoft's engine for 1.58-bit " +
             "models: BitNet 2B, Falcon-E 1B and 3B), LiteRT-LM (Google's phone engine: Gemma 4, Qwen3.5, LFM) or MNN " +
             "(Alibaba's: Qwen3, Qwen2.5 Coder, LFM2.5, MiniCPM5). LiteRT-LM and MNN can use the graphics chip. Picking " +

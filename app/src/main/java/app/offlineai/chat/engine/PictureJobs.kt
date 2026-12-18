@@ -27,6 +27,13 @@ class PictureJobs(private val app: App) {
         val seed: Long,
         /** Video frames (0 for a picture). */
         val frames: Int = 0,
+        /** The photo it starts from, cut to [width] x [height] (null: from words alone), and how much of it changes. */
+        val photo: Bitmap? = null,
+        val strength: Float = 0.6f,
+        /** Guidance chosen by the user (null: the model's own). */
+        val cfg: Float? = null,
+        /** The user's own words to keep out. */
+        val avoid: String = "",
     )
 
     fun interface Listener {
@@ -96,17 +103,33 @@ class PictureJobs(private val app: App) {
     fun files(m: PictureModel) = PictureEngine.Files(
         model = modelFile(m).path, decoder = decoderFile(m)?.path,
         llm = m.llm?.let { partFile(it).path }, vae = m.vae?.let { partFile(it).path },
-        t5 = m.t5?.let { partFile(it).path },
+        t5 = m.t5?.let { partFile(it).path }, wtype = m.wtype,
     )
 
     /** Queues a picture; refused (null) when the prompt crosses [PictureLine]. */
-    fun add(prompt: String, style: String, model: PictureModel, width: Int, height: Int, steps: Int, seed: Long, frames: Int = 0): Job? {
+    fun add(
+        prompt: String, style: String, model: PictureModel, width: Int, height: Int, steps: Int, seed: Long, frames: Int = 0,
+        photo: Bitmap? = null, strength: Float = 0.6f, cfg: Float? = null, avoid: String = "",
+    ): Job? {
         if (PictureLine.refuses(prompt)) return null
+        val cut = if (photo != null && model.photoMode != app.offlineai.chat.data.PhotoMode.NONE) cover(photo, width, height) else null
         val j = Job(System.nanoTime(), prompt, style, model, width, height, steps.coerceIn(1, PictureCatalog.MAX_STEPS), seed,
-            if (model.video) frames.coerceAtLeast(1) else 0)
+            if (model.video) frames.coerceAtLeast(1) else 0, cut, strength.coerceIn(0.05f, 1f), cfg, avoid.trim())
         queue.addLast(j)
         if (current == null) next() else changed()
         return j
+    }
+
+    /** [src] scaled to fill [w] x [h] and cut to it from the middle. */
+    private fun cover(src: Bitmap, w: Int, h: Int): Bitmap {
+        if (src.width == w && src.height == h) return src
+        val scale = maxOf(w.toFloat() / src.width, h.toFloat() / src.height)
+        val sw = (w / scale).toInt().coerceIn(1, src.width)
+        val sh = (h / scale).toInt().coerceIn(1, src.height)
+        val x = (src.width - sw) / 2
+        val y = (src.height - sh) / 2
+        val part = Bitmap.createBitmap(src, x, y, sw, sh)
+        return Bitmap.createScaledBitmap(part, w, h, true)
     }
 
     /** Stops the picture being made, and drops the ones waiting. */
@@ -137,7 +160,8 @@ class PictureJobs(private val app: App) {
      */
     private fun makeRoom(j: Job): Boolean {
         val m = j.model
-        val need = m.memoryFor(j.width, j.height, weights = modelFile(m).length(), frames = j.frames)
+        val need = m.memoryFor(j.width, j.height, weights = m.loadedBytes(modelFile(m).length()), frames = j.frames) +
+            (if (j.photo != null) j.width.toLong() * j.height * 16 else 0L)
         if (app.availableRam() >= need) return false
         val chat = app.engine.loaded
         if (chat != null && !app.engine.isBusy && !app.chat.generating) {
@@ -176,14 +200,19 @@ class PictureJobs(private val app: App) {
         val request = PictureEngine.Request(
             prompt = j.prompt + st.suffix,
             negative = listOfNotNull(
-                j.model.negative, st.negative,
+                j.model.negative, st.negative, j.avoid,
                 PictureLine.KEEP_OUT.takeIf { PictureLine.isSexual(j.prompt) },
             ).filter { it.isNotEmpty() }.joinToString(", "),
             width = j.width, height = j.height,
-            steps = j.steps, cfg = j.model.cfg, seed = j.seed, sampler = j.model.sampler, scheduler = j.model.scheduler,
+            steps = j.steps, cfg = j.cfg ?: j.model.cfg, seed = j.seed, sampler = j.model.sampler, scheduler = j.model.scheduler,
             tiled = short,
             frames = j.frames, shift = j.model.shift,
             videoOut = if (j.frames > 0) File(app.cacheDir, "video-${j.id}.mp4") else null,
+            photo = j.photo, strength = j.strength,
+            photoAsReference = j.model.photoMode == app.offlineai.chat.data.PhotoMode.REFERENCE,
+            loras = app.offlineai.chat.data.MyPictures.activeLoras(j.model, app.models.dir),
+            clipSkip = j.model.clipSkip,
+            scratch = app.cacheDir,
         )
         PictureEngine.make(files(j.model), app.threadsNow(), request, object : PictureEngine.Events {
             override fun onProgress(stage: String, done: Long, total: Long) {
