@@ -1,9 +1,10 @@
-#include "features.h"
+#include "game.h"
 
 // The shell is attached to nothing, so every branch below is empty on purpose. Each one is
-// already gated the way the real feature should be: its switch is on, and its key is held,
-// toggled on or set to always. When there's a target, its code goes in the matching branch.
-void features::Tick(Settings& s, float dt) {
+// already gated the way the real feature should be: its switch is on and, if it has a quick
+// button on screen, that button is on or held. When there's a target, its code goes in the
+// matching branch.
+void game::Tick(Settings& s, float dt) {
     (void)dt;
 
     if (s.aim.enabled && s.aim.bind.active()) {

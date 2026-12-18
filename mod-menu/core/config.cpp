@@ -1,64 +1,34 @@
 #include "config.h"
 
-#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <map>
-#include <sstream>
 
 static const char* kAppDir     = "nyx-menu";
-static const char* kModeName[] = {"hold", "toggle", "always"};
-
-void Bind::update() {
-    switch (mode) {
-    case BindMode::Hold:   on = key != ImGuiKey_None && ImGui::IsKeyDown(key); break;
-    case BindMode::Toggle: if (key != ImGuiKey_None && ImGui::IsKeyPressed(key, false)) on = !on; break;
-    case BindMode::Always: on = true; break;
-    }
-}
+static const char* kModeName[] = {"toggle", "hold"};
 
 std::vector<FeatureRef> Features(Settings& s) {
     return {
-        {"Aimbot",          &s.aim.enabled,     &s.aim.bind},
-        {"Triggerbot",      &s.trigger.enabled, &s.trigger.bind},
-        {"Recoil control",  &s.rcs.enabled,     nullptr},
-        {"ESP",             &s.esp.enabled,     nullptr},
+        {"Aimbot",          &s.aim.enabled,      &s.aim.bind},
+        {"Triggerbot",      &s.trigger.enabled,  &s.trigger.bind},
+        {"Recoil control",  &s.rcs.enabled,      nullptr},
+        {"ESP",             &s.esp.enabled,      nullptr},
         {"Fullbright",      &s.world.fullbright, nullptr},
-        {"No flash",        &s.world.noFlash,   nullptr},
-        {"No smoke",        &s.world.noSmoke,   nullptr},
-        {"Crosshair",       &s.world.crosshair, nullptr},
-        {"Speed",           &s.player.speed,    &s.player.speedBind},
-        {"Fly",             &s.player.fly,      &s.player.flyBind},
-        {"Noclip",          &s.player.noclip,   &s.player.noclipBind},
-        {"Bunny hop",       &s.player.bhop,     nullptr},
-        {"Infinite jump",   &s.player.infJump,  nullptr},
-        {"God mode",        &s.player.godMode,  nullptr},
-        {"Infinite ammo",   &s.player.infAmmo,  nullptr},
-        {"No reload",       &s.player.noReload, nullptr},
-        {"No fall damage",  &s.player.noFall,   nullptr},
+        {"No flash",        &s.world.noFlash,    nullptr},
+        {"No smoke",        &s.world.noSmoke,    nullptr},
+        {"Crosshair",       &s.world.crosshair,  nullptr},
+        {"Speed",           &s.player.speed,     &s.player.speedBind},
+        {"Fly",             &s.player.fly,       &s.player.flyBind},
+        {"Noclip",          &s.player.noclip,    &s.player.noclipBind},
+        {"Bunny hop",       &s.player.bhop,      nullptr},
+        {"Infinite jump",   &s.player.infJump,   nullptr},
+        {"God mode",        &s.player.godMode,   nullptr},
+        {"Infinite ammo",   &s.player.infAmmo,   nullptr},
+        {"No reload",       &s.player.noReload,  nullptr},
+        {"No fall damage",  &s.player.noFall,    nullptr},
     };
-}
-
-// ---- keys ------------------------------------------------------------------------------------
-
-const char* KeyName(ImGuiKey key) {
-    switch (key) {
-    case ImGuiKey_None:        return "None";
-    case ImGuiKey_MouseLeft:   return "M1";
-    case ImGuiKey_MouseRight:  return "M2";
-    case ImGuiKey_MouseMiddle: return "M3";
-    case ImGuiKey_MouseX1:     return "M4";
-    case ImGuiKey_MouseX2:     return "M5";
-    default:                   return ImGui::GetKeyName(key);
-    }
-}
-
-ImGuiKey KeyFromName(const std::string& name) {
-    for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; k++)
-        if (name == KeyName((ImGuiKey)k)) return (ImGuiKey)k;
-    return ImGuiKey_None;
 }
 
 // ---- serialization ---------------------------------------------------------------------------
@@ -128,14 +98,15 @@ static void Visit(Settings& s, F&& f) {
     f("player.no_fall", s.player.noFall);
 
     f("overlay.watermark", s.overlay.watermark);
-    f("overlay.keybind_list", s.overlay.keybindList);
+    f("overlay.quick_buttons", s.overlay.quickButtons);
+    f("overlay.quick_side", s.overlay.quickSide);
     f("overlay.notifications", s.overlay.notifications);
 
-    f("menu.toggle_key", s.menu.toggleKey);
-    f("menu.panic_key", s.menu.panicKey);
     f("menu.accent", s.menu.accent);
     f("menu.scale", s.menu.scale);
     f("menu.animations", s.menu.animations);
+    f("menu.bubble_x", s.menu.bubbleX);
+    f("menu.bubble_y", s.menu.bubbleY);
 }
 
 static std::string Str(bool v) { return v ? "1" : "0"; }
@@ -150,22 +121,16 @@ static std::string Str(const ImVec4& c) {
     std::snprintf(b, sizeof b, "%.4g %.4g %.4g %.4g", c.x, c.y, c.z, c.w);
     return b;
 }
-static std::string Str(ImGuiKey k) { return KeyName(k); }
-static std::string Str(const Bind& b) { return std::string(KeyName(b.key)) + "," + kModeName[(int)b.mode]; }
+static std::string Str(const Bind& b) { return std::string(b.onScreen ? "1" : "0") + "," + kModeName[(int)b.mode]; }
 
 static void Parse(const std::string& v, bool& o) { o = v == "1" || v == "true"; }
 static void Parse(const std::string& v, int& o) { o = std::atoi(v.c_str()); }
 static void Parse(const std::string& v, float& o) { o = std::strtof(v.c_str(), nullptr); }
 static void Parse(const std::string& v, ImVec4& o) { std::sscanf(v.c_str(), "%f %f %f %f", &o.x, &o.y, &o.z, &o.w); }
-static void Parse(const std::string& v, ImGuiKey& o) { o = KeyFromName(v); }
 static void Parse(const std::string& v, Bind& o) {
     size_t comma = v.find(',');
-    o.key        = KeyFromName(v.substr(0, comma));
-    o.mode       = BindMode::Hold;
-    if (comma == std::string::npos) return;
-    std::string mode = v.substr(comma + 1);
-    for (int i = 0; i < 3; i++)
-        if (mode == kModeName[i]) o.mode = (BindMode)i;
+    o.onScreen   = v.substr(0, comma) == "1";
+    o.mode       = comma != std::string::npos && v.substr(comma + 1) == kModeName[1] ? BindMode::Hold : BindMode::Toggle;
 }
 
 static std::string Trim(const std::string& s) {
@@ -176,7 +141,12 @@ static std::string Trim(const std::string& s) {
 
 namespace cfg {
 
+static std::filesystem::path g_dir;
+
+void SetDir(const std::filesystem::path& dir) { g_dir = dir; }
+
 std::filesystem::path Dir() {
+    if (!g_dir.empty()) return g_dir;
     const char* home = std::getenv("HOME");
 #ifdef __APPLE__
     if (home) return std::filesystem::path(home) / "Library" / "Application Support" / kAppDir;
@@ -187,28 +157,18 @@ std::filesystem::path Dir() {
     return std::filesystem::path("configs");
 }
 
-static std::filesystem::path PathOf(const std::string& name) { return Dir() / (Sanitize(name) + ".cfg"); }
-
-std::string Sanitize(const std::string& name) {
-    std::string out;
-    for (char c : name)
-        if (std::isalnum((unsigned char)c) || c == '-' || c == '_' || c == ' ') out += c;
-    out = Trim(out);
-    if (out.size() > 32) out.resize(32);
-    return out;
+static std::filesystem::path PathOf(const std::string& name) {
+    std::string file;
+    for (char c : name) file += std::isalnum((unsigned char)c) ? c : '_';
+    return Dir() / (file + ".cfg");
 }
 
-std::vector<std::string> List() {
-    std::vector<std::string> names;
+bool Exists(const std::string& name) {
     std::error_code ec;
-    for (auto& e : std::filesystem::directory_iterator(Dir(), ec))
-        if (e.is_regular_file() && e.path().extension() == ".cfg") names.push_back(e.path().stem().string());
-    std::sort(names.begin(), names.end());
-    return names;
+    return std::filesystem::exists(PathOf(name), ec);
 }
 
 bool Save(Settings& s, const std::string& name) {
-    if (Sanitize(name).empty()) return false;
     std::error_code ec;
     std::filesystem::create_directories(Dir(), ec);
     std::ofstream f(PathOf(name));

@@ -42,15 +42,22 @@ if(APPLE)
   target_compile_definitions(imgui PUBLIC GL_SILENCE_DEPRECATION)
 endif()
 
-add_executable(menu
-  src/main.cpp
-  src/menu.cpp
-  src/widgets.cpp
-  src/config.cpp
-  src/features.cpp)
-target_link_libraries(menu PRIVATE imgui)
-if(MSVC)
-  target_compile_options(menu PRIVATE /W4 /utf-8)
-else()
-  target_compile_options(menu PRIVATE -Wall -Wextra)
-endif()
+# The menu itself, shared with the Android app (android/).
+add_library(menu_core STATIC
+  core/menu.cpp
+  core/widgets.cpp
+  core/config.cpp
+  core/game.cpp)
+target_include_directories(menu_core PUBLIC core)
+target_link_libraries(menu_core PUBLIC imgui)
+
+# Desktop preview: a phone-sized window, mouse as touch.
+add_executable(menu desktop/main.cpp)
+target_link_libraries(menu PRIVATE menu_core)
+foreach(t menu_core menu)
+  if(MSVC)
+    target_compile_options(${t} PRIVATE /W4 /utf-8)
+  else()
+    target_compile_options(${t} PRIVATE -Wall -Wextra)
+  endif()
+endforeach()

@@ -3,6 +3,6 @@
 
 #include "config.h"
 
-namespace features {
+namespace game {
 void Tick(Settings& s, float dt);
 }

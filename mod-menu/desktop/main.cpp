@@ -1,8 +1,12 @@
-// nyx menu shell
+// nyx menu shell: desktop preview
 // Dear ImGui 1.93.1 + GLFW 3.4 + OpenGL 3.2 core, C++17. Runs on macOS (Apple silicon), Linux and Windows.
 //
-//   ./menu              run it
-//   ./menu --selftest   click through every tab, round-trip a config, exit 0 if all good
+// A phone-sized window (an S24 FE's screen in dp) where the mouse stands in for a finger, so the
+// touch menu can be worked on without a phone.
+//
+//   ./menu               landscape
+//   ./menu --portrait    portrait
+//   ./menu --selftest    click through every tab, round-trip a config, exit 0 if all good
 
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
@@ -10,42 +14,20 @@
 
 #include <GLFW/glfw3.h>
 
-#include "features.h"
+#include "game.h"
 #include "menu.h"
 #include "widgets.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
-
-static const char* FirstExisting(std::initializer_list<const char*> paths) {
-    for (const char* p : paths)
-        if (std::filesystem::exists(p)) return p;
-    return nullptr;
-}
-
-// Verdana where it exists (every Mac and Windows install), DejaVu on Linux, ImGui's built-in font otherwise.
-static void LoadFonts(bool verbose) {
-    ImGuiIO& io = ImGui::GetIO();
-    const float size = 14.0f;
-    const char* regular = FirstExisting({"/System/Library/Fonts/Supplemental/Verdana.ttf", "C:\\Windows\\Fonts\\verdana.ttf",
-                                         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"});
-    const char* bold = FirstExisting({"/System/Library/Fonts/Supplemental/Verdana Bold.ttf", "C:\\Windows\\Fonts\\verdanab.ttf",
-                                      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"});
-    if (regular) ui::fontRegular = io.Fonts->AddFontFromFileTTF(regular, size);
-    if (!ui::fontRegular) {
-        ImFontConfig cfg;
-        cfg.SizePixels  = size;
-        ui::fontRegular = io.Fonts->AddFontDefaultVector(&cfg);
-    }
-    if (bold) ui::fontBold = io.Fonts->AddFontFromFileTTF(bold, size);
-    if (!ui::fontBold) ui::fontBold = ui::fontRegular;
-    if (verbose) std::printf("font: %s\nbold: %s\n", regular ? regular : "built-in", bold ? bold : "same as regular");
-}
 
 int main(int argc, char** argv) {
-    bool selftest = argc > 1 && std::strcmp(argv[1], "--selftest") == 0;
+    bool selftest = false, portrait = false;
+    for (int i = 1; i < argc; i++) {
+        selftest |= std::strcmp(argv[i], "--selftest") == 0;
+        portrait |= std::strcmp(argv[i], "--portrait") == 0;
+    }
 
     glfwSetErrorCallback([](int code, const char* msg) { std::fprintf(stderr, "glfw %d: %s\n", code, msg); });
     if (!glfwInit()) return 1;
@@ -53,7 +35,8 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE); // required on macOS
-    GLFWwindow* window = glfwCreateWindow(1280, 800, "nyx", nullptr, nullptr);
+    const int longSide = 892, shortSide = 412;             // 2340 x 1080 px at 2.625 px per dp
+    GLFWwindow* window = glfwCreateWindow(portrait ? shortSide : longSide, portrait ? longSide : shortSide, "nyx", nullptr, nullptr);
     if (!window) {
         glfwTerminate();
         return 1;
@@ -65,7 +48,8 @@ int main(int argc, char** argv) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr; // configs hold everything worth keeping
-    LoadFonts(selftest);
+    const char* font = ui::LoadFonts();
+    if (selftest) std::printf("font: %s\n", font ? font : "built-in");
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 150");
 
@@ -80,25 +64,26 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        ui::Sync(menu.settings);
+        ui::Sync(menu.settings, 1.0f); // window coordinates are already dp; Retina is handled by the backend
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
         if (selftest) {
-            menu.open = true;
+            menu.open = frame < 80;
             menu.tab  = (frame / 20) % 4;
-            if (frame == 60) menu.settings.esp.enabled = menu.settings.esp.skeleton = true;
+            if (frame == 40) menu.settings.esp.enabled = menu.settings.esp.skeleton = true;
             if (frame == 100) {
                 Settings s = menu.settings;
-                s.aim.fov             = 12.5f;
-                s.player.flyBind.key  = ImGuiKey_G;
-                s.player.flyBind.mode = BindMode::Hold;
-                s.esp.enemyColor      = ImVec4(0.1f, 0.2f, 0.3f, 0.4f);
+                s.aim.fov              = 12.5f;
+                s.player.flyBind.mode  = BindMode::Hold;
+                s.aim.bind.onScreen    = true;
+                s.esp.enemyColor       = ImVec4(0.1f, 0.2f, 0.3f, 0.4f);
+                s.menu.bubbleX         = 1.0f;
                 Settings back;
                 bool ok = cfg::Save(s, "selftest") && cfg::Load(back, "selftest") && back.aim.fov == 12.5f &&
-                          back.player.flyBind.key == ImGuiKey_G && back.player.flyBind.mode == BindMode::Hold &&
-                          back.aim.bind.key == ImGuiKey_MouseRight && std::fabs(back.esp.enemyColor.y - 0.2f) < 1e-3f;
+                          back.player.flyBind.onScreen && back.player.flyBind.mode == BindMode::Hold && back.aim.bind.onScreen &&
+                          !back.trigger.bind.onScreen && back.menu.bubbleX == 1.0f && std::fabs(back.esp.enemyColor.y - 0.2f) < 1e-3f;
                 cfg::Remove("selftest");
                 std::printf("frames: %d\nconfig round trip: %s\n", frame, ok ? "ok" : "FAILED");
                 result = ok ? 0 : 1;
@@ -108,7 +93,7 @@ int main(int argc, char** argv) {
         }
 
         menu.Frame();
-        features::Tick(menu.settings, ImGui::GetIO().DeltaTime);
+        game::Tick(menu.settings, ImGui::GetIO().DeltaTime);
 
         ImGui::Render();
         int w, h;

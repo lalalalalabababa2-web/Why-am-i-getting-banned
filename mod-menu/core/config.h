@@ -7,22 +7,22 @@
 #include <string>
 #include <vector>
 
-enum class BindMode : int { Hold, Toggle, Always };
+enum class BindMode : int { Toggle, Hold };
 
+// A feature can get its own button on screen, to switch it mid-game without opening the menu.
 struct Bind {
-    ImGuiKey key  = ImGuiKey_None;
-    BindMode mode = BindMode::Hold;
-    bool     on   = false; // runtime state, never saved
+    bool     onScreen = false;
+    BindMode mode     = BindMode::Toggle;
+    bool     on       = false; // runtime state, never saved
 
-    void update();
-    // A feature with no key is simply on while it's enabled.
-    bool active() const { return key == ImGuiKey_None || mode == BindMode::Always || on; }
+    // Without a button, an enabled feature is simply on.
+    bool active() const { return !onScreen || on; }
 };
 
 struct Settings {
     struct {
         bool   enabled     = false;
-        Bind   bind        {ImGuiKey_MouseRight, BindMode::Hold};
+        Bind   bind        {false, BindMode::Hold};
         int    target      = 0; // 0 head, 1 neck, 2 chest, 3 closest
         float  fov         = 6.0f;   // degrees
         float  smooth      = 5.0f;
@@ -36,7 +36,7 @@ struct Settings {
 
     struct {
         bool enabled  = false;
-        Bind bind     {ImGuiKey_LeftAlt, BindMode::Hold};
+        Bind bind     {false, BindMode::Hold};
         int  delayMs  = 35;
         int  jitterMs = 15;
         bool headOnly = false;
@@ -77,13 +77,13 @@ struct Settings {
 
     struct {
         bool  speed      = false;
-        Bind  speedBind  {ImGuiKey_None, BindMode::Hold};
+        Bind  speedBind  {false, BindMode::Toggle};
         float speedMul   = 1.5f;
         bool  fly        = false;
-        Bind  flyBind    {ImGuiKey_F, BindMode::Toggle};
+        Bind  flyBind    {true, BindMode::Toggle};
         float flySpeed   = 10.0f;
         bool  noclip     = false;
-        Bind  noclipBind {ImGuiKey_V, BindMode::Toggle};
+        Bind  noclipBind {true, BindMode::Toggle};
         bool  bhop       = false;
         bool  infJump    = false;
         float jumpMul    = 1.0f;
@@ -95,35 +95,33 @@ struct Settings {
 
     struct {
         bool watermark     = true;
-        bool keybindList   = true;
+        bool quickButtons  = true;
+        int  quickSide     = 1; // 0 left edge, 1 right edge
         bool notifications = true;
     } overlay;
 
     struct {
-        ImGuiKey toggleKey  = ImGuiKey_RightShift;
-        ImGuiKey panicKey   = ImGuiKey_None;
-        ImVec4   accent     {0.56f, 0.38f, 0.98f, 1.0f};
-        float    scale      = 1.0f;
-        bool     animations = true;
+        ImVec4 accent     {0.56f, 0.38f, 0.98f, 1.0f};
+        float  scale      = 1.0f;
+        bool   animations = true;
+        float  bubbleX    = 0.0f;  // 0 left edge, 1 right edge
+        float  bubbleY    = 0.25f; // fraction of the screen height
     } menu;
 };
 
-// The features that have an on switch, for the keybind list, panic and notifications.
+// The features that have an on switch, for quick buttons, panic and notifications.
 struct FeatureRef {
     const char* name;
     bool*       enabled;
-    Bind*       bind; // may be null
+    Bind*       bind; // null when the feature can't have a quick button
 };
 std::vector<FeatureRef> Features(Settings& s);
 
 namespace cfg {
-std::filesystem::path    Dir();
-std::vector<std::string> List();
-bool                     Save(Settings& s, const std::string& name);
-bool                     Load(Settings& s, const std::string& name);
-bool                     Remove(const std::string& name);
-std::string              Sanitize(const std::string& name);
+void                  SetDir(const std::filesystem::path& dir); // Android: the app's data folder
+std::filesystem::path Dir();
+bool                  Exists(const std::string& name);
+bool                  Save(Settings& s, const std::string& name);
+bool                  Load(Settings& s, const std::string& name);
+bool                  Remove(const std::string& name);
 } // namespace cfg
-
-const char* KeyName(ImGuiKey key);
-ImGuiKey    KeyFromName(const std::string& name);
