@@ -1,6 +1,7 @@
 datasets/
 runs/
 data.yaml
+train_list.txt
 *.mp4
 *_tracked.jpg
 __pycache__/
