@@ -464,9 +464,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
                 refreshSetup()
             }
         }
-        PictureCatalog.models.forEach { add(it) }
-        sheet.divider()
-        PictureCatalog.videos.forEach { add(it) }
+        // the user's own models first, where they are easy to find, then a way to add more
         val mine = MyPictures.mine
         if (mine.isNotEmpty()) {
             sheet.view(sheetLabel("Your models"), 0)
@@ -476,11 +474,14 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             }
             sheet.item("Settings for your models", R.drawable.ic_settings, "Kind, guidance, size, memory, rename, remove") { manageMine() }
         }
-        sheet.divider()
         sheet.item("Add your own model", R.drawable.ic_add,
-            "Any Stable Diffusion 1.5, SDXL, Pony or Illustrious model, FLUX.2 klein 4B or Z-Image fine-tunes, and Wan2.1 1.3B " +
-                "video, from a link (Hugging Face, Civitai) or a file on this phone") { addMine() }
+            "SD 1.5, SDXL, Pony, Illustrious, FLUX.2 klein, Z-Image or Wan2.1 video, from a link (Hugging Face, Civitai) or a file") { addMine() }
         sheet.item("LoRAs", R.drawable.ic_bookmark, loraSummary()) { pickLoras() }
+        sheet.view(sheetLabel("Picture models"), 0)
+        PictureCatalog.models.forEach { add(it) }
+        sheet.view(sheetLabel("Video models"), 0)
+        PictureCatalog.videos.forEach { add(it) }
+        sheet.divider()
         if (PictureCatalog.all.any { modelFile(it).isFile }) {
             sheet.item("Remove a model", R.drawable.ic_close, "Frees its space") { removeModel() }
         }
