@@ -903,7 +903,7 @@ class ModelStore(private val context: Context) {
         val problem = if (fileName.startsWith("pictures/custom/") || fileName.startsWith("pictures/loras/")) {
             // a picture model or LoRA the user brought: GGUF or safetensors, read again once in place
             if (serverSize > 0 && part.length() != serverSize) "The download is incomplete. Try again." else checkModelFile(part)
-        } else if (fileName.endsWith(".safetensors") || fileName.endsWith(".litertlm") || folderOf(fileName) != null) {
+        } else if (fileName.endsWith(".safetensors") || fileName.endsWith(".litertlm") || fileName.endsWith(".pth") || folderOf(fileName) != null) {
             if (serverSize > 0 && part.length() != serverSize) "The download is incomplete. Try again." else null
         } else {
             checkGguf(part, if (serverSize > 0) serverSize else null)

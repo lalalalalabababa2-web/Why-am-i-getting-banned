@@ -8,6 +8,7 @@
 #include <jni.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -316,6 +317,14 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeGenerate(JNIEnv * env, jclass
         gp.vae_tiling_params.target_overlap = 0.2f;
     }
 
+    // "skip": forecast steps that change little instead of running them (Spectrum, for UNet and
+    // DiT models alike); only worth it with many steps, so it starts after a few real ones
+    if (req.value("skip", false) && gp.sample_params.sample_steps >= 10) {
+        sd_cache_params_init(&gp.cache);
+        gp.cache.mode = SD_CACHE_SPECTRUM;
+        gp.cache.spectrum_warmup_steps = std::max(3, gp.sample_params.sample_steps / 5);
+    }
+
     const int frames = req.value("frames", 0);
     if (frames > 0) {
         sd_vid_gen_params_t vp;
@@ -329,6 +338,7 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeGenerate(JNIEnv * env, jclass
         vp.sample_params = gp.sample_params;
         vp.loras = gp.loras;
         vp.lora_count = gp.lora_count;
+        vp.cache = gp.cache;
         const float shift = req.value("shift", 0.0f);
         if (shift > 0) vp.sample_params.flow_shift = shift;
         // every frame is decoded at once: whole, 17 frames of 480 x 272 took 4.3 GB; in 256 px
@@ -398,6 +408,57 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeGenerate(JNIEnv * env, jclass
     free_sd_image_generation_result(res);
     jintArray out = env->NewIntArray((jsize) buf.size());
     if (out) env->SetIntArrayRegion(out, 0, (jsize) buf.size(), buf.data());
+    return out;
+}
+
+// Makes a picture bigger with an ESRGAN model (4x for Real-ESRGAN). [jspec] is JSON: "model" (the
+// .pth or .safetensors file) and the picture as raw RGB: "path", "width", "height". Returns
+// [width, height, pixels...] or null (why: nativeLastError).
+JNIEXPORT jintArray JNICALL
+Java_app_offlineai_chat_engine_PictureEngine_nativeUpscale(JNIEnv * env, jclass, jbyteArray jspec, jint threads) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_error.clear();
+    const json spec = json::parse(from_bytes(env, jspec), nullptr, false);
+    Raw raw;
+    if (spec.is_discarded() || !read_raw(spec, raw)) {
+        g_error = "The picture could not be read.";
+        return nullptr;
+    }
+    const std::string model = spec.value("model", std::string());
+    // tiles keep the memory small: a 512 px picture in 128 px tiles needs well under 1 GB
+    upscaler_ctx_t * up = model.empty() ? nullptr : new_upscaler_ctx(model.c_str(), false, threads > 0 ? threads : 4, 128, nullptr, nullptr);
+    if (!up) {
+        if (g_error.empty()) g_error = "The model that makes pictures bigger could not be loaded.";
+        return nullptr;
+    }
+    const int factor = std::max(1, get_upscale_factor(up));
+    sd_image_generation_result_t * res = nullptr;
+    g_busy.store(true);
+    const bool ok = upscale(up, raw.im, (uint32_t) factor, &res);
+    g_busy.store(false);
+    free_upscaler_ctx(up);
+    if (!ok || !res || res->count < 1 || !res->items[0].image.data) {
+        if (res) free_sd_image_generation_result(res);
+        if (g_error.empty()) g_error = "The picture could not be made bigger.";
+        return nullptr;
+    }
+    const sd_image_t & im = res->items[0].image;
+    const size_t n = (size_t) im.width * im.height;
+    jintArray out = env->NewIntArray((jsize) (n + 2));
+    if (out) {
+        std::vector<jint> row(im.width);
+        const jint head[2] = {(jint) im.width, (jint) im.height};
+        env->SetIntArrayRegion(out, 0, 2, head);
+        for (uint32_t y = 0; y < im.height; y++) {
+            for (uint32_t x = 0; x < im.width; x++) {
+                const uint8_t * s = im.data + ((size_t) y * im.width + x) * im.channel;
+                const int r = s[0], g = im.channel > 1 ? s[1] : s[0], b = im.channel > 2 ? s[2] : s[0];
+                row[x] = (jint) (0xFF000000u | (uint32_t) (r << 16) | (uint32_t) (g << 8) | (uint32_t) b);
+            }
+            env->SetIntArrayRegion(out, (jsize) (2 + (size_t) y * im.width), (jsize) im.width, row.data());
+        }
+    }
+    free_sd_image_generation_result(res);
     return out;
 }
 

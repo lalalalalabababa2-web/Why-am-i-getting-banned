@@ -985,6 +985,69 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         }
     }
 
+    private fun shrink(b: Bitmap, side: Int): Bitmap {
+        val k = side.toFloat() / maxOf(b.width, b.height)
+        return Bitmap.createScaledBitmap(b, maxOf(1, (b.width * k).toInt()), maxOf(1, (b.height * k).toInt()), true)
+    }
+
+    // ------------------------------------------------------------------ making a picture bigger
+
+    private var upscaling = false
+
+    private fun upscale(p: Picture) {
+        val model = File(app.models.dir, PictureCatalog.UPSCALER_KEY)
+        if (!model.isFile) {
+            if (app.settings.offlineOnly) {
+                toast("Making pictures bigger needs a one-time download, and the app is set to stay offline.")
+                return
+            }
+            if (!app.models.isDownloading(PictureCatalog.UPSCALER_KEY)) {
+                app.models.download(PictureCatalog.UPSCALER_URL, PictureCatalog.UPSCALER_KEY, "Real-ESRGAN")?.let { toast(it); return }
+            }
+            toast("Downloading the helper first. It makes the picture bigger once it is here.")
+            waitForUpscaler(p, 0)
+            refreshSetup()
+            return
+        }
+        if (upscaling) {
+            toast("One picture is already being made bigger.")
+            return
+        }
+        if (jobs.current != null || PictureEngine.busy) {
+            toast("Wait for the picture being made to finish.")
+            return
+        }
+        val src = BitmapFactory.decodeFile(p.file.path) ?: run { toast("It could not be opened."); return }
+        upscaling = true
+        status.text = "Making it 4 times bigger…"
+        val t0 = System.currentTimeMillis()
+        PictureEngine.upscale(model, src, app.threadsNow(), app.cacheDir) { big, error ->
+            upscaling = false
+            if (isDestroyed) return@upscale
+            if (big == null) {
+                status.text = ""
+                AlertDialog.Builder(this).setTitle("It could not be made bigger").setMessage(error).setPositiveButton("OK", null).show()
+                return@upscale
+            }
+            val ms = System.currentTimeMillis() - t0
+            app.pictures.save(big, p.prompt, p.style, p.model + " · 4×", p.seed, ms, p.steps)
+            status.text = "Made 4 times bigger: ${big.width} × ${big.height} in %.0f s".format(ms / 1000.0)
+            onPicturesChanged()
+        }
+    }
+
+    /** Starts [upscale] once the helper has downloaded (checks every 2 s for up to 10 minutes). */
+    private fun waitForUpscaler(p: Picture, tries: Int) {
+        main.postDelayed({
+            if (isDestroyed) return@postDelayed
+            when {
+                File(app.models.dir, PictureCatalog.UPSCALER_KEY).isFile -> upscale(p)
+                app.models.isDownloading(PictureCatalog.UPSCALER_KEY) && tries < 300 -> waitForUpscaler(p, tries + 1)
+                else -> app.models.failures.remove(PictureCatalog.UPSCALER_KEY)?.let { toast(it) }
+            }
+        }, 2000)
+    }
+
     // ------------------------------------------------------------------ more options
 
     private fun options() {
@@ -1015,6 +1078,12 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             askText("Words to keep out", "Kept out of every picture, for models with guidance above 1. For example: text, blurry, extra fingers.",
                 app.settings.pictureAvoid) { app.settings.pictureAvoid = it }
         }
+        sheet.item("Skip similar steps", R.drawable.ic_refresh,
+            (if (app.settings.pictureSkipSteps) "On" else "Off") + " · with 10 steps or more, about a third faster; a little less fine detail",
+            checked = app.settings.pictureSkipSteps) {
+            app.settings.pictureSkipSteps = !app.settings.pictureSkipSteps
+            options()
+        }
         sheet.item("LoRAs", R.drawable.ic_bookmark, loraSummary()) { pickLoras() }
         sheet.item("Add your own model", R.drawable.ic_add, "From a link or a file") { addMine() }
         sheet.show()
@@ -1036,6 +1105,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             val name = PictureCatalog.all.firstOrNull { it.key == d.fileName }?.name
                 ?: MyPictures.mine.firstOrNull { it.key == d.fileName }?.name
                 ?: MyPictures.loras.firstOrNull { it.key == d.fileName }?.let { "LoRA ${it.name}" }
+                ?: "the helper that makes pictures bigger".takeIf { d.fileName == PictureCatalog.UPSCALER_KEY }
                 ?: PictureCatalog.Part.entries.firstOrNull { it.key == d.fileName }?.label ?: "Picture decoder"
             val pct = if (d.total > 0) (d.done * 100 / d.total).toInt() else 0
             setup.addView(text("Downloading $name… $pct% (${ModelStore.formatBytes(d.done)} of ${ModelStore.formatBytes(d.total)})",
@@ -1357,6 +1427,29 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         sheet.item("Make it again, the same way", R.drawable.ic_refresh, "Same words and seed (seed ${p.seed})") {
             prompt.setText(p.prompt)
             start(p.seed)
+        }
+        if (clip == null) {
+            if ((currentModel()?.photoMode ?: PhotoMode.NONE) != PhotoMode.NONE) {
+                sheet.item("Start a new one from this", R.drawable.ic_image, "Uses it as the photo to start from") {
+                    background.execute {
+                        val b = BitmapFactory.decodeFile(p.file.path)
+                        main.post {
+                            if (isDestroyed) return@post
+                            if (b == null) toast("It could not be opened.") else {
+                                photo = b.let { if (maxOf(it.width, it.height) > 1024) shrink(it, 1024) else it }
+                                refreshChips()
+                                prompt.requestFocus()
+                            }
+                        }
+                    }
+                }
+            }
+            if (maxOf(p.width, p.height) <= 1024) {
+                val have = File(app.models.dir, PictureCatalog.UPSCALER_KEY).isFile
+                sheet.item("Make it 4 times bigger", R.drawable.ic_add,
+                    "${p.width * 4} × ${p.height * 4}, sharper; " + if (have) "about a minute" else
+                        "downloads a ${ModelStore.formatBytes(PictureCatalog.UPSCALER_BYTES)} helper once (Real-ESRGAN)") { upscale(p) }
+            }
         }
         sheet.item("Delete", R.drawable.ic_close, danger = true) {
             app.pictures.delete(p)

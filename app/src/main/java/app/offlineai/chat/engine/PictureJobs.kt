@@ -214,6 +214,7 @@ class PictureJobs(private val app: App) {
             photoAsReference = j.model.photoMode == PhotoMode.REFERENCE,
             loras = MyPictures.activeLoras(j.model, app.models.dir),
             clipSkip = j.model.clipSkip,
+            skipSteps = app.settings.pictureSkipSteps,
             scratch = app.cacheDir,
         )
         PictureEngine.make(files(j.model), app.threadsNow(), request, object : PictureEngine.Events {

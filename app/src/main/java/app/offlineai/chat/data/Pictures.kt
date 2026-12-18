@@ -273,6 +273,11 @@ object PictureCatalog {
     /** Everything the Pictures screen offers: pictures, then videos, then the user's own. */
     val all: List<PictureModel> get() = models + videos + MyPictures.models
 
+    /** Real-ESRGAN x4plus (BSD-3-Clause, Xintao Wang): makes a finished picture 4 times as big. */
+    const val UPSCALER_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
+    const val UPSCALER_KEY = "pictures/upscale/RealESRGAN_x4plus.pth"
+    const val UPSCALER_BYTES = 67_040_989L
+
     fun byId(id: String?): PictureModel? = all.firstOrNull { it.id == id }
 }
 

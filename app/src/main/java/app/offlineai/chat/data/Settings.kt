@@ -293,6 +293,11 @@ class Settings(context: Context) {
     }.apply()
 
     /** How much a photo to start from is changed: 0 light, 1 medium, 2 strong. */
+    /** Pictures with 10 steps or more: forecast the steps that change little (about a third faster). */
+    var pictureSkipSteps: Boolean
+        get() = bool("picture_skip_steps", true)
+        set(v) = put("picture_skip_steps", v)
+
     var photoStrength: Int
         get() = int("photo_strength", 1).coerceIn(0, 2)
         set(v) = put("photo_strength", v)

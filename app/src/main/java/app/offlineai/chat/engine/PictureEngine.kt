@@ -17,6 +17,7 @@ object PictureEngine {
     @JvmStatic private external fun nativeCancel()
     @JvmStatic private external fun nativeLastError(): ByteArray
     @JvmStatic private external fun nativeGenerate(request: ByteArray, listener: PictureListener?): IntArray?
+    @JvmStatic private external fun nativeUpscale(spec: ByteArray, threads: Int): IntArray?
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "pictures").apply { priority = Thread.MAX_PRIORITY } }
     private val main = Handler(Looper.getMainLooper())
@@ -57,6 +58,8 @@ object PictureEngine {
         val loras: List<Pair<String, Float>> = emptyList(),
         /** CLIP layers skipped (0: the model's own). */
         val clipSkip: Int = 0,
+        /** With 10 steps or more: forecast the steps that change little instead of running them (faster). */
+        val skipSteps: Boolean = false,
         /** Where the photo is handed over as raw RGB (the engine's own cache folder). */
         val scratch: java.io.File? = null,
     )
@@ -123,6 +126,7 @@ object PictureEngine {
                     .put("frames", request.frames)
                     .put("shift", request.shift.toDouble())
                 if (request.clipSkip > 0) json.put("clip_skip", request.clipSkip)
+                if (request.skipSteps) json.put("skip", true)
                 if (request.loras.isNotEmpty()) {
                     json.put("loras", org.json.JSONArray().apply {
                         request.loras.forEach { (path, w) -> put(JSONObject().put("path", path).put("weight", w.toDouble())) }
@@ -175,6 +179,33 @@ object PictureEngine {
             val ms = System.currentTimeMillis() - t0
             busy = false
             main.post { events.onDone(picture, error, ms) }
+        }
+    }
+
+    /**
+     * [picture] made bigger by the ESRGAN [model] (4 times for Real-ESRGAN), on the picture thread
+     * after anything being made; [onDone] on the main thread with the picture or why not.
+     */
+    fun upscale(model: java.io.File, picture: Bitmap, threads: Int, scratch: java.io.File, onDone: (Bitmap?, String?) -> Unit) {
+        busy = true
+        worker.execute {
+            val raw = java.io.File(scratch, "upscale-${System.nanoTime()}.rgb")
+            var out: Bitmap? = null
+            var error: String? = null
+            try {
+                writeRgb(picture, raw)
+                val spec = JSONObject().put("model", model.path).put("path", raw.path)
+                    .put("width", picture.width).put("height", picture.height)
+                val px = nativeUpscale(spec.toString().toByteArray(), threads)
+                if (px != null && px.size > 2) out = Bitmap.createBitmap(px, 2, px[0], px[0], px[1], Bitmap.Config.ARGB_8888)
+                else error = String(nativeLastError()).ifBlank { "The picture could not be made bigger." }
+            } catch (e: Throwable) {
+                error = if (e is OutOfMemoryError) "Not enough memory to make it bigger." else (e.message ?: "The picture could not be made bigger.")
+            } finally {
+                raw.delete()
+            }
+            busy = false
+            main.post { onDone(out, error) }
         }
     }
 
