@@ -208,12 +208,12 @@ object PictureCatalog {
         ),
     )
 
-    /** Wan 2.1 video, on the phone. Times: 17 frames (about a second) of 480 x 272 on four CPU cores. */
+    /** Wan 2.1 video, on the phone. Times: 17 frames (about a second) of 480 x 272 on four ARM cores (CI): 330 s, 3.3 GB. */
     val videos = listOf(
         PictureModel(
             id = "wan21-fast", name = "Wan2.1 Fast", maker = "Alibaba Wan, distilled with Self-Forcing",
             blurb = "Videos from your words: Wan2.1 1.3B taught to make a clip in four steps, with real motion " +
-                "and detail (animals running, water, people walking). About 4 minutes for a second of video at " +
+                "and detail (animals running, water, people walking). About 5 minutes for a second of video at " +
                 "480 x 272; 2 and 3 second clips take about two and three times as long. 3.7 GB to download, " +
                 "about 4 GB of memory while it reads your words and less while it films.",
             repo = "Nichonauta/Self-Forcing2.1-T2V-1.3B-GGUF", file = "Self-Forcing2.1-T2V-1.3B-Q4_0.gguf",
