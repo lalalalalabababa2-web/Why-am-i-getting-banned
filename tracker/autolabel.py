@@ -10,8 +10,11 @@
    hugs the head instead of covering head and shoulders like the original labels. The teacher
    finds players that are half hidden behind cars, trees and walls, far away, crouching, and
    knocked down crawling, which the original labels mostly skipped.
-4. Drops the player's own character (same screen-position rule as get_data.py) and junk.
-5. Splits by video, so validation frames come from matches the model never trained on, and
+4. Drops the player's own character (a screen-position rule like get_data.py's) and junk.
+5. Most frames show no enemy, so for every training frame that has one it also takes the
+   frames half a second before and after, and labels those: about three times the enemy
+   pictures, mid-move, ducking behind cover, going down.
+6. Splits by video, so validation frames come from matches the model never trained on, and
    writes data_v2.yaml.
 
 Teammates look like any other player, so the teacher boxes them too.
@@ -20,6 +23,7 @@ Teammates look like any other player, so the teacher boxes them too.
 import argparse
 import json
 import random
+import re
 import subprocess
 import urllib.request
 from pathlib import Path
@@ -43,6 +47,13 @@ TEACHER_IMGSZ = 960
 PERSON_CONF = 0.30
 FACE_KP_CONF = 0.35
 NEG_PER_POS = 0.5  # enemy-free frames kept for training, per frame with enemies
+DENSE_OFFSETS = {"m": -0.5, "p": 0.5}  # seconds around each training frame with enemies
+STEP = 1.5  # seconds between first-pass frames (fps=2/3)
+
+
+def video_of(stem):
+    """'F9d35_J7I3I_00580' and 'F9d35_J7I3I_00580_p' -> 'F9d35_J7I3I'."""
+    return re.sub(r"_\d{5}(_[a-z])?$", "", stem)
 
 
 def download_videos():
@@ -79,6 +90,26 @@ def is_own_character(cx, cy, w, h):
     include the gun, and a crouching player sits lower and further left.
     """
     return 0.35 <= cx <= 0.50 and 0.52 <= cy <= 0.80 and h >= 0.22
+
+
+def densify():
+    """Frames 0.5 s before and after each first-pass training frame that has an enemy."""
+    added = 0
+    for lab in sorted(LABELS.glob("*_?????.txt")):  # first-pass frames only
+        video = video_of(lab.stem)
+        if video in VAL_VIDEOS or not lab.read_text().strip():
+            continue
+        # ffmpeg's fps filter numbers from 1 and takes frame k from the middle of its 1.5 s slot.
+        t = (int(lab.stem[-5:]) - 0.5) * STEP
+        for tag, off in DENSE_OFFSETS.items():
+            out = FRAMES / f"{lab.stem}_{tag}.jpg"
+            if out.exists() or t + off < 0:
+                continue
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-nostdin", "-y", "-ss", f"{t + off:.3f}",
+                            "-i", str(VIDEOS / f"{video}.mp4"), "-frames:v", "1",
+                            "-vf", "scale=960:-2", "-q:v", "3", str(out)], check=False)
+            added += out.exists()
+    print(f"densify: {added} new frames around enemies")
 
 
 def head_box(kp, body):
@@ -145,7 +176,7 @@ def split():
         shutil.rmtree(V2 / d, ignore_errors=True)
     pos, neg, val = [], [], []
     for lab in sorted(LABELS.glob("*.txt")):
-        video = lab.stem.rsplit("_", 1)[0]
+        video = video_of(lab.stem)
         has = bool(lab.read_text().strip())
         (val if video in VAL_VIDEOS else pos if has else neg).append(lab.stem)
     random.Random(0).shuffle(neg)
@@ -201,6 +232,8 @@ def main():
     download_videos()
     extract_frames()
     if not args.skip_label:
+        label_frames()
+        densify()
         label_frames()
     split()
     if args.sheet:
