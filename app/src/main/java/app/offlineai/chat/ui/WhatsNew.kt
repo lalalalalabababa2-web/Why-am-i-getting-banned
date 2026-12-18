@@ -7,9 +7,17 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 27
+    const val VERSION = 28
 
     private val ITEMS = listOf(
+        "A new start screen" to "A new chat greets you for the time of day, with four ideas to try as cards (a new few " +
+            "for each chat) and round buttons for Talk, Character, Picture and Tools.",
+        "Models from a Hugging Face page" to "Models, Download from Hugging Face or a link: paste a model's page " +
+            "(huggingface.co/owner/model) and pick one of its files. The one that fits this phone best is ticked, and its " +
+            "picture support comes with it. Links to .litertlm files work too.",
+        "Reads more files" to "PDFs with words in them are read as text on Android 15 and up: every page, and models " +
+            "that see no pictures read them too (scans still go as pictures of their pages). Also .tar, .tar.gz and .gz " +
+            "archives, RTF documents, Jupyter notebooks, text saved as UTF-16 or in older encodings, and more kinds of code.",
         "Help with the words" to "Pictures, the ✦ button next to Make: Make my words better has your chat model turn a " +
             "few words into a full description (light, place, style), and ✦ again puts yours back. Surprise me gives an " +
             "idea to start from, and Used before lists the words of your last pictures.",

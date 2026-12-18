@@ -79,6 +79,44 @@ object FileImport {
         return Attachment(kind = "image", files = files, labels = labels, name = name)
     }
 
+    /**
+     * A PDF that has its words in it (not a scan), as text: every page, so a model that sees no pictures reads it
+     * too, and a long one is read whole instead of its first pages. Android reads PDF text from version 15 on;
+     * null before that, or when the pages hold too few words (a scan: read as pictures instead).
+     */
+    fun pdfText(context: Context, uri: Uri, dir: File, maxPages: Int = 400): Attachment? {
+        if (android.os.Build.VERSION.SDK_INT < 35) return null
+        val name = MediaImport.displayName(context, uri).ifBlank { "document.pdf" }
+        val text = readPdfText(context, uri, maxPages) ?: return null
+        dir.mkdirs()
+        val out = File(dir, "${UUID.randomUUID()}.txt")
+        out.writeText(text.take(MAX_TEXT))
+        return Attachment(kind = "file", files = listOf(out.absolutePath), labels = listOf("PDF"), name = name)
+    }
+
+    @android.annotation.SuppressLint("NewApi")
+    private fun readPdfText(context: Context, uri: Uri, maxPages: Int): String? {
+        val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
+        return pfd.use { fd ->
+            PdfRenderer(fd).use { r ->
+                val n = r.pageCount
+                val sb = StringBuilder()
+                var words = 0
+                val pages = minOf(n, maxPages)
+                for (i in 0 until pages) {
+                    if (sb.length > MAX_TEXT) break
+                    val t = r.openPage(i).use { page -> page.textContents.joinToString("\n") { it.text } }.trim()
+                    words += t.length
+                    sb.append(if (i == 0) "" else "\n\n").append("--- page ").append(i + 1).append(" of ").append(n).append(" ---\n").append(t)
+                }
+                // a scan has no words, or only a stamp's: its pictures say more
+                if (pages == 0 || words < 40 * pages) null
+                else "File: ${MediaImport.displayName(context, uri)} (a PDF of $n pages" +
+                    (if (n > pages) ", the first $pages read" else "") + ")\n\n" + sb
+            }
+        }
+    }
+
     private fun copyAtMost(input: java.io.InputStream, out: java.io.OutputStream, max: Long): Long {
         val buf = ByteArray(64 * 1024)
         var total = 0L
@@ -102,19 +140,52 @@ object FileImport {
     }
 
     /** What a model reads for the file at [f] (a copy of [name]). */
-    fun describe(context: Context, f: File, name: String, mime: String?, size: Long): String {
+    fun describe(context: Context?, f: File, name: String, mime: String?, size: Long, depth: Int = 0): String {
         val low = name.lowercase(Locale.ROOT)
         val head = "File: $name (${ModelStore.formatBytes(size)}" + (if (mime != null) ", $mime" else "") + ")"
         val partly = if (size > MAX_COPY) " Only its first ${ModelStore.formatBytes(MAX_COPY)} were read." else ""
         val zip = isZip(f)
         return when {
-            zip && (low.endsWith(".apk") || mime == "application/vnd.android.package-archive") ->
+            zip && context != null && (low.endsWith(".apk") || mime == "application/vnd.android.package-archive") ->
                 head + partly + "\n\n" + apk(context, f) + "\n\n" + archive(f, textInside = false)
             zip && (low.endsWith(".docx") || low.endsWith(".xlsx") || low.endsWith(".pptx") || low.endsWith(".odt") ||
                 low.endsWith(".ods") || low.endsWith(".odp") || low.endsWith(".epub")) -> head + partly + "\n\n" + office(f)
             zip -> head + partly + "\n\n" + archive(f, textInside = true)
-            looksLikeText(f) -> head + partly + "\n\n" + f.readText(Charsets.UTF_8).take(MAX_TEXT)
-            else -> head + partly + "\n\n" + binary(f)
+            depth < 2 && isGzip(f) -> head + partly + "\n\n" + gzip(context, f, name, depth)
+            TextFiles.isTar(f) -> head + partly + "\n\n" + TextFiles.tar(f)
+            else -> TextFiles.textOf(f)?.let { t -> head + partly + "\n\n" + TextFiles.readable(low, t).take(MAX_TEXT) } ?: (head + partly + "\n\n" + binary(f))
+        }
+    }
+
+    private fun isGzip(f: File): Boolean = runCatching {
+        f.inputStream().use { val b = ByteArray(2); it.read(b) == 2 && (b[0].toInt() and 0xFF) == 0x1F && (b[1].toInt() and 0xFF) == 0x8B }
+    }.getOrDefault(false)
+
+    /** A gzip file (.gz, .tgz): unpacked next to it, and read as what it holds. */
+    private fun gzip(context: Context?, f: File, name: String, depth: Int): String {
+        val inner = name.replace(Regex("\\.tgz$", RegexOption.IGNORE_CASE), ".tar").replace(Regex("\\.gz$", RegexOption.IGNORE_CASE), "")
+            .ifBlank { "unpacked" }
+        val out = File(f.parentFile, f.name + ".unpacked")
+        return try {
+            // stops at the limit: a small .gz can unpack to far more than the phone has room for
+            val size = java.util.zip.GZIPInputStream(f.inputStream().buffered()).use { input ->
+                out.outputStream().use { o ->
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (total < MAX_COPY) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        o.write(buf, 0, n)
+                        total += n
+                    }
+                    total
+                }
+            }
+            "It is compressed (gzip). Unpacked:\n" + describe(context, out, inner, null, size, depth + 1)
+        } catch (e: Exception) {
+            "A gzip file that could not be unpacked (${e.message})."
+        } finally {
+            out.delete()
         }
     }
 
@@ -123,20 +194,7 @@ object FileImport {
     }.getOrDefault(false)
 
     /** Text, not a binary: valid UTF-8 in its first 64 KB, and next to no control characters. */
-    fun looksLikeText(f: File): Boolean {
-        val b = f.inputStream().use { input -> ByteArray(65_536).let { buf -> val n = input.read(buf); if (n <= 0) ByteArray(0) else buf.copyOf(n) } }
-        if (b.isEmpty()) return true
-        var control = 0
-        for (x in b) {
-            val c = x.toInt() and 0xFF
-            if (c == 0) return false
-            if (c < 0x20 && c != 0x09 && c != 0x0A && c != 0x0D && c != 0x0C) control++
-        }
-        if (control * 100 > b.size) return false
-        val decoder = Charsets.UTF_8.newDecoder()
-        // (a multi-byte character cut at the end of the sample is fine)
-        return runCatching { decoder.decode(java.nio.ByteBuffer.wrap(b, 0, (b.size - 4).coerceAtLeast(0))) }.isSuccess
-    }
+    fun looksLikeText(f: File): Boolean = TextFiles.looksLikeUtf8(f)
 
     /** An app: what Android itself reads from it. */
     private fun apk(context: Context, f: File): String {
@@ -199,7 +257,7 @@ object FileImport {
             if (entries.size > 60) sb.append("\n  … and ${entries.size - 60} more")
             if (textInside) {
                 var budget = MAX_TEXT / 2
-                for (e in entries.filter { it.size in 1..200_000 && TEXT_EXT.any { x -> it.name.lowercase(Locale.ROOT).endsWith(x) } }.take(40)) {
+                for (e in entries.filter { it.size in 1..200_000 && TextFiles.TEXT_EXT.any { x -> it.name.lowercase(Locale.ROOT).endsWith(x) } }.take(40)) {
                     if (budget <= 0) break
                     val t = z.getInputStream(e).use { it.readBytes() }.toString(Charsets.UTF_8).take(budget)
                     sb.append("\n\n--- ").append(e.name).append(" ---\n").append(t)
@@ -210,9 +268,6 @@ object FileImport {
         }
     }.getOrElse { "An archive that could not be opened (${it.message})." }
 
-    private val TEXT_EXT = listOf(".txt", ".md", ".json", ".xml", ".html", ".htm", ".css", ".js", ".ts", ".kt", ".java", ".py",
-        ".c", ".h", ".cpp", ".hpp", ".cs", ".go", ".rs", ".rb", ".php", ".lua", ".sh", ".gradle", ".kts", ".yml", ".yaml", ".toml",
-        ".ini", ".cfg", ".csv", ".sql", ".swift", ".gd", ".properties", ".log")
 
     /** The words of a Word, Excel, PowerPoint, OpenDocument or EPUB file (they are ZIPs of XML). */
     private fun office(f: File): String = runCatching {

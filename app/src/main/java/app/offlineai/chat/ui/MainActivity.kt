@@ -18,6 +18,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -74,7 +75,10 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
     /** A first model downloading from the empty screen: it loads the moment it is on the phone. */
     private var firstPending: String? = null
     private lateinit var starters: LinearLayout
-    private lateinit var talk: TextView
+    private lateinit var talk: View
+    private lateinit var emptyTitle: TextView
+    /** The chat the starter cards were picked for: a new chat gets a new few. */
+    private var startersFor: String? = null
     private lateinit var voiceBar: LinearLayout
     private lateinit var voiceState: TextView
     private lateinit var attach: ImageButton
@@ -272,10 +276,11 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
             setPadding(dp(32), dp(16), dp(32), dp(48))
         }
         empty.addView(Moon(this), lp(dp(56), dp(56)).apply { gravity = Gravity.CENTER_HORIZONTAL })
-        empty.addView(text("Nyx", 28f, bold = true).apply {
+        emptyTitle = text("Nyx", 28f, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(16), 0, dp(8))
-        }, lp(MATCH, WRAP))
+        }
+        empty.addView(emptyTitle, lp(MATCH, WRAP))
         emptyText = text("", 15f, Palette.text2).apply { gravity = Gravity.CENTER }
         empty.addView(emptyText, lp(MATCH, WRAP))
         emptyAction = { startActivity(Intent(this, ModelsActivity::class.java)) }
@@ -289,43 +294,28 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
             gravity = Gravity.CENTER_HORIZONTAL
         }
         empty.addView(emptyExtras, lp(MATCH, WRAP))
-        // a few things to try, put in the composer (not sent) so they can be changed first
+        // a few things to try, as cards two by two; a tap puts the words in the message box (not sent) to change first
         starters = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        emptyExtras.addView(starters, lp(MATCH, WRAP).apply { topMargin = dp(24) })
+        fillStarters()
+        // the other ways to start, as round buttons side by side
+        val quick = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_HORIZONTAL
-            visibility = View.GONE
         }
-        for (s in STARTERS) {
-            starters.addView(pill(s) {
-                input.setText(s)
-                input.setSelection(s.length)
-                input.requestFocus()
-            }, lp(WRAP, WRAP).apply { topMargin = dp(8); gravity = Gravity.CENTER_HORIZONTAL })
-        }
-        emptyExtras.addView(starters, lp(MATCH, WRAP).apply { topMargin = dp(12) })
-        talk = pill("Talk instead of typing") { startTalk() }.apply {
-            visibility = View.GONE
-            // the same icon-and-words shape as the buttons under it
-            setCompoundDrawablesRelativeWithIntrinsicBounds(
-                ContextCompat.getDrawable(this@MainActivity, R.drawable.ic_mic)?.mutate()?.apply { setTint(Palette.accent) }, null, null, null)
-            compoundDrawablePadding = dp(8)
-        }
-        emptyExtras.addView(talk, lp(WRAP, WRAP).apply { topMargin = dp(16); gravity = Gravity.CENTER_HORIZONTAL })
-        emptyExtras.addView(pill("Chat with a character") { CharactersSheet.show(this, app) { input.setText("") } }.apply {
-            setCompoundDrawablesRelativeWithIntrinsicBounds(
-                ContextCompat.getDrawable(this@MainActivity, R.drawable.ic_person)?.mutate()?.apply { setTint(Palette.accent) }, null, null, null)
-            compoundDrawablePadding = dp(8)
-        }, lp(WRAP, WRAP).apply { topMargin = dp(10); gravity = Gravity.CENTER_HORIZONTAL })
-        emptyExtras.addView(pill("Make a picture") { openPictures() }.apply {
-            setCompoundDrawablesRelativeWithIntrinsicBounds(
-                ContextCompat.getDrawable(this@MainActivity, R.drawable.ic_image)?.mutate()?.apply { setTint(Palette.accent) }, null, null, null)
-            compoundDrawablePadding = dp(8)
-        }, lp(WRAP, WRAP).apply { topMargin = dp(10); gravity = Gravity.CENTER_HORIZONTAL })
-        emptyExtras.addView(pill("Translate, humanize, fix text") { startActivity(Intent(this, ToolsActivity::class.java)) }.apply {
-            setCompoundDrawablesRelativeWithIntrinsicBounds(
-                ContextCompat.getDrawable(this@MainActivity, R.drawable.ic_translate)?.mutate()?.apply { setTint(Palette.accent) }, null, null, null)
-            compoundDrawablePadding = dp(8)
-        }, lp(WRAP, WRAP).apply { topMargin = dp(10); gravity = Gravity.CENTER_HORIZONTAL })
+        talk = quickAction(R.drawable.ic_mic, "Talk", "Talk instead of typing") { startTalk() }.apply { visibility = View.GONE }
+        quick.addView(talk, lp(0, WRAP, 1f))
+        quick.addView(quickAction(R.drawable.ic_person, "Character", "Chat with a character") {
+            CharactersSheet.show(this, app) { input.setText("") }
+        }, lp(0, WRAP, 1f))
+        quick.addView(quickAction(R.drawable.ic_image, "Picture", "Make a picture") { openPictures() }, lp(0, WRAP, 1f))
+        quick.addView(quickAction(R.drawable.ic_translate, "Tools", "Translate, humanize, fix text") {
+            startActivity(Intent(this, ToolsActivity::class.java))
+        }, lp(0, WRAP, 1f))
+        emptyExtras.addView(quick, lp(MATCH, WRAP).apply { topMargin = dp(20) })
         emptyExtras.addView(text("About & credits", 13f, Palette.text3).apply {
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -696,9 +686,10 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
                     when (kind) {
                         "image" -> MediaImport.image(ctx, uri, dir, detail.maxSide, closeUps = detail == PictureDetail.FINEST)
                         "video" -> MediaImport.video(ctx, uri, dir, frames, detail.maxSide)
-                        // a PDF's pages as pictures (Android reads no PDF text); anything else as its readable text
+                        // a PDF as its words where Android reads them (15 and up), else (a scan, older Android) its pages as
+                        // pictures; anything else as its readable text
                         "file" -> if (FileImport.isPdf(MediaImport.displayName(ctx, uri), ctx.contentResolver.getType(uri))) {
-                            FileImport.pdf(ctx, uri, dir, maxOf(detail.maxSide, 1024))
+                            runCatching { FileImport.pdfText(ctx, uri, dir) }.getOrNull() ?: FileImport.pdf(ctx, uri, dir, maxOf(detail.maxSide, 1024))
                         } else {
                             FileImport.file(ctx, uri, dir)
                         }
@@ -1197,7 +1188,11 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         empty.visibility = if (noMessages) View.VISIBLE else View.GONE
         emptyScroll.visibility = empty.visibility
         val loaded = app.engine.loaded
-        starters.visibility = if (loaded != null && app.nativeError == null && !app.engine.isLoading) View.VISIBLE else View.GONE
+        val ready = loaded != null && app.nativeError == null && !app.engine.isLoading
+        if (ready && noMessages) fillStarters()
+        starters.visibility = if (ready) View.VISIBLE else View.GONE
+        val title = if (ready && app.chat.conversation.characterName.isBlank()) greeting() else "Nyx"
+        if (emptyTitle.text.toString() != title) emptyTitle.text = title
         talk.visibility = if (starters.visibility == View.VISIBLE && canDictate && !voice.on) View.VISIBLE else View.GONE
         when {
             app.nativeError != null -> {
@@ -1445,6 +1440,81 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         if (!app.chat.generating && adapter.itemCount > 0) adapter.notifyItemChanged(adapter.itemCount - 1)
     }
 
+    /** One of the empty screen's round buttons: an icon in a circle, its name under it. */
+    private fun quickAction(icon: Int, label: String, description: String, onClick: () -> Unit): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(4), 0, dp(4))
+            background = ripple(null, dp(16).toFloat())
+            contentDescription = description
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+            addView(ImageView(this@MainActivity).apply {
+                setImageDrawable(ContextCompat.getDrawable(this@MainActivity, icon)?.mutate()?.apply { setTint(Palette.accent) })
+                scaleType = ImageView.ScaleType.CENTER
+                background = rounded(Palette.surface1, dp(26).toFloat())
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, lp(dp(52), dp(52)))
+            addView(text(label, 12f, Palette.text2).apply {
+                gravity = Gravity.CENTER
+                maxLines = 1
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, lp(MATCH, WRAP).apply { topMargin = dp(6) })
+            pressable(0.94f)
+        }
+
+    /** Four starter cards for this chat, two by two, picked from [STARTERS] the same way each time the chat is shown. */
+    private fun fillStarters() {
+        val id = app.chat.conversation.id
+        if (startersFor == id && starters.childCount > 0) return
+        startersFor = id
+        starters.removeAllViews()
+        val picked = STARTERS.shuffled(java.util.Random(id.hashCode().toLong())).take(4)
+        for (row in picked.chunked(2)) {
+            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for ((k, st) in row.withIndex()) {
+                line.addView(starterCard(st), lp(0, MATCH, 1f).apply { if (k > 0) marginStart = dp(10) })
+            }
+            starters.addView(line, lp(MATCH, WRAP).apply { if (starters.childCount > 0) topMargin = dp(10) })
+        }
+    }
+
+    private fun starterCard(st: Starter): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14), dp(12), dp(14), dp(14))
+        val r = dp(16).toFloat()
+        background = ripple(rounded(Palette.surface1, r), r)
+        contentDescription = st.prompt
+        isClickable = true
+        isFocusable = true
+        addView(ImageView(this@MainActivity).apply {
+            setImageDrawable(ContextCompat.getDrawable(this@MainActivity, st.icon)?.mutate()?.apply { setTint(Palette.accent) })
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, lp(dp(20), dp(20)))
+        addView(text(st.title, 15f, bold = true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END },
+            lp(MATCH, WRAP).apply { topMargin = dp(10) })
+        addView(text(st.detail, 13f, Palette.text2).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END },
+            lp(MATCH, WRAP).apply { topMargin = dp(2) })
+        setOnClickListener {
+            input.setText(st.prompt)
+            input.setSelection(st.prompt.length)
+            input.requestFocus()
+        }
+        pressable(0.96f)
+    }
+
+    /** The empty screen's title once a model is ready: a greeting for the time of day. */
+    private fun greeting(): String = when (java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)) {
+        in 5..11 -> "Good morning"
+        in 12..17 -> "Good afternoon"
+        in 18..22 -> "Good evening"
+        else -> "Up late?"
+    }
+
+    private class Starter(val icon: Int, val title: String, val detail: String, val prompt: String)
+
     companion object {
 
         /** The app's shortcuts (res/xml/shortcuts.xml). */
@@ -1452,10 +1522,21 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         const val ACTION_NEW_CHAT = "app.offlineai.chat.action.NEW_CHAT"
 
         private val STARTERS = listOf(
-            "Explain how a rainbow forms, simply",
-            "Write a short poem about city lights at night",
-            "Plan a 3-day trip to Lisbon on a budget",
-            "Write a Python function that removes duplicates from a list",
+            Starter(R.drawable.ic_think, "Explain", "how a rainbow forms, simply", "Explain how a rainbow forms, simply"),
+            Starter(R.drawable.ic_sparkle, "Write a poem", "about city lights at night", "Write a short poem about city lights at night"),
+            Starter(R.drawable.ic_globe, "Plan a trip", "3 days in Lisbon on a budget", "Plan a 3-day trip to Lisbon on a budget"),
+            Starter(R.drawable.ic_chip, "Write code", "a Python function that removes duplicates",
+                "Write a Python function that removes duplicates from a list"),
+            Starter(R.drawable.ic_think, "Compare", "electric and petrol cars, briefly", "Compare electric and petrol cars in a short table"),
+            Starter(R.drawable.ic_sparkle, "Name ideas", "for a cozy coffee shop", "Give me 10 name ideas for a cozy coffee shop"),
+            Starter(R.drawable.ic_people, "Practice", "a job interview with me",
+                "Act as an interviewer and practice a job interview with me. Ask one question at a time."),
+            Starter(R.drawable.ic_translate, "Say it better", "make a message sound friendlier", "Make this message sound friendlier: "),
+            Starter(R.drawable.ic_globe, "Plan meals", "a week of easy, cheap dinners", "Plan a week of easy, cheap dinners with a shopping list"),
+            Starter(R.drawable.ic_sparkle, "Tell a story", "about a robot learning to paint", "Tell me a short story about a robot learning to paint"),
+            Starter(R.drawable.ic_think, "Quiz me", "on world capitals", "Quiz me on world capitals, one question at a time"),
+            Starter(R.drawable.ic_chip, "Game idea", "a small game to build in a weekend",
+                "Give me 3 ideas for a small mobile game I could build in a weekend"),
         )
     }
 }

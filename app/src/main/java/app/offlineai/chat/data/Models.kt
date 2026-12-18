@@ -1375,7 +1375,7 @@ class ModelStore(private val context: Context) {
             url = url.replace("/blob/", "/resolve/")
             val path = Uri.parse(url).path ?: return null  // already decoded
             val name = safeFileName(path.substringAfterLast('/'))
-            if (!name.endsWith(".gguf", ignoreCase = true)) return null
+            if (!name.endsWith(".gguf", ignoreCase = true) && !name.endsWith(".litertlm", ignoreCase = true)) return null
             return url to name
         }
 

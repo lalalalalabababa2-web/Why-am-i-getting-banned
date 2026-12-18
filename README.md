@@ -59,6 +59,13 @@ browser when Android asks. New builds install over old ones and keep models and 
   x4plus (a 67 MB helper downloaded once, 128 px tiles, under 0.5 GB of memory; 512 px took 9.7
   minutes on four ARM cores in CI, so the app shows its progress and time left), or used as the
   photo for the next one.
+- **Start screen, Hugging Face pages, more files**: a new chat greets you for the time of day, with
+  four starter cards (picked per chat from twelve) and round Talk, Character, Picture and Tools
+  buttons. Models, *Download from Hugging Face or a link*, takes a model's page and lists the files
+  this phone can run (`data/HfRepo.kt`: GGUF and LiteRT-LM; NPU-only and browser builds and split
+  GGUFs left out), ticks the biggest that fits in memory and brings its mmproj along. Attached PDFs
+  are read as text on Android 15+ (`PdfRenderer.Page.getTextContents`), and `data/TextFiles.kt`
+  reads UTF-16 and Windows-1252 text, RTF, notebooks and tar archives; `.gz` files are unpacked first.
 - **Help with the words, full screen, pins**: the ✦ button in the Pictures box has the chat model
   turn a few words into a full description (`data/PromptHelp.kt`: one system prompt for pictures,
   one for video, the answer cleaned of thinking, "Here is a prompt:" lines, quotes and lists; ✦

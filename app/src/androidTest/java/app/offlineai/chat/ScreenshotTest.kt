@@ -11,6 +11,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.offlineai.chat.data.ChatMessage
 import app.offlineai.chat.data.Conversation
+import app.offlineai.chat.data.HfRepo
 import app.offlineai.chat.data.MyPictures
 import app.offlineai.chat.data.ThemeMode
 import app.offlineai.chat.ui.AboutActivity
@@ -245,6 +246,20 @@ class ScreenshotTest {
                 shot("12-models-2")
                 swipeUp()
                 shot("13-models-3")
+            }
+            // a Hugging Face page's files, as the picker lists them (a made-up listing, nothing downloaded)
+            ActivityScenario.launch(ModelsActivity::class.java).use { sc ->
+                val listing = HfRepo.parse("""[
+                    {"type":"file","path":"Qwen3-1.7B-Q4_K_M.gguf","size":1100000000},
+                    {"type":"file","path":"Qwen3-1.7B-Q8_0.gguf","size":1830000000},
+                    {"type":"file","path":"Qwen3-1.7B-F16.gguf","size":3450000000},
+                    {"type":"file","path":"mmproj-Qwen3-1.7B-F16.gguf","size":800000000},
+                    {"type":"file","path":"BF16/Qwen3-1.7B-BF16-00001-of-00002.gguf","size":2000000000},
+                    {"type":"file","path":"README.md","size":4000}]""")
+                sc.onActivity { a -> a.showRepo("unsloth/Qwen3-1.7B-GGUF", listing) }
+                settle(1200)
+                shot("13b-hf-picker")
+                back()
             }
             ActivityScenario.launch(SettingsActivity::class.java).use {
                 shot("14-settings")

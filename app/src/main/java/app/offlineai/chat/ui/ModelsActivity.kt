@@ -22,6 +22,7 @@ import app.offlineai.chat.data.Catalog
 import app.offlineai.chat.data.CatalogModel
 import app.offlineai.chat.data.DownloadState
 import app.offlineai.chat.data.ExtraFile
+import app.offlineai.chat.data.HfRepo
 import app.offlineai.chat.data.LocalModel
 import app.offlineai.chat.data.ModelStore
 import app.offlineai.chat.data.PictureCatalog
@@ -270,13 +271,13 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), 0, dp(20), 0)
         }
-        add.addView(pill("Import a .gguf file (or an MNN .zip) from this phone") { pickFile.launch(arrayOf("*/*")) }, lp(MATCH, WRAP))
+        add.addView(pill("Import a model file from this phone") { pickFile.launch(arrayOf("*/*")) }, lp(MATCH, WRAP))
         add.addView(pill("Import an MNN model folder") { pickFolder.launch(null) }, lp(MATCH, WRAP).apply { topMargin = dp(10) })
-        add.addView(pill("Download from a link") { askLink() }, lp(MATCH, WRAP).apply { topMargin = dp(10) })
+        add.addView(pill("Download from Hugging Face or a link") { askLink() }, lp(MATCH, WRAP).apply { topMargin = dp(10) })
         add.addView(text(
-            "Any GGUF model works if it fits in memory. Q4_K_M files of 4B models or smaller run well on an 8 GB phone. " +
+            "Any GGUF or LiteRT-LM (.litertlm) model works if it fits in memory. Q4_K_M files of 4B models or smaller run well on an 8 GB phone. " +
                 "An MNN model is a folder (config.json, llm.mnn, llm.mnn.weight and the tokenizer): pick the folder, or its zip. " +
-                "Links to Hugging Face file pages are turned into download links automatically.",
+                "Paste a Hugging Face model page to pick one of its files; its picture support comes with it.",
             12f, Palette.text3,
         ).apply { setPadding(0, dp(12), 0, 0) }, lp(MATCH, WRAP))
         content.addView(add, lp(MATCH, WRAP))
@@ -708,7 +709,7 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
     private fun askLink() {
         if (offlineBlocked()) return
         val field = EditText(this).apply {
-            hint = "https://huggingface.co/…/model-Q4_K_M.gguf"
+            hint = "huggingface.co/owner/model, or a .gguf link"
             setTextColor(Palette.text)
             setHintTextColor(Palette.text3)
             isSingleLine = true
@@ -719,29 +720,133 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
         }
         AlertDialog.Builder(this)
             .setTitle("Download from a link")
-            .setMessage("Paste a link to a .gguf file.")
+            .setMessage("Paste a Hugging Face model page to pick one of its files, or a link to a .gguf or .litertlm file.")
             .setView(box)
-            .setPositiveButton("Download") { _, _ ->
-                val parsed = ModelStore.parseLink(field.text.toString())
-                if (parsed == null) {
-                    AlertDialog.Builder(this)
-                        .setTitle("That link won't work")
-                        .setMessage("It has to start with https:// and end in the name of a .gguf file.")
-                        .setPositiveButton("OK", null)
-                        .show()
-                } else {
-                    val (url, name) = parsed
-                    if (app.models.find(name) != null) {
-                        Toast.makeText(this, "$name is already on this phone.", Toast.LENGTH_LONG).show()
-                    } else {
-                        val error = app.models.download(url, name, name)
-                        Toast.makeText(this, error ?: "Downloading $name.", Toast.LENGTH_LONG).show()
-                        build()
+            .setPositiveButton("Next") { _, _ -> openLink(field.text.toString()) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** A pasted link: a model file starts downloading; a Hugging Face model page shows its files to pick from. */
+    internal fun openLink(raw: String) {
+        val parsed = ModelStore.parseLink(raw)
+        if (parsed != null) {
+            val (url, name) = parsed
+            if (app.models.find(name) != null) {
+                Toast.makeText(this, "$name is already on this phone.", Toast.LENGTH_LONG).show()
+            } else {
+                val error = app.models.download(url, name, name)
+                Toast.makeText(this, error ?: "Downloading $name.", Toast.LENGTH_LONG).show()
+                build()
+            }
+            return
+        }
+        val repo = HfRepo.repoOf(raw)
+        if (repo == null) {
+            AlertDialog.Builder(this)
+                .setTitle("That link won't work")
+                .setMessage("Paste a Hugging Face model page (huggingface.co/owner/model) or a link that ends in a .gguf or .litertlm file.")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        browseRepo(repo)
+    }
+
+    /** Reads [repo]'s file list (only that is asked of Hugging Face) and offers the files this phone can run. */
+    private fun browseRepo(repo: String) {
+        val wait = Sheet(this, repo, "Reading the model's files…")
+        wait.view(ProgressBar(this).apply { isIndeterminate = true }.also { it.setPadding(0, dp(8), 0, dp(24)) })
+        wait.show()
+        Thread {
+            val result = runCatching {
+                val c = java.net.URL(HfRepo.listingUrl(repo)).openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 15_000
+                c.readTimeout = 20_000
+                c.setRequestProperty("User-Agent", "OfflineAI/0.1 (Android)")
+                c.setRequestProperty("Accept", "application/json")
+                try {
+                    when (val code = c.responseCode) {
+                        200 -> HfRepo.parse(c.inputStream.bufferedReader().use { it.readText() })
+                        401, 403 -> throw IllegalStateException("That model needs a sign-in on Hugging Face, so its files can't be listed here.")
+                        404 -> throw IllegalStateException("There is no model at huggingface.co/$repo. Check the link.")
+                        else -> throw IllegalStateException("Hugging Face answered with an error ($code). Try again in a moment.")
+                    }
+                } finally {
+                    c.disconnect()
+                }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                // closed by hand while it read: that was a cancel
+                if (!wait.isShowing) return@runOnUiThread
+                wait.dismiss {
+                    if (isFinishing || isDestroyed) return@dismiss
+                    result.onSuccess { showRepo(repo, it) }.onFailure { e ->
+                        val msg = if (e is IllegalStateException) e.message else "Hugging Face could not be reached. Check the internet connection and try again."
+                        AlertDialog.Builder(this).setTitle("Could not read the model").setMessage(msg).setPositiveButton("OK", null).show()
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }.start()
+    }
+
+    internal fun showRepo(repo: String, l: HfRepo.Listing) {
+        val skipped = buildList {
+            if (l.split > 0) add("${l.split} split into parts (not supported yet)")
+            if (l.otherChips > 0) add("${l.otherChips} made for another chip or a browser")
+        }.joinToString("; ")
+        if (l.models.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Nothing to run here")
+                .setMessage("huggingface.co/$repo has no .gguf or .litertlm file this app can run" +
+                    (if (skipped.isEmpty()) "." else " ($skipped).") + " Look for a page whose name ends in GGUF.")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        val best = HfRepo.suggested(l.models, app.totalRam)
+        val pictures = l.pictures
+        val sub = buildString {
+            append("Smaller files are faster and need less memory.")
+            if (pictures != null) append(" Picture support (${ModelStore.formatBytes(pictures.size)}) comes with any .gguf you pick.")
+        }
+        val sheet = Sheet(this, repo.substringAfter('/'), sub)
+        for (f in l.models) {
+            val have = app.models.find(f.name) != null
+            val detail = buildList {
+                add(ModelStore.formatBytes(f.size))
+                if (f.litert) add("LiteRT-LM")
+                if (f === best) add("a good fit for this phone")
+                if (have) add("on this phone")
+            }.joinToString(" · ")
+            sheet.item(f.name, if (have) R.drawable.ic_chip else R.drawable.ic_download, detail, checked = f === best && !have, enabled = !have) {
+                fetchFromRepo(repo, f, pictures.takeIf { !f.litert })
+            }
+        }
+        if (skipped.isNotEmpty()) sheet.view(text("Left out: $skipped.", 12f, Palette.text3).apply { setPadding(0, dp(8), 0, dp(8)) })
+        sheet.show()
+    }
+
+    private fun fetchFromRepo(repo: String, f: HfRepo.Entry, pictures: HfRepo.Entry?) {
+        if (offlineBlocked()) return
+        val free = app.models.freeBytes()
+        val need = f.size + (pictures?.size ?: 0L)
+        if (free in 0 until need + 200_000_000L) {
+            AlertDialog.Builder(this)
+                .setTitle("Not enough space")
+                .setMessage("${f.name} needs ${ModelStore.formatBytes(need)} and ${ModelStore.formatBytes(free)} is free.")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        val error = app.models.download(HfRepo.fileUrl(repo, f.path), f.name, f.name)
+        if (error == null && pictures != null) {
+            File(app.models.dir, "extras/${f.name}").mkdirs()
+            app.models.download(HfRepo.fileUrl(repo, pictures.path), app.models.companionKey(f.name, "mmproj"), "Picture support for ${f.name}")
+        }
+        Toast.makeText(this, error ?: ("Downloading ${f.name}" + (if (pictures != null) " with its picture support." else ".")), Toast.LENGTH_LONG).show()
+        build()
     }
 
     /** Runs one import ([run] gets the progress and done callbacks), showing its progress and how it ended. */
