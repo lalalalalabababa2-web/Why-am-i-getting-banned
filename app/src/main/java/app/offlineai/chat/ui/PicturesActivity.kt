@@ -146,7 +146,16 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         grid.adapter = adapter
         column.addView(grid, lp(MATCH, 0, 1f))
         root.addView(column, FrameLayout.LayoutParams(MATCH, MATCH))
-        root.addView(buildComposer(), FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
+        val composer = buildComposer()
+        root.addView(composer, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
+        // the last pictures scroll clear of the composer however tall it is (two rows of chips
+        // with a big font, the keyboard's inset): a fixed 180 dp hid the end of the list there
+        composer.addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (bottom - top != oldBottom - oldTop) {
+                val want = v.height + dp(12)
+                if (grid.paddingBottom != want) grid.setPadding(grid.paddingLeft, grid.paddingTop, grid.paddingRight, want)
+            }
+        }
         setContentView(root)
         edgeToEdge(root)
 
@@ -1079,7 +1088,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
                 app.settings.pictureAvoid) { app.settings.pictureAvoid = it }
         }
         sheet.item("Skip similar steps", R.drawable.ic_refresh,
-            (if (app.settings.pictureSkipSteps) "On" else "Off") + " · with 10 steps or more, about a third faster; a little less fine detail",
+            (if (app.settings.pictureSkipSteps) "On" else "Off") + " · with 10 steps or more, faster; a little less fine detail",
             checked = app.settings.pictureSkipSteps) {
             app.settings.pictureSkipSteps = !app.settings.pictureSkipSteps
             options()
@@ -1447,7 +1456,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             if (maxOf(p.width, p.height) <= 1024) {
                 val have = File(app.models.dir, PictureCatalog.UPSCALER_KEY).isFile
                 sheet.item("Make it 4 times bigger", R.drawable.ic_add,
-                    "${p.width * 4} × ${p.height * 4}, sharper; " + if (have) "about a minute" else
+                    "${p.width * 4} × ${p.height * 4}, sharper; " + if (have) "takes a few minutes" else
                         "downloads a ${ModelStore.formatBytes(PictureCatalog.UPSCALER_BYTES)} helper once (Real-ESRGAN)") { upscale(p) }
             }
         }

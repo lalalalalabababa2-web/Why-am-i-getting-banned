@@ -19,6 +19,11 @@ object WhatsNew {
         "Start from a photo" to "The Photo chip: pick a photo and describe the new picture. With FLUX.2 klein, say what to " +
             "change (\"make it night\", \"add a hat\").",
         "More at once" to "The More chip: up to four pictures at a time, guidance, and words to keep out.",
+        "Faster pictures" to "More, Skip similar steps (on by default): steps that would change little are skipped, " +
+            "so pictures with 10 or more steps come out sooner. Turn it off for the sharpest detail.",
+        "Make it 4 times bigger" to "Open a picture, Make it 4 times bigger: Real-ESRGAN, a 67 MB download the first time, " +
+            "here on the phone.",
+        "Start a new one from this" to "Open a picture and use it as the photo for the next one.",
         "Smoother scrolling" to "Pictures in the grid are now loaded in the background.",
         "Choose the engine" to "Settings, Inference engine: llama.cpp, bitnet.cpp (Microsoft's engine for 1.58-bit " +
             "models: BitNet 2B, Falcon-E 1B and 3B), LiteRT-LM (Google's phone engine: Gemma 4, Qwen3.5, LFM) or MNN " +

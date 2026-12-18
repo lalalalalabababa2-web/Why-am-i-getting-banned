@@ -40,6 +40,21 @@ browser when Android asks. New builds install over old ones and keep models and 
   step in a notification and the finished picture in another. Steps from 1 to 30 per model,
   styles, shapes, share, save to photos, make again with the same or a new seed. No content
   filter, with one line held: nothing sexual with children.
+- **Your own picture and video models**: the model chip, *Add your own model*: paste a link
+  (Hugging Face or Civitai pages are turned into the file's direct link) or pick a `.safetensors` /
+  `.gguf` file. The app reads the file's tensor names to tell Stable Diffusion 1.5, 2.x, SDXL
+  (Pony, Illustrious and other fine-tunes), FLUX.2 klein 4B, Z-Image and Wan2.1 1.3B apart, fills
+  in the settings that kind needs (steps, guidance, sampler, size, CLIP skip), downloads the helper
+  files it lacks (text encoder, decoder) and, when a big model would not fit, loads it at a smaller
+  weight type. Files it cannot run (a UNet alone, FLUX.1, a checkpoint with no weights) are named
+  with the reason before anything is downloaded. Each model has its own settings sheet. **LoRAs**
+  are added the same way, switched on per model kind, each with its own strength.
+- **Start from a photo, more at once, faster**: the Photo chip starts from a photo (a little, some
+  or a lot of change; FLUX.2 klein takes it as a reference and an instruction). The More chip makes
+  up to four at a time with different seeds, sets guidance and words to keep out, and *Skip similar
+  steps* (on by default) uses stable-diffusion.cpp's spectrum cache to skip steps that would change
+  little, for 10 steps or more. An open picture can be made 4 times bigger with Real-ESRGAN x4plus
+  (a 67 MB helper downloaded once), or used as the photo for the next one.
 - **Phones together**: a model too big for one phone runs across two (or more) phones on the same
   Wi-Fi, or with one phone on the other's hotspot. On the second phone: Settings, Phones together,
   *Let another phone use this one*; it shows a 6-digit code. On this phone the other one shows up
@@ -583,5 +598,8 @@ git submodule update --init
   what was written is kept and marked as cut short.
 - Making pictures has run on desktop and ARM CPUs (tools/image-test, the "images" CI run), not
   yet inside the app on a phone: memory use next to a loaded chat model is untested.
+- Your own models: telling the kind of file apart, an own model making a picture and a picture
+  from a photo run in CI with SDXS; real downloads from Hugging Face or Civitai, LoRAs, Skip similar
+  steps and Make it 4 times bigger have not run on a phone yet, and their times there are unknown.
 - Dictation and talking have only run where the emulator has no on-device speech recognizer, so
   the listening itself is untested; the order of a spoken conversation is tested on its own.
