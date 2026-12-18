@@ -23,6 +23,7 @@ def emit(kind, title, text):
 
 
 failures, passed = [], 0
+by_class, skipped = {}, []
 for path in glob.glob("app/build/outputs/androidTest-results/connected/**/*.xml", recursive=True):
     try:
         root = ET.parse(path).getroot()
@@ -30,7 +31,11 @@ for path in glob.glob("app/build/outputs/androidTest-results/connected/**/*.xml"
         continue
     for case in root.iter("testcase"):
         bad = case.find("failure") if case.find("failure") is not None else case.find("error")
-        if bad is None:
+        cls = (case.get("classname") or "?").rsplit(".", 1)[-1]
+        by_class[cls] = by_class.get(cls, 0) + 1
+        if case.find("skipped") is not None:
+            skipped.append(f"{cls}.{case.get('name')}")
+        elif bad is None:
             passed += 1
         else:
             failures.append(f"{case.get('classname')}.{case.get('name')}\n{(bad.text or bad.get('message') or '')[:3000]}")
@@ -44,7 +49,10 @@ ours = [l for l in log.splitlines() if "OfflineAI-Test" in l]
 crash = [l for l in log.splitlines()
          if re.search(r"FATAL EXCEPTION|E AndroidRuntime|F libc|F DEBUG|UnsatisfiedLink|SIGSEGV|SIGABRT|GGML_ASSERT|ANR in app\.offlineai", l)]
 
-print(f"passed: {passed}, failed: {len(failures)}")
+print(f"passed: {passed}, failed: {len(failures)}, skipped: {len(skipped)}")
+print("by class: " + ", ".join(f"{k} {v}" for k, v in sorted(by_class.items())))
+if skipped:
+    print("skipped: " + ", ".join(skipped))
 print(f"::notice title=on-device tests::passed {passed}, failed {len(failures)}")
 if ours:
     emit("notice", "app log", "\n".join(ours[-150:]))
