@@ -11,6 +11,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.offlineai.chat.data.ChatMessage
 import app.offlineai.chat.data.Conversation
+import app.offlineai.chat.data.MyPictures
 import app.offlineai.chat.data.ThemeMode
 import app.offlineai.chat.ui.AboutActivity
 import app.offlineai.chat.ui.ChatsActivity
@@ -260,10 +261,10 @@ class ScreenshotTest {
             }
             // one of the user's own models (its file not here yet) and a LoRA, as the menus list them
             onMain {
-                app.offlineai.chat.data.MyPictures.put(app.offlineai.chat.data.MyPictures.Mine(
+                MyPictures.put(MyPictures.Mine(
                     "my-shot", "Juggernaut XL Lightning", "pictures/custom/juggernaut.safetensors", null,
-                    kind = app.offlineai.chat.data.MyPictures.Kind.SDXL, sizeBytes = 6_938_040_682L))
-                app.offlineai.chat.data.MyPictures.putLora(app.offlineai.chat.data.MyPictures.Lora(
+                    kind = MyPictures.Kind.SDXL, sizeBytes = 6_938_040_682L))
+                MyPictures.putLora(MyPictures.Lora(
                     "lora-shot", "Ghibli style", "pictures/loras/ghibli.safetensors", null, weight = 0.8f, on = true, sizeBytes = 228_000_000L))
             }
             ActivityScenario.launch(PicturesActivity::class.java).use { sc ->
@@ -282,8 +283,8 @@ class ScreenshotTest {
                 }
             }
             onMain {
-                app.offlineai.chat.data.MyPictures.remove("my-shot")
-                app.offlineai.chat.data.MyPictures.removeLora("lora-shot")
+                MyPictures.remove("my-shot")
+                MyPictures.removeLora("lora-shot")
             }
             ActivityScenario.launch(PongActivity::class.java).use {
                 shot("22-game")
