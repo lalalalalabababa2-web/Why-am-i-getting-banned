@@ -1,0 +1,6 @@
+datasets/
+runs/
+data.yaml
+*.mp4
+*_tracked.jpg
+__pycache__/
