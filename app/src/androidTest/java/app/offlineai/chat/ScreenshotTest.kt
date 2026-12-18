@@ -290,11 +290,11 @@ class ScreenshotTest {
                     shot("21e-words-help")
                     back()
                 }
-                sc.view { it.contentDescription?.toString() == shotPicture.prompt }?.let {
-                    tap(it)
-                    shot("21f-full-screen")
-                    back()
-                }
+                // (the grid shows once a picture model is chosen; here the picture opens as a tap on it would)
+                sc.onActivity { a -> a.viewFull(shotPicture) }
+                settle(1500)
+                shot("21f-full-screen")
+                back()
                 sc.view { it is TextView && it.text?.toString()?.endsWith("▾") == true }?.let {
                     tap(it)
                     shot("21b-picture-models")
