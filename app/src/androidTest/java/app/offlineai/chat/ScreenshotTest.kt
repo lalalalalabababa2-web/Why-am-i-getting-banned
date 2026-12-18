@@ -258,7 +258,33 @@ class ScreenshotTest {
                 swipeUp()
                 shot("20-about-2")
             }
-            ActivityScenario.launch(PicturesActivity::class.java).use { shot("21-pictures") }
+            // one of the user's own models (its file not here yet) and a LoRA, as the menus list them
+            onMain {
+                app.offlineai.chat.data.MyPictures.put(app.offlineai.chat.data.MyPictures.Mine(
+                    "my-shot", "Juggernaut XL Lightning", "pictures/custom/juggernaut.safetensors", null,
+                    kind = app.offlineai.chat.data.MyPictures.Kind.SDXL, sizeBytes = 6_938_040_682L))
+                app.offlineai.chat.data.MyPictures.putLora(app.offlineai.chat.data.MyPictures.Lora(
+                    "lora-shot", "Ghibli style", "pictures/loras/ghibli.safetensors", null, weight = 0.8f, on = true, sizeBytes = 228_000_000L))
+            }
+            ActivityScenario.launch(PicturesActivity::class.java).use { sc ->
+                shot("21-pictures")
+                sc.view { it is TextView && it.text?.toString()?.endsWith("▾") == true }?.let {
+                    tap(it)
+                    shot("21b-picture-models")
+                    swipeUp()
+                    shot("21c-picture-models-2")
+                    back()
+                }
+                sc.view { it is TextView && it.text?.toString()?.startsWith("More") == true }?.let {
+                    tap(it)
+                    shot("21d-picture-more")
+                    back()
+                }
+            }
+            onMain {
+                app.offlineai.chat.data.MyPictures.remove("my-shot")
+                app.offlineai.chat.data.MyPictures.removeLora("lora-shot")
+            }
             ActivityScenario.launch(PongActivity::class.java).use {
                 shot("22-game")
                 TestDevice.shell("input tap 540 1200")
