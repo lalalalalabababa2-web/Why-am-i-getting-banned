@@ -266,10 +266,10 @@ class Settings(context: Context) {
     fun pictureSteps(id: String, def: Int): Int = int("picture_steps_$id", def)
     fun setPictureSteps(id: String, n: Int) = put("picture_steps_$id", n)
 
-    /** A video's length in frames (Wan makes 4n + 1; 16 a second). */
-    var videoFrames: Int
-        get() = int("video_frames", 17)
-        set(v) = put("video_frames", v)
+    /** A made video's length in frames (Wan makes 4n + 1; 16 a second). */
+    var wanFrames: Int
+        get() = int("wan_frames", 17)
+        set(v) = put("wan_frames", v)
 
     /** 0 square, 1 portrait, 2 landscape. */
     var pictureShape: Int

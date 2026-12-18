@@ -297,7 +297,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         shapeChip.text = SHAPES[app.settings.pictureShape.coerceIn(0, 2)].first
         stepsChip.text = if (m == null) "Steps" else "Steps: ${stepsFor(m)}"
         lengthChip.visibility = if (m?.video == true) View.VISIBLE else View.GONE
-        lengthChip.text = "Length: ${lengthName(app.settings.videoFrames)}"
+        lengthChip.text = "Length: ${lengthName(app.settings.wanFrames)}"
         prompt.hint = if (m?.video == true) "Describe a video" else "Describe a picture"
     }
 
@@ -514,8 +514,8 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     private fun pickLength() {
         val sheet = Sheet(this, "Video length", "16 frames a second. Each second adds about as much time again.")
         for ((frames, detail) in listOf(17 to "Quickest", 33 to "About twice as long to make", 49 to "About three times as long")) {
-            sheet.item(lengthName(frames), detail = "$frames frames · $detail", checked = app.settings.videoFrames == frames) {
-                app.settings.videoFrames = frames
+            sheet.item(lengthName(frames), detail = "$frames frames · $detail", checked = app.settings.wanFrames == frames) {
+                app.settings.wanFrames = frames
                 refreshChips()
             }
         }
@@ -590,7 +590,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         val s = seed ?: Random.nextLong(1, Int.MAX_VALUE.toLong())
         lastSeed = s
         val queued = making
-        if (jobs.add(words, style.name, m, w, h, stepsFor(m), s, app.settings.videoFrames) == null) {
+        if (jobs.add(words, style.name, m, w, h, stepsFor(m), s, app.settings.wanFrames) == null) {
             toast("Not making that: nothing sexual with children.")
             return
         }
