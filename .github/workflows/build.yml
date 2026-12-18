@@ -674,6 +674,19 @@ jobs:
           ls -la shots 2>/dev/null | head -80 || echo "no pictures"
           python3 ci/device_report.py
 
+      # Each picture, small, written into the log as text: for looking at the screens from a
+      # machine that can read the log but not download the artifact.
+      - name: Pictures in the log
+        if: always()
+        run: |
+          [ -d shots ] || exit 0
+          find shots -name '*.png' | sort | while read -r f; do
+            if command -v convert > /dev/null; then convert "$f" -resize 480x -quality 72 /tmp/shot.jpg; else cp "$f" /tmp/shot.jpg; fi
+            echo "=====SHOT $f====="
+            base64 -w 120 /tmp/shot.jpg
+            echo "=====END====="
+          done
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
