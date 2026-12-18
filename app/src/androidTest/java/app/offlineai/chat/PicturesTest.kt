@@ -15,6 +15,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.offlineai.chat.data.Disguise
 import app.offlineai.chat.data.PictureCatalog
 import app.offlineai.chat.data.PictureLine
+import app.offlineai.chat.data.PromptHelp
+import app.offlineai.chat.data.Sampling
+import app.offlineai.chat.ui.ZoomImageView
 import app.offlineai.chat.engine.PictureEngine
 import app.offlineai.chat.ui.MainActivity
 import app.offlineai.chat.ui.PicturesActivity
@@ -211,6 +214,81 @@ class PicturesTest {
             var title = false
             sc.onActivity { a -> title = find(a.window.decorView) { it is TextView && it.text?.toString() == "Pictures" } != null }
             assertTrue(title)
+        }
+    }
+
+    /** What the chat model writes for a picture, cleaned into words the picture model reads. */
+    @Test
+    fun wordsForAPicture() {
+        assertEquals("a red fox in snow, golden light", PromptHelp.clean("<think>hmm</think>\nHere is an improved prompt:\n\n\"a red fox in snow, golden light\""))
+        assertEquals("a castle at night, moonlight", PromptHelp.clean("**Prompt:** a castle at night, moonlight"))
+        assertEquals("a lighthouse, dusk, warm windows", PromptHelp.clean("Sure! Here's a detailed prompt:\n- a lighthouse, dusk\n- warm windows"))
+        assertNull("only thinking: the user's words stay", PromptHelp.clean("<think>still thinking"))
+        assertNull(PromptHelp.clean("\"\""))
+        val long = PromptHelp.clean("a" + " word,".repeat(300))!!
+        assertTrue(long.length <= PromptHelp.MAX)
+        assertFalse(long.endsWith(","))
+        assertEquals("Title A red fox link in snow. The end.",
+            PromptHelp.fromText("## Title\nA **red** fox [link](http://x) in `snow`.\n```kotlin\nval a=1\n```\nThe end."))
+        repeat(20) {
+            val idea = PromptHelp.surprise(PromptHelp.ideas[0])
+            assertTrue(idea in PromptHelp.ideas && idea != PromptHelp.ideas[0])
+        }
+        val r = PromptHelp.request("a cat", video = false, sampling = Sampling(1.0f, 0.95f, 64, 0f))
+        assertEquals(false, r.getBoolean("thinking"))
+        assertEquals("a cat", r.getJSONArray("messages").getJSONObject(1).getString("content"))
+        assertEquals(0.8, r.getJSONObject("sampling").getDouble("temp"), 0.001)
+    }
+
+    /** A picture full screen: zooms in and out, swipes to the next one, closes. */
+    @Test
+    fun pictureFullScreen() {
+        val made = (0 until 2).map { i ->
+            val b = Bitmap.createBitmap(512, 384, Bitmap.Config.ARGB_8888)
+            b.eraseColor(if (i == 0) android.graphics.Color.rgb(200, 80, 40) else android.graphics.Color.rgb(40, 90, 200))
+            app.pictures.save(b, "viewer test $i", "None", "test", i.toLong(), 1000)
+                .also { Thread.sleep(5) }
+        }
+        try {
+            ActivityScenario.launch(PicturesActivity::class.java).use { sc ->
+                Thread.sleep(1200)
+                // newest first: the second one made is the first shown
+                sc.onActivity { a -> a.viewFull(made[1]) }
+                fun image(): ZoomImageView? {
+                    var v: ZoomImageView? = null
+                    sc.onActivity { a -> v = a.viewer?.shownImage()?.takeIf { it.drawable != null } }
+                    return v
+                }
+                val until = SystemClock.uptimeMillis() + 10_000
+                while (image() == null && SystemClock.uptimeMillis() < until) Thread.sleep(100)
+                val img = image()
+                assertNotNull("the picture is shown", img)
+                var position = -1
+                sc.onActivity { a -> position = a.viewer!!.position }
+                assertEquals(0, position)
+                inst.runOnMainSync { img!!.animateZoom(2.5f) }
+                Thread.sleep(700)
+                assertEquals(2.5f, img!!.zoom, 0.05f)
+                inst.runOnMainSync { img.animateZoom(1f) }
+                Thread.sleep(700)
+                assertEquals(1f, img.zoom, 0.01f)
+                // a swipe to the left: the next (older) picture
+                TestDevice.shell("input swipe 900 1100 120 1100 250")
+                val swiped = SystemClock.uptimeMillis() + 5_000
+                while (SystemClock.uptimeMillis() < swiped) {
+                    sc.onActivity { a -> position = a.viewer?.position ?: -1 }
+                    if (position == 1) break
+                    Thread.sleep(100)
+                }
+                assertEquals("swiped to the next picture", 1, position)
+                sc.onActivity { a -> a.viewer!!.dismiss() }
+                Thread.sleep(500)
+                var gone = false
+                sc.onActivity { a -> gone = a.viewer == null }
+                assertTrue("closed", gone)
+            }
+        } finally {
+            made.forEach { app.pictures.delete(it) }
         }
     }
 

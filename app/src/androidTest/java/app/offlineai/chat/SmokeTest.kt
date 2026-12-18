@@ -22,6 +22,7 @@ import app.offlineai.chat.ui.RenderOptions
 import app.offlineai.chat.ui.ModelsActivity
 import app.offlineai.chat.ui.SettingsActivity
 import app.offlineai.chat.ui.PhonesActivity
+import app.offlineai.chat.ui.PicturesActivity
 import app.offlineai.chat.pool.HelperPhone
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -305,6 +306,12 @@ class SmokeTest {
         }
     }
 
+    private fun find(v: android.view.View, match: (android.view.View) -> Boolean): android.view.View? {
+        if (match(v)) return v
+        if (v is android.view.ViewGroup) for (i in 0 until v.childCount) find(v.getChildAt(i), match)?.let { return it }
+        return null
+    }
+
     private fun findDescribed(v: android.view.View, descriptions: Set<String>): android.view.View? {
         if (v.contentDescription?.toString() in descriptions) return v
         if (v is android.view.ViewGroup) {
@@ -320,6 +327,56 @@ class SmokeTest {
     private fun installed(asset: String): File {
         val have = File(app.models.dir, asset)
         return if (have.isFile && have.length() > 0) have else installModel(asset)
+    }
+
+    /** Pictures, ✦, Make my words better: the chat model writes, the box shows the result (or keeps the words). */
+    @Test
+    fun pictureWordsFromTheChatModel() {
+        app.settings.contextSize = 2048
+        load(installed("test-llama.gguf"))
+        ActivityScenario.launch(PicturesActivity::class.java).use { sc ->
+            Thread.sleep(1000)
+            sc.onActivity { a ->
+                val box = find(a.window.decorView) { it is android.widget.EditText } as android.widget.EditText
+                box.setText("a cat on a roof")
+                a.improveWords()
+            }
+            var busy = true
+            sc.onActivity { a -> busy = a.isImproving }
+            assertTrue("started writing", busy)
+            val until = SystemClock.uptimeMillis() + 120_000
+            while (busy && SystemClock.uptimeMillis() < until) {
+                Thread.sleep(250)
+                sc.onActivity { a -> busy = a.isImproving }
+            }
+            assertFalse("finished writing", busy)
+            sc.onActivity { a ->
+                val box = find(a.window.decorView) { it is android.widget.EditText } as android.widget.EditText
+                Log.i(TAG, "better words: ${box.text}")
+                assertTrue("words in the box", box.text.isNotBlank())
+                assertTrue("the box can be typed in again", box.isEnabled)
+            }
+        }
+        assertTrue("the chat model stays loaded", app.engine.loaded?.key == "test-llama.gguf")
+    }
+
+    @Test
+    fun pinnedChatsComeFirst() {
+        val before = app.settings.pinnedChats
+        try {
+            app.settings.pinnedChats = emptyList()
+            app.settings.setPinned("a", true)
+            app.settings.setPinned("b", true)
+            assertEquals(listOf("b", "a"), app.settings.pinnedChats)
+            app.settings.setPinned("a", true)
+            assertEquals(listOf("a", "b"), app.settings.pinnedChats)
+            app.settings.setPinned("b", false)
+            assertEquals(listOf("a"), app.settings.pinnedChats)
+            assertTrue(app.settings.isPinned("a"))
+            assertFalse(app.settings.isPinned("b"))
+        } finally {
+            app.settings.pinnedChats = before
+        }
     }
 
     /** A while away from the app (half a second here), the model leaves memory; it loads again with the chat screen. */

@@ -163,6 +163,8 @@ class ScreenshotTest {
             arr.put(c.toJson())
         }
         app.chats.importJson(arr.toString())
+        // one pinned, so the list shows its Pinned heading
+        app.chats.list().firstOrNull { it.title == "Birthday dinner ideas" }?.let { app.settings.setPinned(it.id, true) }
     }
 
     @Test
@@ -267,8 +269,32 @@ class ScreenshotTest {
                 MyPictures.putLora(MyPictures.Lora(
                     "lora-shot", "Ghibli style", "pictures/loras/ghibli.safetensors", null, weight = 0.8f, on = true, sizeBytes = 228_000_000L))
             }
+            // a made picture in the grid: a sunset drawn here
+            val sunset = android.graphics.Bitmap.createBitmap(768, 512, android.graphics.Bitmap.Config.ARGB_8888).also { b ->
+                val c = android.graphics.Canvas(b)
+                val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+                paint.shader = android.graphics.LinearGradient(0f, 0f, 0f, 512f,
+                    intArrayOf(0xFF1B2A6B.toInt(), 0xFFE0607E.toInt(), 0xFFFFB25B.toInt()), null, android.graphics.Shader.TileMode.CLAMP)
+                c.drawRect(0f, 0f, 768f, 512f, paint)
+                paint.shader = null
+                paint.color = 0xFFFFE6A8.toInt()
+                c.drawCircle(384f, 340f, 70f, paint)
+                paint.color = 0xFF14213D.toInt()
+                c.drawRect(0f, 360f, 768f, 512f, paint)
+            }
+            val shotPicture = app.pictures.save(sunset, "a lighthouse on a cliff at dusk, warm light, dramatic sky", "None", "DreamShaper 8", 42, 61_000, 20)
             ActivityScenario.launch(PicturesActivity::class.java).use { sc ->
                 shot("21-pictures")
+                sc.view { it.contentDescription?.toString() == "Help with the words" }?.let {
+                    tap(it)
+                    shot("21e-words-help")
+                    back()
+                }
+                sc.view { it.contentDescription?.toString() == shotPicture.prompt }?.let {
+                    tap(it)
+                    shot("21f-full-screen")
+                    back()
+                }
                 sc.view { it is TextView && it.text?.toString()?.endsWith("▾") == true }?.let {
                     tap(it)
                     shot("21b-picture-models")
@@ -282,6 +308,7 @@ class ScreenshotTest {
                     back()
                 }
             }
+            app.pictures.delete(shotPicture)
             onMain {
                 MyPictures.remove("my-shot")
                 MyPictures.removeLora("lora-shot")

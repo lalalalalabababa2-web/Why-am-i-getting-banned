@@ -59,6 +59,14 @@ browser when Android asks. New builds install over old ones and keep models and 
   x4plus (a 67 MB helper downloaded once, 128 px tiles, under 0.5 GB of memory; 512 px took 9.7
   minutes on four ARM cores in CI, so the app shows its progress and time left), or used as the
   photo for the next one.
+- **Help with the words, full screen, pins**: the ✦ button in the Pictures box has the chat model
+  turn a few words into a full description (`data/PromptHelp.kt`: one system prompt for pictures,
+  one for video, the answer cleaned of thinking, "Here is a prompt:" lines, quotes and lists; ✦
+  again stops it or puts your words back), offers *Surprise me* (40 ideas) and the words of the last
+  pictures. Not offered while changing a photo, where a short instruction works best. Pictures open
+  full screen (`ui/PhotoViewer.kt`): pinch or double-tap to zoom up to 6 times, swipe between them,
+  drag down to close. A reply can be turned into a picture (hold it, *Make a picture of this*), and
+  chats can be pinned to the top of the Chats list.
 - **Phones together**: a model too big for one phone runs across two (or more) phones on the same
   Wi-Fi, or with one phone on the other's hotspot. On the second phone: Settings, Phones together,
   *Let another phone use this one*; it shows a 6-digit code. On this phone the other one shows up

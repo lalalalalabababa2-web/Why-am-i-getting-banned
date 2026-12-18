@@ -43,6 +43,11 @@ import app.offlineai.chat.data.Picture
 import app.offlineai.chat.data.PictureCatalog
 import app.offlineai.chat.data.PictureModel
 import app.offlineai.chat.data.PictureStyles
+import app.offlineai.chat.data.LocalModel
+import app.offlineai.chat.data.PromptHelp
+import app.offlineai.chat.data.recommended
+import app.offlineai.chat.engine.ChatOutcome
+import app.offlineai.chat.engine.ReplyListener
 import app.offlineai.chat.engine.PictureEngine
 import app.offlineai.chat.engine.PictureJobs
 import java.io.File
@@ -61,6 +66,10 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     private lateinit var adapter: Grid
     private lateinit var prompt: EditText
     private lateinit var make: ImageView
+    private lateinit var helpButton: ImageView
+    /** The words before the chat model rewrote them, to put back. */
+    private var wordsBefore: String? = null
+    private var improving = false
     private lateinit var modelChip: TextView
     private lateinit var styleChip: TextView
     private lateinit var shapeChip: TextView
@@ -312,6 +321,14 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             setPadding(0, dp(12), dp(8), dp(12))
         }
         box.addView(prompt, lp(0, WRAP, 1f))
+        helpButton = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER
+            setImageDrawable(ContextCompat.getDrawable(this@PicturesActivity, R.drawable.ic_sparkle)?.mutate()?.apply { setTint(Palette.accent) })
+            background = ripple(null, dp(20).toFloat())
+            contentDescription = "Help with the words"
+            setOnClickListener { wordsSheet() }
+        }.pressable(0.9f)
+        box.addView(helpButton, lp(dp(40), dp(44)).apply { marginEnd = dp(4) })
         make = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER
             background = android.graphics.drawable.InsetDrawable(rounded(Palette.accent, dp(20).toFloat()), dp(2))
@@ -1406,6 +1423,24 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
 
     // ------------------------------------------------------------------ one picture
 
+    /** The picture full screen, with the other pictures (not videos) a swipe away. */
+    var viewer: PhotoViewer? = null
+        private set
+
+    internal fun viewFull(p: Picture) {
+        val stills = (if (pictures.any { it.id == p.id }) pictures else app.pictures.all()).filter { it.video == null }
+        val at = stills.indexOfFirst { it.id == p.id }.coerceAtLeast(0)
+        viewer?.dismiss()
+        viewer = PhotoViewer(this, stills, at,
+            onMore = { pic -> viewer?.dismiss(); open(pic) },
+            onShare = { pic -> share(pic) },
+            onSave = { pic -> saveToPhotos(pic) },
+        ).also {
+            it.setOnDismissListener { _ -> viewer = null }
+            it.show()
+        }
+    }
+
     private fun open(p: Picture) {
         val view = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val clip = p.video
@@ -1435,6 +1470,8 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
                 setImageBitmap(BitmapFactory.decodeFile(p.file.path))
                 background = rounded(Palette.surface2, dp(20).toFloat())
                 clipToOutline = true
+                contentDescription = "See it full screen"
+                setOnClickListener { viewFull(p) }
             }
             view.addView(image, lp(MATCH, WRAP))
         }
@@ -1548,6 +1585,142 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         prompt.clearFocus()
     }
 
+    // ------------------------------------------------------------------ help with the words
+
+    /** Better words from the chat model, an idea to start from, or words used before. */
+    private fun wordsSheet() {
+        if (improving) {
+            // a second tap stops the writing; what it wrote so far stays, and can be put back
+            app.engine.stop()
+            return
+        }
+        val words = prompt.text.toString().trim()
+        val chat = chatModelForWords()
+        // a change to a photo ("add a hat") is best said short; a long description would redraw it all
+        val editing = photo != null && currentModel()?.photoMode == PhotoMode.REFERENCE
+        val sheet = Sheet(this, "Help with the words")
+        sheet.item("Make my words better", R.drawable.ic_sparkle,
+            when {
+                editing -> "Not while changing a photo: a few words of what to change work best"
+                chat == null -> "Needs a chat model: download one in Models"
+                words.isEmpty() -> "Write a few words first, then ${chat.displayName} adds the light, the place and the style"
+                else -> "${chat.displayName} adds the light, the place and the style; your idea stays"
+            }, enabled = chat != null && words.isNotEmpty() && !editing) { improveWords() }
+        val before = wordsBefore
+        if (before != null && before != words) {
+            sheet.item("Put my words back", R.drawable.ic_refresh, before) {
+                prompt.setText(before)
+                prompt.setSelection(prompt.text.length)
+                wordsBefore = null
+            }
+        }
+        sheet.item("Surprise me", R.drawable.ic_think, "An idea to start from") {
+            if (words.isNotEmpty()) wordsBefore = words
+            prompt.setText(PromptHelp.surprise(words))
+            prompt.setSelection(prompt.text.length)
+        }
+        val recent = PromptHelp.recent(pictures).filter { it != words }
+        if (recent.isNotEmpty()) {
+            sheet.view(sheetLabel("Used before"), 0)
+            for (r in recent) {
+                sheet.item(r.take(140)) {
+                    if (words.isNotEmpty()) wordsBefore = words
+                    prompt.setText(r)
+                    prompt.setSelection(prompt.text.length)
+                }
+            }
+        }
+        sheet.show()
+    }
+
+    /** The chat model that would write: the one loaded, else the one used last, else any. */
+    private fun chatModelForWords(): LocalModel? {
+        fun chat(m: LocalModel?) = m?.takeIf { it.catalog?.tool == null && it.file.isFile }
+        return chat(app.engine.loaded?.key?.let { app.models.find(it) })
+            ?: chat(app.settings.lastModelFile?.let { app.models.find(it) })
+            ?: app.models.local().firstOrNull { it.catalog?.tool == null && !it.legacy }
+    }
+
+    /** Whether the chat model is writing the words now (for tests). */
+    internal val isImproving get() = improving
+
+    internal fun improveWords() {
+        val words = prompt.text.toString().trim()
+        if (words.isEmpty()) return
+        if (jobs.current != null) {
+            toast("You can do this when the picture is done.")
+            return
+        }
+        if (app.engine.isBusy || app.chat.generating) {
+            toast("The chat model is busy. Try again in a moment.")
+            return
+        }
+        val m = chatModelForWords() ?: run {
+            toast("This needs a chat model. Download one in Models first.")
+            return
+        }
+        wordsBefore = words
+        setImproving(true)
+        if (app.engine.loaded?.key == m.file.name) {
+            askForWords(m, words)
+            return
+        }
+        // the picture model gives its memory back first; it loads again for the next picture
+        PictureEngine.unload()
+        toast("Loading ${m.displayName}…")
+        app.loadModel(m) { err ->
+            if (isDestroyed) return@loadModel
+            if (err != null) {
+                setImproving(false)
+                toast("${m.displayName} could not be loaded: $err")
+            } else {
+                askForWords(m, words)
+            }
+        }
+    }
+
+    private fun askForWords(m: LocalModel, words: String) {
+        val video = currentModel()?.video == true
+        val request = PromptHelp.request(words, video, m.catalog?.sampling ?: m.family.recommended())
+        app.engine.reply(request, object : ReplyListener {
+            override fun onPromptProgress(done: Int, total: Int) {}
+
+            override fun onUpdate(reasoning: String, content: String, generated: Int) {
+                if (isDestroyed) return
+                // the words appear as they are written
+                PromptHelp.clean(content)?.let {
+                    prompt.setText(it)
+                    prompt.setSelection(prompt.text.length)
+                }
+            }
+
+            override fun onDone(outcome: ChatOutcome) {
+                if (isDestroyed) return
+                setImproving(false)
+                val better = if (outcome.ok) PromptHelp.clean(outcome.content) else null
+                if (better == null) {
+                    prompt.setText(words)
+                    toast(if (outcome.ok) "${m.displayName} did not find better words. Yours are kept." else outcome.error.ifBlank { "Something went wrong." })
+                    wordsBefore = null
+                } else {
+                    prompt.setText(better)
+                    toast("Tap ✦ to put your words back.")
+                }
+                prompt.setSelection(prompt.text.length)
+            }
+        })
+    }
+
+    private fun setImproving(on: Boolean) {
+        improving = on
+        prompt.isEnabled = !on
+        make.isEnabled = !on
+        make.alpha = if (on) 0.4f else 1f
+        helpButton.contentDescription = if (on) "Stop writing" else "Help with the words"
+        helpButton.setImageDrawable(ContextCompat.getDrawable(this, if (on) R.drawable.ic_stop else R.drawable.ic_sparkle)
+            ?.mutate()?.apply { setTint(Palette.accent) })
+    }
+
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
     // ------------------------------------------------------------------ the grid
@@ -1587,7 +1760,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             val p = pictures[position - 1]
             val iv = holder.itemView as ImageView
             iv.contentDescription = p.prompt.ifEmpty { "Picture" }
-            iv.setOnClickListener { open(p) }
+            iv.setOnClickListener { if (p.video != null) open(p) else viewFull(p) }
             val side = (resources.displayMetrics.widthPixels / 2).coerceAtMost(512)
             iv.tag = p.id
             val have = thumbs.get(p.id)

@@ -7,9 +7,16 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 26
+    const val VERSION = 27
 
     private val ITEMS = listOf(
+        "Help with the words" to "Pictures, the ✦ button next to Make: Make my words better has your chat model turn a " +
+            "few words into a full description (light, place, style), and ✦ again puts yours back. Surprise me gives an " +
+            "idea to start from, and Used before lists the words of your last pictures.",
+        "Full screen pictures" to "Tap a picture to see it full screen: pinch or double-tap to zoom in, swipe for the " +
+            "next one, drag down to close. Share, Save and More are at the bottom.",
+        "Make a picture of a reply" to "Hold a reply, Make a picture of this: Pictures opens with its words.",
+        "Pin chats" to "Chats, ⋮ on a chat, Pin to the top: pinned chats stay above the rest.",
         "Your own picture and video models" to "Pictures, the model chip, Add your own model: paste a link (Hugging Face or " +
             "Civitai) or pick a .safetensors or .gguf file. Stable Diffusion 1.5, SDXL, Pony, Illustrious, FLUX.2 klein 4B " +
             "and Z-Image fine-tunes, and Wan2.1 1.3B video. Nyx reads what kind it is, picks its settings and downloads the " +

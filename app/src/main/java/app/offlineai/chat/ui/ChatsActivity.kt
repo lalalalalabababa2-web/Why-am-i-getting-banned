@@ -141,12 +141,18 @@ class ChatsActivity : AppCompatActivity() {
             return
         }
         val current = app.chat.conversation.id
-        // under headings by when they were last written in (search results are a list of matches instead)
+        // pinned chats first, in the order they were pinned, then the rest under headings by when
+        // they were last written in (search results are a list of matches instead)
+        val pins = app.settings.pinnedChats
+        val byId = chats.associateBy { it.id }
+        val pinned = pins.mapNotNull { byId[it] }
+        val ordered = if (query.isBlank()) pinned + chats.filter { it.id !in pins } else chats
         val now = System.currentTimeMillis()
         var heading = ""
-        chats.forEach { c ->
+        ordered.forEach { c ->
+            val isPinned = c.id in pins
             if (query.isBlank()) {
-                val h = ChatDates.section(c.updatedAt, now)
+                val h = if (isPinned) "Pinned" else ChatDates.section(c.updatedAt, now)
                 if (h != heading) {
                     heading = h
                     content.addView(sectionTitle(h).apply { isAccessibilityHeading = true })
@@ -168,7 +174,7 @@ class ChatsActivity : AppCompatActivity() {
                 ellipsize = android.text.TextUtils.TruncateAt.END
             })
             val ago = DateUtils.getRelativeTimeSpanString(c.updatedAt, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
-            texts.addView(text("$ago · ${c.count} messages", 12f, Palette.text3))
+            texts.addView(text((if (isPinned && query.isNotBlank()) "Pinned · " else "") + "$ago · ${c.count} messages", 12f, Palette.text3))
             row.addView(texts, lp(0, WRAP, 1f))
             row.addView(iconButton(R.drawable.ic_more, "Options for this chat", Palette.text3) {}.also { b ->
                 b.setOnClickListener { v -> rowMenu(v, c) }
@@ -180,6 +186,8 @@ class ChatsActivity : AppCompatActivity() {
 
     private fun rowMenu(anchor: android.view.View, c: ChatSummary) {
         val pm = PopupMenu(this, anchor)
+        val pinned = app.settings.isPinned(c.id)
+        pm.menu.add(0, 5, 0, if (pinned) "Unpin" else "Pin to the top")
         pm.menu.add(0, 1, 0, "Rename")
         pm.menu.add(0, 4, 1, "Share as text")
         pm.menu.add(0, 2, 2, "Export as Markdown")
@@ -194,6 +202,10 @@ class ChatsActivity : AppCompatActivity() {
                 }
                 3 -> confirmDelete(c)
                 4 -> shareAsText(c)
+                5 -> {
+                    app.settings.setPinned(c.id, !pinned)
+                    load()
+                }
             }
             true
         }
@@ -256,6 +268,7 @@ class ChatsActivity : AppCompatActivity() {
                 // first, so a reply still being written into it does not save it again
                 app.chat.forget(c.id)
                 app.chats.delete(c.id)
+                app.settings.setPinned(c.id, false)
                 load()
             }
             .setNegativeButton("Cancel", null)
@@ -269,6 +282,7 @@ class ChatsActivity : AppCompatActivity() {
             .setPositiveButton("Delete all") { _, _ ->
                 app.chat.forgetAll()
                 app.chats.deleteAll()
+                app.settings.pinnedChats = emptyList()
                 load()
             }
             .setNegativeButton("Cancel", null)

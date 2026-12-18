@@ -468,6 +468,17 @@ class Settings(context: Context) {
         get() = prefs.getString("last_chat_id", null)
         set(v) = put("last_chat_id", v)
 
+    /** Chats kept at the top of the list, newest pin first (ids, one per line). */
+    var pinnedChats: List<String>
+        get() = prefs.getString("pinned_chats", "").orEmpty().lines().filter { it.isNotBlank() }
+        set(v) = prefs.edit().putString("pinned_chats", v.distinct().joinToString("\n")).apply()
+
+    fun isPinned(chatId: String) = chatId in pinnedChats
+
+    fun setPinned(chatId: String, pinned: Boolean) {
+        pinnedChats = if (pinned) listOf(chatId) + (pinnedChats - chatId) else pinnedChats - chatId
+    }
+
     /** Threads for the next reply: an explicit choice, or the performance mode's, adjusted for heat. */
     fun threadsNow(thermalStatus: Int): Int {
         if (threads > 0) return threads

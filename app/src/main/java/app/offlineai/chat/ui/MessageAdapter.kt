@@ -1,5 +1,6 @@
 package app.offlineai.chat.ui
 
+import app.offlineai.chat.data.PromptHelp
 import app.offlineai.chat.data.MemoryStore
 import android.content.Context
 import android.view.Gravity
@@ -368,6 +369,10 @@ class MessageAdapter(
                 sheet.item("Translate or rewrite", R.drawable.ic_translate, "Tools: translate, humanize, summarize, fix") {
                     v.context.startActivity(android.content.Intent(v.context, ToolsActivity::class.java)
                         .putExtra(ToolsActivity.EXTRA_TEXT, m.content))
+                }
+                sheet.item("Make a picture of this", R.drawable.ic_image, "Opens Pictures with these words") {
+                    v.context.startActivity(android.content.Intent(v.context, PicturesActivity::class.java)
+                        .putExtra(PicturesActivity.EXTRA_PROMPT, PromptHelp.fromText(m.content)))
                 }
                 sheet.item(if (ReadAloud.isReading(m.id)) "Stop reading" else "Read aloud", R.drawable.ic_audio) {
                     if (ReadAloud.isReading(m.id)) ReadAloud.stop() else ReadAloud.read(v.context, m.id, m.content)
