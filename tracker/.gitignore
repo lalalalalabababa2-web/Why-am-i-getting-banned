@@ -6,3 +6,4 @@ train_list.txt
 *_tracked.jpg
 __pycache__/
 data_v2.yaml
+/yolo*.pt

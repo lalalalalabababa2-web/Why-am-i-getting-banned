@@ -26,7 +26,6 @@ from pathlib import Path
 
 import numpy as np
 
-from get_data import is_own_character
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "datasets"
@@ -71,6 +70,15 @@ def extract_frames():
                         "-vf", "fps=2/3,scale=960:-2", "-q:v", "3",
                         str(FRAMES / f"{video.stem}_%05d.jpg")], check=True)
         done.touch()
+
+
+def is_own_character(cx, cy, w, h):
+    """The player's own character, in normalized box coordinates.
+
+    A little wider than get_data.py's rule (x 0.38-0.48, y 0.54-0.78): the teacher's boxes
+    include the gun, and a crouching player sits lower and further left.
+    """
+    return 0.35 <= cx <= 0.50 and 0.52 <= cy <= 0.80 and h >= 0.22
 
 
 def head_box(kp, body):
