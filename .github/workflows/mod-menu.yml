@@ -1,0 +1,41 @@
+name: Mod menu
+
+on:
+  push:
+    paths: ['mod-menu/**', '.github/workflows/mod-menu.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS (Apple silicon)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Build
+        run: |
+          cmake -S mod-menu -B mod-menu/build
+          cmake --build mod-menu/build -j 3
+
+      # Opens the window, clicks through every tab, round-trips a config, exits non-zero on failure.
+      - name: Selftest
+        run: mod-menu/build/menu --selftest
+
+      - name: Screenshot
+        continue-on-error: true
+        run: |
+          mod-menu/build/menu &
+          sleep 4
+          screencapture -x menu-macos.png
+          kill %1
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mod-menu-macos
+          path: menu-macos.png
+          if-no-files-found: ignore
+          retention-days: 7
