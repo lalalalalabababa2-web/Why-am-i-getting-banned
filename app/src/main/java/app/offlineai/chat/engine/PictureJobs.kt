@@ -3,6 +3,8 @@ package app.offlineai.chat.engine
 import android.graphics.Bitmap
 import app.offlineai.chat.App
 import app.offlineai.chat.PictureService
+import app.offlineai.chat.data.MyPictures
+import app.offlineai.chat.data.PhotoMode
 import app.offlineai.chat.data.Picture
 import app.offlineai.chat.data.PictureCatalog
 import app.offlineai.chat.data.PictureLine
@@ -112,7 +114,7 @@ class PictureJobs(private val app: App) {
         photo: Bitmap? = null, strength: Float = 0.6f, cfg: Float? = null, avoid: String = "",
     ): Job? {
         if (PictureLine.refuses(prompt)) return null
-        val cut = if (photo != null && model.photoMode != app.offlineai.chat.data.PhotoMode.NONE) cover(photo, width, height) else null
+        val cut = if (photo != null && model.photoMode != PhotoMode.NONE) cover(photo, width, height) else null
         val j = Job(System.nanoTime(), prompt, style, model, width, height, steps.coerceIn(1, PictureCatalog.MAX_STEPS), seed,
             if (model.video) frames.coerceAtLeast(1) else 0, cut, strength.coerceIn(0.05f, 1f), cfg, avoid.trim())
         queue.addLast(j)
@@ -209,8 +211,8 @@ class PictureJobs(private val app: App) {
             frames = j.frames, shift = j.model.shift,
             videoOut = if (j.frames > 0) File(app.cacheDir, "video-${j.id}.mp4") else null,
             photo = j.photo, strength = j.strength,
-            photoAsReference = j.model.photoMode == app.offlineai.chat.data.PhotoMode.REFERENCE,
-            loras = app.offlineai.chat.data.MyPictures.activeLoras(j.model, app.models.dir),
+            photoAsReference = j.model.photoMode == PhotoMode.REFERENCE,
+            loras = MyPictures.activeLoras(j.model, app.models.dir),
             clipSkip = j.model.clipSkip,
             scratch = app.cacheDir,
         )
