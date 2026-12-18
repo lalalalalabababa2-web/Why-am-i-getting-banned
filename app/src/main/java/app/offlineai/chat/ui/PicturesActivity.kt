@@ -73,6 +73,8 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     private var shownResult: Picture? = null
     private lateinit var stopPill: TextView
     private lateinit var stepsChip: TextView
+    /** A video's length (only for video models). */
+    private lateinit var lengthChip: TextView
     private var lastSeed = 0L
     private val poll = object : Runnable {
         override fun run() {
@@ -234,8 +236,10 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         styleChip = chip("") { pickStyle() }
         shapeChip = chip("") { pickShape() }
         stepsChip = chip("") { pickSteps() }
+        lengthChip = chip("") { pickLength() }
         chips.addView(styleChip)
         chips.addView(shapeChip)
+        chips.addView(lengthChip)
         chips.addView(stepsChip)
         wrap.addView(chips, lp(MATCH, WRAP))
 
@@ -292,12 +296,15 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         val m = currentModel()
         shapeChip.text = SHAPES[app.settings.pictureShape.coerceIn(0, 2)].first
         stepsChip.text = if (m == null) "Steps" else "Steps: ${stepsFor(m)}"
+        lengthChip.visibility = if (m?.video == true) View.VISIBLE else View.GONE
+        lengthChip.text = "Length: ${lengthName(app.settings.videoFrames)}"
+        prompt.hint = if (m?.video == true) "Describe a video" else "Describe a picture"
     }
 
     // ------------------------------------------------------------------ models
 
     private fun currentModel(): PictureModel? =
-        PictureCatalog.byId(app.settings.pictureModel) ?: PictureCatalog.models.firstOrNull { ready(it) }
+        PictureCatalog.byId(app.settings.pictureModel) ?: PictureCatalog.all.firstOrNull { ready(it) }
 
     private fun modelFile(m: PictureModel) = jobs.modelFile(m)
 
@@ -361,42 +368,44 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     }
 
     private fun pickModel() {
-        val sheet = Sheet(this, "Picture model", "Each runs here on the phone, offline.")
+        val sheet = Sheet(this, "Picture or video model", "Each runs here on the phone, offline.")
         val current = currentModel()
-        for (m in PictureCatalog.models) {
+        for (m in PictureCatalog.all) {
+            if (m === PictureCatalog.videos.first()) sheet.divider()
             val state = when {
                 ready(m) -> "${m.steps} step${if (m.steps > 1) "s" else ""} · on this phone"
                 app.models.isDownloading(m.key) || m.parts.any { app.models.isDownloading(it.key) } -> "Downloading…"
                 else -> "${ModelStore.formatBytes(m.sizeBytes + m.parts.filter { !jobs.partFile(it).isFile }.sumOf { it.sizeBytes })} download"
             }
             val note = memoryNote(m)?.let { "\n$it" }.orEmpty()
-            sheet.item(m.name, R.drawable.ic_image, "$state$note\n${m.blurb}", checked = m.id == current?.id) {
+            val icon = if (m.video) R.drawable.ic_video else R.drawable.ic_image
+            sheet.item(if (m.video) "${m.name} (video)" else m.name, icon, "$state$note\n${m.blurb}", checked = m.id == current?.id) {
                 // (a download sets it once it starts: one that is too big may be called off)
                 if (ready(m)) app.settings.pictureModel = m.id else download(m)
                 refreshChips()
                 refreshSetup()
             }
         }
-        if (PictureCatalog.models.any { ready(it) }) {
-            sheet.divider().item("Remove a picture model", R.drawable.ic_close, "Frees its space") { removeModel() }
+        if (PictureCatalog.all.any { ready(it) }) {
+            sheet.divider().item("Remove a model", R.drawable.ic_close, "Frees its space") { removeModel() }
         }
         sheet.show()
     }
 
     private fun removeModel() {
         val sheet = Sheet(this, "Remove a picture model")
-        for (m in PictureCatalog.models.filter { modelFile(it).isFile }) {
+        for (m in PictureCatalog.all.filter { modelFile(it).isFile }) {
             sheet.item(m.name, R.drawable.ic_close, ModelStore.formatBytes(modelFile(m).length()), danger = true) {
                 jobs.dropModel(m.id)
                 PictureEngine.unload()
                 modelFile(m).delete()
                 // a decoder no model on the phone uses any more goes too
                 for (d in PictureCatalog.Decoder.entries) {
-                    if (PictureCatalog.models.none { it.decoder == d && modelFile(it).isFile }) File(app.models.dir, d.key).delete()
+                    if (PictureCatalog.all.none { it.decoder == d && modelFile(it).isFile }) File(app.models.dir, d.key).delete()
                 }
                 // and a text encoder or decoder no model on the phone shares any more
                 for (p in PictureCatalog.Part.entries) {
-                    if (PictureCatalog.models.none { p in it.parts && modelFile(it).isFile }) jobs.partFile(p).delete()
+                    if (PictureCatalog.all.none { p in it.parts && modelFile(it).isFile }) jobs.partFile(p).delete()
                 }
                 refreshChips()
                 refreshSetup()
@@ -412,7 +421,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         val m = currentModel()
         val active = downloads.filter { it.fileName.startsWith("pictures/") }
         for (d in active) {
-            val name = PictureCatalog.models.firstOrNull { it.key == d.fileName }?.name
+            val name = PictureCatalog.all.firstOrNull { it.key == d.fileName }?.name
                 ?: PictureCatalog.Part.entries.firstOrNull { it.key == d.fileName }?.label ?: "Picture decoder"
             val pct = if (d.total > 0) (d.done * 100 / d.total).toInt() else 0
             setup.addView(text("Downloading $name… $pct% (${ModelStore.formatBytes(d.done)} of ${ModelStore.formatBytes(d.total)})",
@@ -427,6 +436,8 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         if ((m == null || !ready(m)) && active.isEmpty()) {
             setup.addView(sectionTitle("Picture models"))
             for (pm in PictureCatalog.models) setup.addView(modelCard(pm))
+            setup.addView(sectionTitle("Video models"))
+            for (pm in PictureCatalog.videos) setup.addView(modelCard(pm))
         }
         if (!making) showIdle()
         refreshChips()
@@ -478,6 +489,12 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
 
     /** The picture's size for [shape], around the model's own size, sides in steps of 64. */
     private fun sizeFor(m: PictureModel, shape: Int): Pair<Int, Int> {
+        // Wan: small enough for a phone, sides in steps of 16 (what its encoder and decoder need)
+        if (m.video) return when (shape.coerceIn(0, 2)) {
+            1 -> 272 to 480
+            2 -> 480 to 272
+            else -> 368 to 368
+        }
         val n = m.native
         val long = (n * 5 / 4 + 32) / 64 * 64
         val short = (n * n / long + 32) / 64 * 64
@@ -486,6 +503,23 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             2 -> long to short
             else -> n to n
         }
+    }
+
+    private fun lengthName(frames: Int): String = when {
+        frames <= 17 -> "1 s"
+        frames <= 33 -> "2 s"
+        else -> "3 s"
+    }
+
+    private fun pickLength() {
+        val sheet = Sheet(this, "Video length", "16 frames a second. Each second adds about as much time again.")
+        for ((frames, detail) in listOf(17 to "Quickest", 33 to "About twice as long to make", 49 to "About three times as long")) {
+            sheet.item(lengthName(frames), detail = "$frames frames · $detail", checked = app.settings.videoFrames == frames) {
+                app.settings.videoFrames = frames
+                refreshChips()
+            }
+        }
+        sheet.show()
     }
 
     private fun pickSteps() {
@@ -542,7 +576,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             return
         }
         if (words.isEmpty()) {
-            toast("Describe the picture first.")
+            toast(if (currentModel()?.video == true) "Describe the video first." else "Describe the picture first.")
             return
         }
         val m = currentModel()
@@ -556,13 +590,13 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         val s = seed ?: Random.nextLong(1, Int.MAX_VALUE.toLong())
         lastSeed = s
         val queued = making
-        if (jobs.add(words, style.name, m, w, h, stepsFor(m), s) == null) {
+        if (jobs.add(words, style.name, m, w, h, stepsFor(m), s, app.settings.videoFrames) == null) {
             toast("Not making that: nothing sexual with children.")
             return
         }
         hideKeyboard()
         grid.smoothScrollToPosition(0)
-        if (queued) toast("Next up: it starts when the picture being made is done.")
+        if (queued) toast("Next up: it starts when the one being made is done.")
         onPicturesChanged()
     }
 
@@ -599,11 +633,12 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
                 bar.isIndeterminate = false
                 bar.max = 1000
                 bar.setProgress((jobs.done * 1000 / jobs.total).toInt(), true)
-                status.text = "Painting · step ${jobs.done.coerceAtMost(jobs.total)} of ${jobs.total}$waiting"
+                val verb = if (j.model.video) "Filming ${j.frames} frames" else "Painting"
+                status.text = "$verb · step ${jobs.done.coerceAtMost(jobs.total)} of ${jobs.total}$waiting"
             } else {
                 bar.isIndeterminate = true
                 status.text = when {
-                    st.contains("decod") -> "Finishing the picture…"
+                    st.contains("decod") -> if (j.model.video) "Finishing the frames…" else "Finishing the picture…"
                     st.contains("cond") -> "Reading your words…"
                     st.isEmpty() && !PictureEngine.loadedKey.startsWith(modelFile(j.model).path) -> "Loading ${j.model.name}…"
                     else -> "Getting ready…"
@@ -648,14 +683,36 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
 
     private fun open(p: Picture) {
         val view = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val image = ImageView(this).apply {
-            adjustViewBounds = true
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setImageBitmap(BitmapFactory.decodeFile(p.file.path))
-            background = rounded(Palette.surface2, dp(20).toFloat())
-            clipToOutline = true
+        val clip = p.video
+        if (clip != null) {
+            // plays on a loop, like a photo that moves
+            val player = android.widget.VideoView(this).apply {
+                setVideoPath(clip.path)
+                setOnPreparedListener { it.isLooping = true; it.start() }
+                background = null
+            }
+            val frame = FrameLayout(this).apply {
+                background = rounded(Palette.surface2, dp(20).toFloat())
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) =
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(20).toFloat())
+                }
+            }
+            frame.addView(player, FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER))
+            val side = resources.displayMetrics.widthPixels - dp(40)
+            val hgt = if (p.width > 0) side * p.height / p.width else side
+            view.addView(frame, lp(MATCH, hgt.coerceAtMost(resources.displayMetrics.heightPixels / 2)))
+        } else {
+            val image = ImageView(this).apply {
+                adjustViewBounds = true
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageBitmap(BitmapFactory.decodeFile(p.file.path))
+                background = rounded(Palette.surface2, dp(20).toFloat())
+                clipToOutline = true
+            }
+            view.addView(image, lp(MATCH, WRAP))
         }
-        view.addView(image, lp(MATCH, WRAP))
         if (p.prompt.isNotEmpty()) view.addView(text(p.prompt, 15f).apply { setPadding(0, dp(12), 0, dp(4)) })
         val facts = listOfNotNull(
             p.model.ifEmpty { null },
@@ -668,7 +725,8 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         val sheet = Sheet(this)
         sheet.view(view)
         sheet.item("Share", R.drawable.ic_arrow_down, "To another app") { share(p) }
-        sheet.item("Save to photos", R.drawable.ic_image, "Pictures/${photosFolder()} on this phone") { saveToPhotos(p) }
+        sheet.item("Save to photos", R.drawable.ic_image,
+            if (clip != null) "Movies/${photosFolder()} on this phone" else "Pictures/${photosFolder()} on this phone") { saveToPhotos(p) }
         sheet.item("Make it again, differently", R.drawable.ic_refresh, "Same words, a new seed") {
             prompt.setText(p.prompt)
             start(null)
@@ -692,19 +750,34 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     }
 
     private fun share(p: Picture) {
-        val uri = runCatching { FileProvider.getUriForFile(this, "$packageName.files", p.file) }.getOrNull()
+        val clip = p.video
+        val uri = runCatching { FileProvider.getUriForFile(this, "$packageName.files", clip ?: p.file) }.getOrNull()
         if (uri == null) {
-            toast("The picture could not be shared.")
+            toast("It could not be shared.")
             return
         }
-        val send = Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, uri)
+        val send = Intent(Intent.ACTION_SEND).setType(if (clip != null) "video/mp4" else "image/png").putExtra(Intent.EXTRA_STREAM, uri)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        runCatching { startActivity(Intent.createChooser(send, "Share the picture")) }
+        runCatching { startActivity(Intent.createChooser(send, if (clip != null) "Share the video" else "Share the picture")) }
     }
 
     private fun photosFolder(): String = if (app.settings.disguised) Disguise.GAME_NAME else getString(R.string.app_name)
 
     private fun saveToPhotos(p: Picture) {
+        val clip = p.video
+        if (clip != null) {
+            val v = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, clip.name)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/${photosFolder()}")
+            }
+            val ok = runCatching {
+                val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v) ?: error("no uri")
+                contentResolver.openOutputStream(uri)?.use { out -> clip.inputStream().use { it.copyTo(out) } }
+            }.isSuccess
+            toast(if (ok) "Saved to your videos." else "It could not be saved.")
+            return
+        }
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, p.file.name)
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")

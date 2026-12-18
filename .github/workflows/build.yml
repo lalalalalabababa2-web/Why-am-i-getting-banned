@@ -703,7 +703,7 @@ jobs:
       - name: Build
         run: |
           cmake -S tools/image-test -B build/image-test -G Ninja -DCMAKE_BUILD_TYPE=Release > configure.log 2>&1 || { tail -50 configure.log; exit 1; }
-          cmake --build build/image-test --target sdtest > build.log 2>&1 || { grep -E "error" build.log | head -60; exit 1; }
+          cmake --build build/image-test --target sdtest vidtest > build.log 2>&1 || { grep -E "error" build.log | head -60; exit 1; }
 
       - name: Models
         run: |
@@ -755,6 +755,21 @@ jobs:
           run klein 4 flux2-vae 512 before SD_CPU_REPACK=0 SD_KLEIN_PAD=512
           run zimage 8 flux1-vae 512 app
           run klein 4 flux2-vae 768 app
+
+      # Wan2.1 video as the app makes it: Wan2.1 Fast (Self-Forcing, 4 steps), 17 frames of 480 x 272,
+      # the frames decoded in 128 px tiles. Time and peak memory on four ARM cores, and the frames.
+      - name: Make a video (Wan2.1)
+        continue-on-error: true
+        run: |
+          cd m
+          get() { curl -fsSL --retry 4 --retry-delay 10 -o "$1" "https://huggingface.co/$2/resolve/main/$3"; ls -la "$1"; }
+          get wan-fast.gguf Nichonauta/Self-Forcing2.1-T2V-1.3B-GGUF Self-Forcing2.1-T2V-1.3B-Q4_0.gguf
+          get umt5.gguf city96/umt5-xxl-encoder-gguf umt5-xxl-encoder-Q3_K_S.gguf
+          get taew2_1.safetensors OzzyGT/taew2_1 taew2_1.safetensors
+          cd ..
+          VIDTEST_TILE=128 /usr/bin/time -f "  peak memory %M KB" build/image-test/vidtest m/wan-fast.gguf m/umt5.gguf \
+            m/taew2_1.safetensors "a red fox running through a snowy forest, cinematic" pictures/wan-fast- 480 272 17 4 1 5 lcm "" 42 4 \
+            2>&1 | grep -E "loaded|stage (conditioning|sampling|vae)|generated|failed|peak memory" || true
 
       - name: Pictures to PNG
         if: always()

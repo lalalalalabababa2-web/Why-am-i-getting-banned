@@ -845,13 +845,10 @@ class SettingsActivity : AppCompatActivity() {
         r.addView(texts, lp(0, WRAP, 1f))
         val sw = SwitchCompat(this).apply {
             isChecked = value
-            thumbTintList = ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(Palette.accent, Palette.text3),
-            )
+            thumbTintList = ColorStateList.valueOf(0xFFFFFFFF.toInt())
             trackTintList = ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf((Palette.accent and 0x00FFFFFF) or 0x66000000, Palette.surface3),
+                intArrayOf(Palette.switchOn, Palette.surface3),
             )
             setOnCheckedChangeListener { _, checked -> onChange(checked) }
         }

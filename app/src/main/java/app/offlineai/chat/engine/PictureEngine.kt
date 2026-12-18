@@ -41,6 +41,11 @@ object PictureEngine {
         val scheduler: String = "",
         /** Decode the picture in tiles: about 1.2 GB less memory at 512 px, a little slower. */
         val tiled: Boolean = false,
+        /** A video of this many frames (0: a picture), written as an MP4 to [videoOut]. */
+        val frames: Int = 0,
+        /** The flow shift (video models; 0 for the library's default). */
+        val shift: Float = 0f,
+        val videoOut: java.io.File? = null,
     )
 
     interface Events {
@@ -60,9 +65,15 @@ object PictureEngine {
      * everything; with [llm] (its text encoder) and [vae] for the newer ones, whose diffusion
      * model is the [model] file. [decoder]: the tiny decoder, if it uses one.
      */
-    data class Files(val model: String, val decoder: String? = null, val llm: String? = null, val vae: String? = null) {
+    data class Files(
+        val model: String, val decoder: String? = null, val llm: String? = null, val vae: String? = null,
+        /** Wan's text encoder (UMT5-XXL). */
+        val t5: String? = null,
+    ) {
         fun spec(): String = JSONObject().apply {
-            if (llm != null) put("diffusion", model).put("llm", llm) else put("model", model)
+            if (llm != null || t5 != null) put("diffusion", model) else put("model", model)
+            if (llm != null) put("llm", llm)
+            if (t5 != null) put("t5xxl", t5)
             if (vae != null) put("vae", vae)
             if (decoder != null) put("taesd", decoder)
         }.toString()
@@ -73,7 +84,7 @@ object PictureEngine {
         stopped = false
         worker.execute {
             val t0 = System.currentTimeMillis()
-            val key = "${files.model}|${files.decoder.orEmpty()}|${files.llm.orEmpty()}|${files.vae.orEmpty()}|$threads"
+            val key = "${files.model}|${files.decoder.orEmpty()}|${files.llm.orEmpty()}|${files.vae.orEmpty()}|${files.t5.orEmpty()}|$threads"
             var error: String? = null
             if (loadedKey != key) {
                 loadedKey = ""
@@ -93,6 +104,8 @@ object PictureEngine {
                     .put("sampler", request.sampler)
                     .put("scheduler", request.scheduler)
                     .put("tiled", request.tiled)
+                    .put("frames", request.frames)
+                    .put("shift", request.shift.toDouble())
                 val listener = object : PictureListener {
                     override fun onProgress(stage: String, done: Long, total: Long) {
                         main.post { events.onProgress(stage, done, total) }
@@ -104,7 +117,20 @@ object PictureEngine {
                     }
                 }
                 val out = nativeGenerate(json.toString().toByteArray(), listener)
-                if (out != null && out.size > 2) {
+                if (out != null && request.frames > 0 && out.size > 4) {
+                    // [width, height, frames, fps, pixels of every frame...]
+                    val w = out[0]
+                    val h = out[1]
+                    val n = out[2]
+                    val fps = out[3].coerceAtLeast(1)
+                    val frames = (0 until n).map { k -> Bitmap.createBitmap(out, 4 + k * w * h, w, w, h, Bitmap.Config.ARGB_8888) }
+                    val file = request.videoOut
+                    if (file != null) {
+                        error = runCatching { VideoEncoder.encode(frames, fps, file) }.exceptionOrNull()
+                            ?.let { "The video could not be saved: ${it.message ?: it.javaClass.simpleName}" }
+                    }
+                    if (error == null) picture = frames[0]
+                } else if (out != null && out.size > 2) {
                     val w = out[0]
                     val h = out[1]
                     picture = Bitmap.createBitmap(out, 2, w, w, h, Bitmap.Config.ARGB_8888)

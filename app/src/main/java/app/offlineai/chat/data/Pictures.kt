@@ -43,12 +43,22 @@ data class PictureModel(
     val vae: PictureCatalog.Part? = null,
     /** Files an earlier version downloaded instead of [file]: used while they are there. */
     val legacyFiles: List<String> = emptyList(),
+    /**
+     * Video models (Wan): the prompt is read by [t5] (UMT5-XXL) and the frames decoded by [tae],
+     * and [frames] is how many it makes by default (0 for a picture model). [shift]: the flow shift
+     * it was made for.
+     */
+    val t5: PictureCatalog.Part? = null,
+    val tae: PictureCatalog.Part? = null,
+    val frames: Int = 0,
+    val shift: Float = 0f,
 ) {
+    val video: Boolean get() = frames > 0
     val url: String get() = "https://huggingface.co/$repo/resolve/main/$file?download=true"
     /** Where it is kept: in the models folder, under pictures/ (so the chat model list leaves it alone). */
     val key: String get() = "pictures/$file"
     /** Its other files: text encoder and decoder. */
-    val parts: List<PictureCatalog.Part> get() = listOfNotNull(llm, vae)
+    val parts: List<PictureCatalog.Part> get() = listOfNotNull(llm, vae, t5, tae)
     /** Everything it downloads (parts it shares with another model come once). */
     val totalBytes: Long get() = sizeBytes + parts.sumOf { it.sizeBytes }
 
@@ -59,7 +69,14 @@ data class PictureModel(
      * count. Measured peaks: FLUX.2 klein 4.7 GB at 512 px, 6.9 GB at 768, 3.4 GB in tiles; Z-Image
      * 5.8 GB at 512 (CI's ARM runner); DreamShaper XL with its tiny decoder 3.3 GB at 768 px.
      */
-    fun memoryFor(w: Int, h: Int, tiled: Boolean = false, weights: Long = sizeBytes): Long {
+    fun memoryFor(w: Int, h: Int, tiled: Boolean = false, weights: Long = sizeBytes, frames: Int = this.frames): Long {
+        if (video) {
+            // Wan: the text encoder (read from its mapped file) first, then the frames, decoded in
+            // tiles. Measured on 480 x 272: 1.15 GB of working memory for 33 frames.
+            val scale = w.toLong() * h * frames / (480.0 * 272 * 33)
+            val working = 300_000_000L + (1_150_000_000L * scale).toLong()
+            return weights + maxOf(t5?.sizeBytes ?: 0L, working) + 200_000_000L
+        }
         val pixels = w.toLong() * h / (512.0 * 512.0)
         val perPixels = when {
             llm != null -> 1_750_000_000L  // the full FLUX decoders
@@ -94,7 +111,11 @@ object PictureCatalog {
         FLUX2_VAE("FLUX.2 decoder", "Comfy-Org/Flux-2-Klein-4B", "split_files/vae/flux2-vae.safetensors",
             "pictures/flux2-vae.safetensors", 336_211_292L),
         FLUX1_VAE("Z-Image decoder", "Comfy-Org/Z-Image-Turbo", "split_files/vae/ae.safetensors",
-            "pictures/flux1-vae.safetensors", 335_304_388L);
+            "pictures/flux1-vae.safetensors", 335_304_388L),
+        UMT5("Text encoder (UMT5-XXL)", "city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q3_K_S.gguf",
+            "pictures/umt5-xxl-encoder-Q3_K_S.gguf", 2_858_489_696L),
+        WAN_TAE("Wan tiny decoder", "OzzyGT/taew2_1", "taew2_1.safetensors",
+            "pictures/taew2_1.safetensors", 22_642_902L);
 
         val url: String get() = "https://huggingface.co/$repo/resolve/main/$path?download=true"
     }
@@ -187,7 +208,36 @@ object PictureCatalog {
         ),
     )
 
-    fun byId(id: String?): PictureModel? = models.firstOrNull { it.id == id }
+    /** Wan 2.1 video, on the phone. Times: 17 frames (about a second) of 480 x 272 on four CPU cores. */
+    val videos = listOf(
+        PictureModel(
+            id = "wan21-fast", name = "Wan2.1 Fast", maker = "Alibaba Wan, distilled with Self-Forcing",
+            blurb = "Videos from your words: Wan2.1 1.3B taught to make a clip in four steps, with real motion " +
+                "and detail (animals running, water, people walking). About 4 minutes for a second of video at " +
+                "480 x 272; 2 and 3 second clips take about two and three times as long. 3.7 GB to download, " +
+                "about 4 GB of memory while it reads your words and less while it films.",
+            repo = "Nichonauta/Self-Forcing2.1-T2V-1.3B-GGUF", file = "Self-Forcing2.1-T2V-1.3B-Q4_0.gguf",
+            sizeBytes = 802_894_048L, steps = 4, sampler = "lcm", decoder = null, native = 480,
+            t5 = Part.UMT5, tae = Part.WAN_TAE, frames = 17, shift = 5f,
+            license = "CC BY-NC-SA 4.0 (non-commercial)",
+        ),
+        PictureModel(
+            id = "wan21", name = "Wan2.1 1.3B", maker = "Alibaba Wan",
+            blurb = "The original Wan2.1 text-to-video model, as Alibaba made it: 20 steps with guidance, so it is " +
+                "slow on a phone (about 40 minutes for a second of video), for when you can leave it working. " +
+                "Shares its text encoder with Wan2.1 Fast.",
+            repo = "samuelchristlie/Wan2.1-T2V-1.3B-GGUF", file = "Wan2.1-T2V-1.3B-Q4_0.gguf",
+            sizeBytes = 865_581_280L, steps = 20, sampler = "euler", decoder = null, native = 480, cfg = 5f,
+            negative = "static, still, blurry, low quality, worst quality, deformed, distorted, watermark, text, subtitles",
+            t5 = Part.UMT5, tae = Part.WAN_TAE, frames = 17, shift = 3f,
+            license = "Apache 2.0",
+        ),
+    )
+
+    /** Everything the Pictures screen offers: pictures, then videos. */
+    val all: List<PictureModel> get() = models + videos
+
+    fun byId(id: String?): PictureModel? = all.firstOrNull { it.id == id }
 }
 
 /**
@@ -252,6 +302,8 @@ data class Picture(
     val steps: Int = 0,
 ) {
     val id: String get() = file.nameWithoutExtension
+    /** The clip, when this is a video (the picture is then its first frame). */
+    val video: File? get() = File(file.parentFile, "$id.mp4").takeIf { it.isFile }
 }
 
 /** The pictures made on this phone, newest first: files/pictures/<id>.png with <id>.json. */
@@ -274,10 +326,14 @@ class PictureStore(context: Context) {
         Picture(png, "", "", "", 0, 0, 0, 0, png.lastModified())
     }
 
-    fun save(bitmap: Bitmap, prompt: String, style: String, model: String, seed: Long, millis: Long, steps: Int = 0): Picture {
+    fun save(bitmap: Bitmap, prompt: String, style: String, model: String, seed: Long, millis: Long, steps: Int = 0, video: File? = null): Picture {
         val now = System.currentTimeMillis()
         val id = "pic-$now"
         val png = File(dir, "$id.png")
+        if (video != null && video.isFile) {
+            val mp4 = File(dir, "$id.mp4")
+            if (!video.renameTo(mp4)) video.copyTo(mp4, overwrite = true).also { video.delete() }
+        }
         png.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         val j = JSONObject()
             .put("prompt", prompt).put("style", style).put("model", model).put("seed", seed)
@@ -287,6 +343,7 @@ class PictureStore(context: Context) {
     }
 
     fun delete(p: Picture) {
+        p.video?.delete()
         p.file.delete()
         File(dir, p.id + ".json").delete()
     }
@@ -297,8 +354,30 @@ class PictureStore(context: Context) {
         BitmapFactory.decodeFile(p.file.path, o)
         var sample = 1
         while (o.outWidth / (sample * 2) >= sidePx) sample *= 2
-        BitmapFactory.decodeFile(p.file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+        val bmp = BitmapFactory.decodeFile(p.file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+        if (bmp != null && p.video != null) playBadge(bmp) else bmp
     } catch (e: Exception) {
         null
+    }
+
+    /** A video's thumbnail: its first frame with a play mark in the middle. */
+    private fun playBadge(src: Bitmap): Bitmap {
+        val b = src.copy(Bitmap.Config.ARGB_8888, true)
+        val c = android.graphics.Canvas(b)
+        val r = minOf(b.width, b.height) * 0.14f
+        val cx = b.width / 2f
+        val cy = b.height / 2f
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        paint.color = 0x99000000.toInt()
+        c.drawCircle(cx, cy, r, paint)
+        paint.color = 0xFFFFFFFF.toInt()
+        val t = android.graphics.Path().apply {
+            moveTo(cx - r * 0.35f, cy - r * 0.5f)
+            lineTo(cx + r * 0.55f, cy)
+            lineTo(cx - r * 0.35f, cy + r * 0.5f)
+            close()
+        }
+        c.drawPath(t, paint)
+        return b
     }
 }

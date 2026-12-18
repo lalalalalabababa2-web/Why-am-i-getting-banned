@@ -25,6 +25,8 @@ class PictureJobs(private val app: App) {
         val height: Int,
         val steps: Int,
         val seed: Long,
+        /** Video frames (0 for a picture). */
+        val frames: Int = 0,
     )
 
     fun interface Listener {
@@ -84,7 +86,7 @@ class PictureJobs(private val app: App) {
         if (file.isFile) return file
         return m.legacyFiles.map { File(app.models.dir, "pictures/$it") }.firstOrNull { it.isFile } ?: file
     }
-    fun decoderFile(m: PictureModel): File? = m.decoder?.let { File(app.models.dir, it.key) }
+    fun decoderFile(m: PictureModel): File? = m.decoder?.let { File(app.models.dir, it.key) } ?: m.tae?.let { partFile(it) }
     fun partFile(p: app.offlineai.chat.data.PictureCatalog.Part): File = File(app.models.dir, p.key)
 
     fun ready(m: PictureModel): Boolean =
@@ -94,12 +96,14 @@ class PictureJobs(private val app: App) {
     fun files(m: PictureModel) = PictureEngine.Files(
         model = modelFile(m).path, decoder = decoderFile(m)?.path,
         llm = m.llm?.let { partFile(it).path }, vae = m.vae?.let { partFile(it).path },
+        t5 = m.t5?.let { partFile(it).path },
     )
 
     /** Queues a picture; refused (null) when the prompt crosses [PictureLine]. */
-    fun add(prompt: String, style: String, model: PictureModel, width: Int, height: Int, steps: Int, seed: Long): Job? {
+    fun add(prompt: String, style: String, model: PictureModel, width: Int, height: Int, steps: Int, seed: Long, frames: Int = 0): Job? {
         if (PictureLine.refuses(prompt)) return null
-        val j = Job(System.nanoTime(), prompt, style, model, width, height, steps.coerceIn(1, PictureCatalog.MAX_STEPS), seed)
+        val j = Job(System.nanoTime(), prompt, style, model, width, height, steps.coerceIn(1, PictureCatalog.MAX_STEPS), seed,
+            if (model.video) frames.coerceAtLeast(1) else 0)
         queue.addLast(j)
         if (current == null) next() else changed()
         return j
@@ -133,7 +137,7 @@ class PictureJobs(private val app: App) {
      */
     private fun makeRoom(j: Job): Boolean {
         val m = j.model
-        val need = m.memoryFor(j.width, j.height, weights = modelFile(m).length())
+        val need = m.memoryFor(j.width, j.height, weights = modelFile(m).length(), frames = j.frames)
         if (app.availableRam() >= need) return false
         val chat = app.engine.loaded
         if (chat != null && !app.engine.isBusy && !app.chat.generating) {
@@ -178,6 +182,8 @@ class PictureJobs(private val app: App) {
             width = j.width, height = j.height,
             steps = j.steps, cfg = j.model.cfg, seed = j.seed, sampler = j.model.sampler, scheduler = j.model.scheduler,
             tiled = short,
+            frames = j.frames, shift = j.model.shift,
+            videoOut = if (j.frames > 0) File(app.cacheDir, "video-${j.id}.mp4") else null,
         )
         PictureEngine.make(files(j.model), app.threadsNow(), request, object : PictureEngine.Events {
             override fun onProgress(stage: String, done: Long, total: Long) {
@@ -199,7 +205,8 @@ class PictureJobs(private val app: App) {
                 lastError = error
                 lastStopped = picture == null && error == null
                 if (picture != null) {
-                    val saved = app.pictures.save(picture, j.prompt, j.style, j.model.name, j.seed, millis, j.steps)
+                    val clip = if (j.frames > 0) File(app.cacheDir, "video-${j.id}.mp4") else null
+                    val saved = app.pictures.save(picture, j.prompt, j.style, j.model.name, j.seed, millis, j.steps, clip)
                     lastPicture = saved
                     if (!screenVisible) PictureService.ready(app, saved)
                 } else if (error != null && !screenVisible) {

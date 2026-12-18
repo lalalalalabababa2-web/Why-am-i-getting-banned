@@ -108,7 +108,8 @@ extern "C" {
 
 // Loads a picture model (the chat engine's backends must be loaded first: NativeEngine.init).
 // [jspec] is JSON: "model" (one file with everything in it, Stable Diffusion 1/2/XL), or
-// "diffusion" with its "llm" text encoder and "vae" (FLUX.2 klein, Z-Image); "taesd" optional.
+// "diffusion" with its "llm" text encoder and "vae" (FLUX.2 klein, Z-Image), or with its "t5xxl"
+// text encoder (Wan video); "taesd" optional.
 // Returns null, or why it could not be loaded.
 JNIEXPORT jbyteArray JNICALL
 Java_app_offlineai_chat_engine_PictureEngine_nativeLoad(JNIEnv * env, jclass, jbyteArray jspec, jint threads) {
@@ -124,7 +125,8 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeLoad(JNIEnv * env, jclass, jb
     const std::string llm = spec.value("llm", std::string());
     const std::string vae = spec.value("vae", std::string());
     const std::string taesd = spec.value("taesd", std::string());
-    const std::string key = path + "|" + diffusion + "|" + llm + "|" + vae + "|" + taesd + "|" + std::to_string(threads);
+    const std::string t5 = spec.value("t5xxl", std::string());
+    const std::string key = path + "|" + diffusion + "|" + llm + "|" + vae + "|" + taesd + "|" + t5 + "|" + std::to_string(threads);
     if (g_ctx && g_key == key) return nullptr;
     unload_locked();
     sd_set_log_callback(log_cb, nullptr);
@@ -136,6 +138,7 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeLoad(JNIEnv * env, jclass, jb
     if (!llm.empty()) cp.llm_path = llm.c_str();
     if (!vae.empty()) cp.vae_path = vae.c_str();
     if (!taesd.empty()) cp.taesd_path = taesd.c_str();
+    if (!t5.empty()) cp.t5xxl_path = t5.c_str();
     cp.n_threads = threads > 0 ? threads : 4;
     cp.enable_mmap = true;   // the weights stay in the file: less memory, and loading is instant
     cp.diffusion_flash_attn = true;
@@ -166,6 +169,7 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeLastError(JNIEnv * env, jclas
 
 // Makes one picture. [request] is JSON: prompt, negative, width, height, steps, cfg, seed, sampler.
 // Returns [width, height, pixels (ARGB)...], or null (nativeLastError says why; "" when cancelled).
+// With "frames" above 0 (Wan), a video: [width, height, frames, fps, pixels of each frame...].
 JNIEXPORT jintArray JNICALL
 Java_app_offlineai_chat_engine_PictureEngine_nativeGenerate(JNIEnv * env, jclass, jbyteArray jrequest, jobject listener) {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -225,6 +229,59 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeGenerate(JNIEnv * env, jclass
         gp.vae_tiling_params.enabled = true;
         gp.vae_tiling_params.tile_size_w = gp.vae_tiling_params.tile_size_h = 320;
         gp.vae_tiling_params.target_overlap = 0.2f;
+    }
+
+    const int frames = req.value("frames", 0);
+    if (frames > 0) {
+        sd_vid_gen_params_t vp;
+        sd_vid_gen_params_init(&vp);
+        vp.prompt = prompt.c_str();
+        vp.negative_prompt = negative.c_str();
+        vp.width = gp.width;
+        vp.height = gp.height;
+        vp.seed = gp.seed;
+        vp.video_frames = frames;
+        vp.sample_params = gp.sample_params;
+        const float shift = req.value("shift", 0.0f);
+        if (shift > 0) vp.sample_params.flow_shift = shift;
+        // every frame is decoded at once: whole, 17 frames of 480 x 272 took 4.3 GB; in 256 px
+        // tiles 33 frames took 4.0 GB, in 128 px tiles 1.15 GB, faster and the same to the eye
+        vp.vae_tiling_params.enabled = true;
+        vp.vae_tiling_params.tile_size_w = vp.vae_tiling_params.tile_size_h = 128;
+        vp.vae_tiling_params.target_overlap = 0.2f;
+        g_busy.store(true);
+        sd_cancel_generation(g_ctx, SD_CANCEL_RESET);
+        sd_video_generation_result_t * vres = nullptr;
+        const bool vok = generate_video(g_ctx, &vp, &vres);
+        g_busy.store(false);
+        sd_set_generation_progress_callback(g_ctx, nullptr, nullptr);
+        sd_set_preview_callback(nullptr, PREVIEW_NONE, 1, true, false, nullptr);
+        t_listener = nullptr;
+        if (!vok || !vres || vres->frame_count < 1 || !vres->frames || !vres->frames[0].data) {
+            if (vres) free_sd_video_generation_result(vres);
+            if (g_error.empty() && vok) g_error = "The video model made nothing.";
+            return nullptr;
+        }
+        const uint32_t w = vres->frames[0].width, h = vres->frames[0].height;
+        const size_t per = (size_t) w * h;
+        std::vector<jint> vbuf(4 + per * (size_t) vres->frame_count);
+        vbuf[0] = (jint) w;
+        vbuf[1] = (jint) h;
+        vbuf[2] = (jint) vres->frame_count;
+        vbuf[3] = (jint) (vres->fps > 0 ? vres->fps : 16);
+        for (int k = 0; k < vres->frame_count; k++) {
+            const sd_image_t & im = vres->frames[k];
+            jint * dst = vbuf.data() + 4 + per * (size_t) k;
+            for (size_t i = 0; i < per; i++) {
+                const uint8_t * s = im.data ? im.data + i * im.channel : nullptr;
+                const int r = s ? s[0] : 0, g = s && im.channel > 1 ? s[1] : r, b = s && im.channel > 2 ? s[2] : r;
+                dst[i] = (jint) (0xFF000000u | (uint32_t) (r << 16) | (uint32_t) (g << 8) | (uint32_t) b);
+            }
+        }
+        free_sd_video_generation_result(vres);
+        jintArray vout = env->NewIntArray((jsize) vbuf.size());
+        if (vout) env->SetIntArrayRegion(vout, 0, (jsize) vbuf.size(), vbuf.data());
+        return vout;
     }
 
     g_busy.store(true);

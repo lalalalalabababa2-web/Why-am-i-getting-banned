@@ -160,7 +160,7 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
 
         // the models that make pictures live on the Pictures screen; they are found from here too
         content.addView(sectionTitle("Picture models"))
-        val here = PictureCatalog.models.count { java.io.File(app.models.dir, it.key).isFile }
+        val here = PictureCatalog.all.count { java.io.File(app.models.dir, it.key).isFile }
         content.addView(card().apply {
             addView(text("Make pictures from words", 17f, bold = true))
             addView(text(

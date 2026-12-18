@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Light palette; the dark one (the default look) is in values-night. -->
-    <color name="bg">#F1F2F4</color>
-    <color name="surface_1">#F9FAFB</color>
+    <!-- Light palette (Apple's grouped gray and white); the dark one is in values-night. -->
+    <color name="bg">#F2F2F7</color>
+    <color name="surface_1">#FFFFFF</color>
     <color name="surface_2">#FFFFFF</color>
-    <color name="text_primary">#1A1B1D</color>
-    <color name="text_secondary">#51555B</color>
-    <color name="text_tertiary">#7D828A</color>
-    <color name="accent">#3C5F86</color>
+    <color name="text_primary">#000000</color>
+    <color name="text_secondary">#6C6C70</color>
+    <color name="text_tertiary">#7C7C80</color>
+    <color name="accent">#007AFF</color>
     <color name="ripple">#16000000</color>
     <color name="launcher_background">#1B1C1E</color>
 </resources>

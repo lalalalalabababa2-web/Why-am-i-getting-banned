@@ -32,8 +32,8 @@ import app.offlineai.chat.data.WebSearch
 import app.offlineai.chat.data.ThemeMode
 
 /**
- * The interface colours. Charcoal by default (the same palette as Umbra's dark theme), with a
- * light variant; set once per screen from the theme and accent settings.
+ * The interface colours: Apple's system grays (iOS dark mode's raised grays, and light mode's
+ * grouped gray and white), with the accent from the settings; set once per screen.
  */
 object Palette {
     var dark = true
@@ -68,6 +68,9 @@ object Palette {
         private set
     var ripple = 0
         private set
+    /** A switch that is on: Apple's green. */
+    var switchOn = 0
+        private set
     var codeBg = 0
         private set
     var inlineCode = 0
@@ -86,7 +89,7 @@ object Palette {
         private set
 
     init {
-        set(true, Accent.SLATE, 1f)
+        set(true, Accent.BLUE, 1f)
     }
 
     /** [system]: the phone's own accent for dark and light, used for [Accent.SYSTEM]. */
@@ -94,21 +97,32 @@ object Palette {
         this.dark = dark
         this.fontScale = fontScale
         if (dark) {
-            bg = 0xFF0E0F11.toInt(); surface1 = 0xFF17181B.toInt(); surface2 = 0xFF1F2124.toInt(); surface3 = 0xFF2A2C31.toInt()
-            border = 0xFF26282C.toInt(); borderStrong = 0xFF3A3D43.toInt()
-            text = 0xFFE6E7E9.toInt(); text2 = 0xFFA4A7AC.toInt(); text3 = 0xFF80848B.toInt()
-            this.accent = system?.first ?: accent.dark; onAccent = 0xFF101418.toInt()
-            positive = 0xFF7FB08A.toInt(); caution = 0xFFD4A24C.toInt(); danger = 0xFFD4706C.toInt()
-            ripple = 0x1FFFFFFF; codeBg = 0xFF17181A.toInt(); inlineCode = 0xFFD9DCE0.toInt()
-            synKeyword = 0xFFC792EA.toInt(); synString = 0xFFA5D6A7.toInt(); synComment = 0xFF6F7680.toInt(); synNumber = 0xFFF0B97A.toInt()
+            // systemGray6 to systemGray3 (dark), the grays of an iPhone's sheets and grouped lists
+            bg = 0xFF1C1C1E.toInt(); surface1 = 0xFF2C2C2E.toInt(); surface2 = 0xFF3A3A3C.toInt(); surface3 = 0xFF48484A.toInt()
+            border = 0xFF38383A.toInt(); borderStrong = 0xFF545458.toInt()
+            text = 0xFFFFFFFF.toInt(); text2 = 0xFFAEAEB2.toInt(); text3 = 0xFF8E8E93.toInt()
+            this.accent = system?.first ?: accent.dark
+            positive = 0xFF30D158.toInt(); caution = 0xFFFF9F0A.toInt(); danger = 0xFFFF453A.toInt()
+            ripple = 0x1FFFFFFF; codeBg = 0xFF242426.toInt(); inlineCode = 0xFFE5E5EA.toInt()
+            synKeyword = 0xFFFF7AB2.toInt(); synString = 0xFFFC6A5D.toInt(); synComment = 0xFF7F8C98.toInt(); synNumber = 0xFFD9C97C.toInt()
+            switchOn = 0xFF30D158.toInt()
         } else {
-            bg = 0xFFF1F2F4.toInt(); surface1 = 0xFFF9FAFB.toInt(); surface2 = 0xFFFFFFFF.toInt(); surface3 = 0xFFE6E8EB.toInt()
-            border = 0xFFDDE0E4.toInt(); borderStrong = 0xFFC2C6CC.toInt()
-            text = 0xFF1A1B1D.toInt(); text2 = 0xFF51555B.toInt(); text3 = 0xFF6A6F77.toInt()
-            this.accent = system?.second ?: accent.light; onAccent = 0xFFFFFFFF.toInt()
-            positive = 0xFF2C7748.toInt(); caution = 0xFF8F6208.toInt(); danger = 0xFFB33F3A.toInt()
-            ripple = 0x16000000; codeBg = 0xFFF6F7F8.toInt(); inlineCode = 0xFF2A2C30.toInt()
-            synKeyword = 0xFF7B3FB8.toInt(); synString = 0xFF2E7D32.toInt(); synComment = 0xFF8A9099.toInt(); synNumber = 0xFFA4570F.toInt()
+            // systemGroupedBackground with white cells, systemGray5 and 4 for fills and lines
+            bg = 0xFFF2F2F7.toInt(); surface1 = 0xFFFFFFFF.toInt(); surface2 = 0xFFE9E9EE.toInt(); surface3 = 0xFFE5E5EA.toInt()
+            border = 0xFFD1D1D6.toInt(); borderStrong = 0xFFC7C7CC.toInt()
+            text = 0xFF000000.toInt(); text2 = 0xFF6C6C70.toInt(); text3 = 0xFF7C7C80.toInt()
+            this.accent = system?.second ?: accent.light
+            // the accessible (darker) tones of Apple's green, orange and red: legible as text on white
+            positive = 0xFF248A3D.toInt(); caution = 0xFFC93400.toInt(); danger = 0xFFD70015.toInt()
+            ripple = 0x16000000; codeBg = 0xFFF2F2F7.toInt(); inlineCode = 0xFF1C1C1E.toInt()
+            synKeyword = 0xFFAD3DA4.toInt(); synString = 0xFFD12F1B.toInt(); synComment = 0xFF707F8C.toInt(); synNumber = 0xFF272AD8.toInt()
+            switchOn = 0xFF34C759.toInt()
+        }
+        // white on a deep accent (Apple's blue), near black on a pale one: whichever reads better
+        onAccent = if (androidx.core.graphics.ColorUtils.calculateContrast(0xFFFFFFFF.toInt(), this.accent) >= 3.0) {
+            0xFFFFFFFF.toInt()
+        } else {
+            0xFF101418.toInt()
         }
     }
 
@@ -189,10 +203,8 @@ fun Context.pill(label: String, primary: Boolean = false, danger: Boolean = fals
         else -> Palette.text
     }, bold = true).apply {
         gravity = Gravity.CENTER
-        val r = dp(10).toFloat()
-        background = ripple(
-            if (primary) rounded(Palette.accent, r) else rounded(Palette.surface2, r, dp(1), Palette.border), r,
-        )
+        val r = dp(12).toFloat()
+        background = ripple(if (primary) rounded(Palette.accent, r) else rounded(Palette.surface2, r), r)
         setPadding(dp(20), dp(8), dp(20), dp(8))
         minHeight = dp(40)
         isClickable = true
@@ -286,16 +298,18 @@ fun Activity.topBar(title: String): LinearLayout = LinearLayout(this).apply {
     }, lp(0, WRAP, 1f))
 }
 
-/** A section's label, in sentence case: closer to its own items than to the section above. */
-fun Context.sectionTitle(s: String): TextView = text(s, 13f, Palette.text2, bold = true).apply {
-    setPadding(dp(20), dp(24), dp(20), dp(8))
+/** A section's label, as an iPhone's grouped lists have them: small gray capitals, closer to its own items. */
+fun Context.sectionTitle(s: String): TextView = text(s.uppercase(), 13f, Palette.text3).apply {
+    letterSpacing = 0.02f
+    setPadding(dp(32), dp(24), dp(32), dp(6))
 }
 
 fun Context.card(): LinearLayout = LinearLayout(this).apply {
     orientation = LinearLayout.VERTICAL
-    background = rounded(Palette.surface1, dp(20).toFloat(), dp(1), Palette.border)
-    setPadding(dp(18), dp(16), dp(18), dp(16))
-    layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { setMargins(dp(14), dp(6), dp(14), dp(6)) }
+    // an iPhone's inset grouped cell: rounded 12, no outline, 16 from the screen's edges
+    background = rounded(Palette.surface1, dp(12).toFloat())
+    setPadding(dp(16), dp(14), dp(16), dp(14))
+    layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { setMargins(dp(16), dp(6), dp(16), dp(6)) }
 }
 
 /**

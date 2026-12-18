@@ -45,6 +45,9 @@ enum class PictureDetail(val label: String, val maxSide: Int, val maxTokens: Int
 }
 
 enum class Accent(val label: String, val dark: Int, val light: Int) {
+    // Apple's system blue and graphite, as on an iPhone in dark and light mode
+    BLUE("Blue", 0xFF0A84FF.toInt(), 0xFF007AFF.toInt()),
+    GRAPHITE("Graphite", 0xFFAEAEB2.toInt(), 0xFF636366.toInt()),
     SLATE("Slate", 0xFF8FA9C7.toInt(), 0xFF3C5F86.toInt()),
     TEAL("Teal", 0xFF6CC4B8.toInt(), 0xFF1D766E.toInt()),
     GREEN("Green", 0xFF86C792.toInt(), 0xFF2C7748.toInt()),
@@ -263,6 +266,11 @@ class Settings(context: Context) {
     fun pictureSteps(id: String, def: Int): Int = int("picture_steps_$id", def)
     fun setPictureSteps(id: String, n: Int) = put("picture_steps_$id", n)
 
+    /** A video's length in frames (Wan makes 4n + 1; 16 a second). */
+    var videoFrames: Int
+        get() = int("video_frames", 17)
+        set(v) = put("video_frames", v)
+
     /** 0 square, 1 portrait, 2 landscape. */
     var pictureShape: Int
         get() = int("picture_shape", 0)
@@ -317,7 +325,7 @@ class Settings(context: Context) {
         get() = runCatching { ThemeMode.valueOf(str("theme", "DARK")) }.getOrDefault(ThemeMode.DARK)
         set(v) = put("theme", v.name)
     var accent: Accent
-        get() = runCatching { Accent.valueOf(str("accent", "SLATE")) }.getOrDefault(Accent.SLATE)
+        get() = runCatching { Accent.valueOf(str("accent", "BLUE")) }.getOrDefault(Accent.BLUE)
         set(v) = put("accent", v.name)
 
     // ---- privacy

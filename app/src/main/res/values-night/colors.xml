@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg">#131415</color>
-    <color name="surface_1">#1B1C1E</color>
-    <color name="surface_2">#242629</color>
-    <color name="text_primary">#E6E7E9</color>
-    <color name="text_secondary">#A4A7AC</color>
-    <color name="text_tertiary">#70747A</color>
-    <color name="accent">#8FA9C7</color>
+    <!-- Apple's dark mode grays -->
+    <color name="bg">#1C1C1E</color>
+    <color name="surface_1">#2C2C2E</color>
+    <color name="surface_2">#2C2C2E</color>
+    <color name="text_primary">#FFFFFF</color>
+    <color name="text_secondary">#AEAEB2</color>
+    <color name="text_tertiary">#8E8E93</color>
+    <color name="accent">#0A84FF</color>
     <color name="ripple">#1FFFFFFF</color>
     <color name="launcher_background">#1B1C1E</color>
 </resources>
