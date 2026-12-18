@@ -46,6 +46,7 @@ TEACHER = "yolo11x-pose.pt"
 TEACHER_IMGSZ = 960
 PERSON_CONF = 0.30
 FACE_KP_CONF = 0.35
+LABEL_CONF = 0.45  # boxes the teacher is less sure of are mostly HUD icons, effects or the player
 NEG_PER_POS = 0.5  # enemy-free frames kept for training, per frame with enemies
 DENSE_OFFSETS = {"m": -0.5, "p": 0.5}  # seconds around each training frame with enemies
 STEP = 1.5  # seconds between first-pass frames (fps=2/3)
@@ -168,6 +169,29 @@ def label_frames():
             print(f"labeled {i}/{len(todo)}", flush=True)
 
 
+def is_own_closeup(cx, cy, w, h):
+    """The player's own character when the camera is close: aiming, Clash Squad rooms, the
+    round and BOOYAH screens. It is then big (over 42% of the frame tall) and left of center,
+    where a real enemy that close almost never is."""
+    return h >= 0.42 and cx < 0.45
+
+
+def confident(lab):
+    """A frame's label rows the teacher was at least LABEL_CONF sure of, without the player's
+    close-up character. Each head row follows its body row, so a dropped body drops its head."""
+    keep, drop_head = [], False
+    for r in (l.split() for l in lab.read_text().splitlines() if l.strip()):
+        cls, (x, y, w, h), conf = r[0], map(float, r[1:5]), float(r[5])
+        if cls == "1":
+            if not drop_head and conf >= LABEL_CONF:
+                keep.append(" ".join(r[:5]))
+            continue
+        drop_head = conf < LABEL_CONF or is_own_closeup(x, y, w, h)
+        if not drop_head:
+            keep.append(" ".join(r[:5]))
+    return keep
+
+
 def split():
     """Hard-link frames and labels into images/{train,val} and labels/{train,val}."""
     import shutil
@@ -177,7 +201,7 @@ def split():
     pos, neg, val = [], [], []
     for lab in sorted(LABELS.glob("*.txt")):
         video = video_of(lab.stem)
-        has = bool(lab.read_text().strip())
+        has = bool(confident(lab))
         (val if video in VAL_VIDEOS else pos if has else neg).append(lab.stem)
     random.Random(0).shuffle(neg)
     train = pos + neg[: int(len(pos) * NEG_PER_POS)]
@@ -186,7 +210,7 @@ def split():
         (V2 / "labels" / part).mkdir(parents=True)
         for s in stems:
             (V2 / "images" / part / f"{s}.jpg").hardlink_to(FRAMES / f"{s}.jpg")
-            rows = [" ".join(l.split()[:5]) for l in (LABELS / f"{s}.txt").read_text().splitlines()]
+            rows = confident(LABELS / f"{s}.txt")
             (V2 / "labels" / part / f"{s}.txt").write_text("".join(r + "\n" for r in rows))
 
     yaml = HERE / "data_v2.yaml"
@@ -203,7 +227,7 @@ def split():
 def sheet(n, out):
     from PIL import Image, ImageDraw
 
-    labs = [p for p in sorted(LABELS.glob("*.txt")) if p.read_text().strip()]
+    labs = [p for p in sorted(LABELS.glob("*.txt")) if confident(p)]
     random.Random(1).shuffle(labs)
     W, H = 480, 270
     img = Image.new("RGB", (W * 4, H * ((n + 3) // 4)))
@@ -212,6 +236,8 @@ def sheet(n, out):
         d = ImageDraw.Draw(im)
         for line in lab.read_text().splitlines():
             c, x, y, w, h, conf = line.split()
+            if float(conf) < LABEL_CONF:
+                continue
             x, y, w, h = (float(v) for v in (x, y, w, h))
             d.rectangle([(x - w / 2) * W, (y - h / 2) * H, (x + w / 2) * W, (y + h / 2) * H],
                         outline=(255, 0, 0) if c == "1" else (0, 255, 0), width=2)
