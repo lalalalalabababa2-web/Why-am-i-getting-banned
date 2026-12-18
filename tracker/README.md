@@ -2,17 +2,20 @@
 
 A small YOLO11n detector, fine-tuned on Free Fire match footage, that finds enemy heads and
 bodies, plus a script that tracks them across frames with a numbered ID per enemy. It runs on a
-recording, a screenshot, or a live part of your screen. The Android app that draws the boxes
-over the game on the phone is in [`../ffoverlay`](../ffoverlay).
+recording, a screenshot, or a live part of your screen.
+
+**On the phone, use the Android app in [`../ffoverlay`](../ffoverlay)**: it runs this model on
+the phone and draws the boxes over the game. Everything below is for training the model and
+for running it on a computer.
 
 | | |
 |---|---|
 | Model | YOLO11n (Ultralytics), 2 classes: `enemy_body`, `enemy_head` |
 | Input size | 416 px |
 | Language | Python 3.10+ |
-| Runs on | macOS on Apple silicon (Apple GPU through `mps`), also Linux/Windows on CPU or CUDA |
+| Runs on | Android through the app; on a computer, Linux/Windows/macOS on CPU, CUDA or Apple GPU |
 
-## Setup (M3 Air)
+## Setup (computer)
 
 ```sh
 cd tracker
@@ -25,7 +28,7 @@ The trained weights are in `weights/ff_head.pt`.
 ## Track
 
 ```sh
-# a recording (screen-record a match on your phone, AirDrop it over)
+# a recording (a screen recording of a match, copied to the computer)
 python track.py --source match.mp4 --save match_tracked.mp4
 
 # one screenshot
@@ -53,8 +56,8 @@ python train.py            # uses the Apple GPU on an M-series Mac
 python export_android.py   # weights/ff_head.pt -> the Android app's model
 ```
 
-On the M3, `train.py` uses the Apple GPU and should be several times faster than the 4-core CPU
-the shipped weights were trained on. `--epochs` and `--imgsz` are the main knobs.
+On a Mac with Apple silicon or a CUDA GPU, `train.py` uses the GPU and is several times faster
+than the 4-core CPU the shipped weights were trained on. `--epochs` and `--imgsz` are the main knobs.
 
 It saves a checkpoint every 500 training images (`--ckpt-every`) to
 `runs/ff_head/checkpoints/img_0000512.pt`, `img_0001008.pt`, … plus `latest.pt`. Each one
