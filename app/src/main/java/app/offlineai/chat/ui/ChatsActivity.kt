@@ -149,15 +149,22 @@ class ChatsActivity : AppCompatActivity() {
         val ordered = if (query.isBlank()) pinned + chats.filter { it.id !in pins } else chats
         val now = System.currentTimeMillis()
         var heading = ""
+        var first = true
         ordered.forEach { c ->
             val isPinned = c.id in pins
+            var newSection = first
             if (query.isBlank()) {
                 val h = if (isPinned) "Pinned" else ChatDates.section(c.updatedAt, now)
                 if (h != heading) {
                     heading = h
+                    newSection = true
                     content.addView(sectionTitle(h).apply { isAccessibilityHeading = true })
                 }
             }
+            // a hairline between chats of one section, from where the text starts, as in a phone's own lists
+            if (!newSection) content.addView(android.view.View(this).apply { setBackgroundColor(Palette.border) },
+                lp(MATCH, 1).apply { marginStart = dp(20) })
+            first = false
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL

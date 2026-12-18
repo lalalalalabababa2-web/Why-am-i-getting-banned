@@ -1467,7 +1467,13 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
             val image = ImageView(this).apply {
                 adjustViewBounds = true
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                setImageBitmap(BitmapFactory.decodeFile(p.file.path))
+                // a 4 times bigger picture is 3000 px: read at the screen's width, off the main thread
+                val side = resources.displayMetrics.widthPixels
+                if (p.width > 0) minimumHeight = (side - dp(48)) * p.height / p.width
+                this@PicturesActivity.background.execute {
+                    val b = PhotoViewer.decode(p, side)
+                    main.post { if (!isDestroyed) setImageBitmap(b) }
+                }
                 background = rounded(Palette.surface2, dp(20).toFloat())
                 clipToOutline = true
                 contentDescription = "See it full screen"
