@@ -1,10 +1,11 @@
 """Fine-tune YOLO11n on Free Fire frames to find enemy heads and bodies.
 
-    python get_data.py
+    python autolabel.py              # v2 data: ~10,000 frames labeled by a pose model
     python train.py                  # Apple GPU on an M-series Mac, else CPU
     python train.py --epochs 40 --imgsz 640
+    python train.py --data data.yaml --name ff_head_v1   # v1: get_data.py's cleaned labels
 
-Writes a checkpoint every --ckpt-every training images to runs/ff_head/checkpoints/
+Writes a checkpoint every --ckpt-every training images to runs/<name>/checkpoints/
 (img_000512.pt, img_001024.pt, ... and latest.pt), plus Ultralytics' own best.pt and
 last.pt at each epoch end. The best one is copied to weights/ff_head.pt at the end.
 Any checkpoint loads like normal weights: python track.py --weights <checkpoint>.
@@ -76,11 +77,14 @@ def main():
     ap.add_argument("--model", default="yolo11n.pt",
                     help="starting weights; downloaded by Ultralytics if missing")
     ap.add_argument("--device", default=None)
+    ap.add_argument("--data", default=str(HERE / "data_v2.yaml"),
+                    help="data_v2.yaml (autolabel.py) or data.yaml (get_data.py)")
+    ap.add_argument("--name", default="ff_head_v2", help="run folder under runs/")
     args = ap.parse_args()
 
-    data = HERE / "data.yaml"
+    data = Path(args.data)
     if not data.exists():
-        raise SystemExit("run get_data.py first")
+        raise SystemExit(f"{data} is missing: run autolabel.py (or get_data.py for data.yaml)")
 
     model = YOLO(args.model)
     model.add_callback("on_train_epoch_start", reset_batches)
@@ -96,11 +100,11 @@ def main():
         close_mosaic=5,   # last epochs on plain frames, closer to what it sees live
         patience=8,
         project=str(HERE / "runs"),
-        name="ff_head",
+        name=args.name,
         exist_ok=True,
     )
 
-    best = HERE / "runs" / "ff_head" / "weights" / "best.pt"
+    best = HERE / "runs" / args.name / "weights" / "best.pt"
     (HERE / "weights").mkdir(exist_ok=True)
     shutil.copy(best, HERE / "weights" / "ff_head.pt")
     print(f"saved {HERE / 'weights' / 'ff_head.pt'}")

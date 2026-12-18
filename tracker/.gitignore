@@ -5,3 +5,4 @@ train_list.txt
 *.mp4
 *_tracked.jpg
 __pycache__/
+data_v2.yaml
