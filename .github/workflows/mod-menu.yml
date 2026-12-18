@@ -9,33 +9,33 @@ permissions:
   contents: read
 
 jobs:
+  # Hosted Mac runners are VMs with no OpenGL ("NSGL: Failed to find a suitable pixel format"),
+  # so here the Mac build is compiled and linked only; a real Mac runs it.
   macos:
-    name: macOS (Apple silicon)
+    name: macOS build (Apple silicon)
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-
       - name: Build
         run: |
           cmake -S mod-menu -B mod-menu/build
           cmake --build mod-menu/build -j 3
+          file mod-menu/build/menu
 
+  # The same code run for real, on a virtual display.
+  linux:
+    name: Linux build and selftest
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Packages
+        run: sudo apt-get update -q && sudo apt-get install -y -q libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev xvfb
+      - name: Build
+        run: |
+          cmake -S mod-menu -B mod-menu/build
+          cmake --build mod-menu/build -j 4
       # Opens the window, clicks through every tab, round-trips a config, exits non-zero on failure.
       - name: Selftest
-        run: mod-menu/build/menu --selftest
-
-      - name: Screenshot
-        continue-on-error: true
-        run: |
-          mod-menu/build/menu &
-          sleep 4
-          screencapture -x menu-macos.png
-          kill %1
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: mod-menu-macos
-          path: menu-macos.png
-          if-no-files-found: ignore
-          retention-days: 7
+        run: xvfb-run -a mod-menu/build/menu --selftest
