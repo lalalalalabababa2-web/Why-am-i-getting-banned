@@ -18,6 +18,13 @@ object PictureEngine {
     @JvmStatic private external fun nativeLastError(): ByteArray
     @JvmStatic private external fun nativeGenerate(request: ByteArray, listener: PictureListener?): IntArray?
     @JvmStatic private external fun nativeUpscale(spec: ByteArray, threads: Int): IntArray?
+    @JvmStatic private external fun nativeUpscaleProgress(): Long
+
+    /** Parts (tiles) done and in all while a picture is being made bigger; (0, 0) before the first. */
+    fun upscaleProgress(): Pair<Int, Int> {
+        val v = try { nativeUpscaleProgress() } catch (_: Throwable) { 0L }
+        return (v ushr 32).toInt() to (v and 0xFFFFFFFFL).toInt()
+    }
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "pictures").apply { priority = Thread.MAX_PRIORITY } }
     private val main = Handler(Looper.getMainLooper())

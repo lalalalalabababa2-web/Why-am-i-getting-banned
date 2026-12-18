@@ -25,6 +25,14 @@ sd_ctx_t *          g_ctx = nullptr;
 std::string         g_key;
 std::string         g_error;
 std::atomic<bool>   g_busy{false};
+// How far making a picture bigger has got, in tiles (sd.cpp reports each through its plain progress callback).
+std::atomic<int>    g_up_done{0};
+std::atomic<int>    g_up_total{0};
+
+void upscale_progress(int step, int steps, float, void *) {
+    g_up_done.store(step);
+    g_up_total.store(steps);
+}
 std::mutex          g_mu;
 
 // While a picture is being made: who hears about its progress (only from the thread making it).
@@ -411,6 +419,12 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeGenerate(JNIEnv * env, jclass
     return out;
 }
 
+// Tiles done and in all while a picture is being made bigger, as (done << 32) | total.
+JNIEXPORT jlong JNICALL
+Java_app_offlineai_chat_engine_PictureEngine_nativeUpscaleProgress(JNIEnv *, jclass) {
+    return ((jlong) g_up_done.load() << 32) | (jlong) (uint32_t) g_up_total.load();
+}
+
 // Makes a picture bigger with an ESRGAN model (4x for Real-ESRGAN). [jspec] is JSON: "model" (the
 // .pth or .safetensors file) and the picture as raw RGB: "path", "width", "height". Returns
 // [width, height, pixels...] or null (why: nativeLastError).
@@ -433,9 +447,13 @@ Java_app_offlineai_chat_engine_PictureEngine_nativeUpscale(JNIEnv * env, jclass,
     }
     const int factor = std::max(1, get_upscale_factor(up));
     sd_image_generation_result_t * res = nullptr;
+    g_up_done.store(0);
+    g_up_total.store(0);
+    sd_set_progress_callback(upscale_progress, nullptr);
     g_busy.store(true);
     const bool ok = upscale(up, raw.im, (uint32_t) factor, &res);
     g_busy.store(false);
+    sd_set_progress_callback(nullptr, nullptr);
     free_upscaler_ctx(up);
     if (!ok || !res || res->count < 1 || !res->items[0].image.data) {
         if (res) free_sd_image_generation_result(res);

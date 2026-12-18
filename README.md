@@ -53,8 +53,12 @@ browser when Android asks. New builds install over old ones and keep models and 
   or a lot of change; FLUX.2 klein takes it as a reference and an instruction). The More chip makes
   up to four at a time with different seeds, sets guidance and words to keep out, and *Skip similar
   steps* (on by default) uses stable-diffusion.cpp's spectrum cache to skip steps that would change
-  little, for 10 steps or more. An open picture can be made 4 times bigger with Real-ESRGAN x4plus
-  (a 67 MB helper downloaded once), or used as the photo for the next one.
+  little, for 10 steps or more (Stable Diffusion 1.5 at 20 steps, 512 px: 242 s to 135 s on four
+  x86 cores, a different but equally clean picture; DreamShaper DMD2 at 12 steps on four ARM cores:
+  216 s to 146 s). An open picture up to 768 x 768 can be made 4 times bigger with Real-ESRGAN
+  x4plus (a 67 MB helper downloaded once, 128 px tiles, under 0.5 GB of memory; 512 px took 9.7
+  minutes on four ARM cores in CI, so the app shows its progress and time left), or used as the
+  photo for the next one.
 - **Phones together**: a model too big for one phone runs across two (or more) phones on the same
   Wi-Fi, or with one phone on the other's hotspot. On the second phone: Settings, Phones together,
   *Let another phone use this one*; it shows a 6-digit code. On this phone the other one shows up

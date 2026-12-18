@@ -108,6 +108,7 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     private val poll = object : Runnable {
         override fun run() {
             refreshSetup()
+            showUpscaleProgress()
             main.postDelayed(this, 1000)
         }
     }
@@ -1001,8 +1002,6 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
 
     // ------------------------------------------------------------------ making a picture bigger
 
-    private var upscaling = false
-
     private fun upscale(p: Picture) {
         val model = File(app.models.dir, PictureCatalog.UPSCALER_KEY)
         if (!model.isFile) {
@@ -1028,21 +1027,44 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
         }
         val src = BitmapFactory.decodeFile(p.file.path) ?: run { toast("It could not be opened."); return }
         upscaling = true
+        upscaleStarted = System.currentTimeMillis()
         status.text = "Making it 4 times bigger…"
-        val t0 = System.currentTimeMillis()
+        val store = app.pictures
+        val appContext = applicationContext
         PictureEngine.upscale(model, src, app.threadsNow(), app.cacheDir) { big, error ->
             upscaling = false
-            if (isDestroyed) return@upscale
+            // kept even when this screen was closed meanwhile: it can take many minutes
+            val ms = System.currentTimeMillis() - upscaleStarted
+            if (big != null) store.save(big, p.prompt, p.style, p.model + " · 4×", p.seed, ms, p.steps)
+            if (isDestroyed) {
+                android.widget.Toast.makeText(appContext, if (big == null) "The picture could not be made bigger." else
+                    "The picture made 4 times bigger is in Pictures.", android.widget.Toast.LENGTH_LONG).show()
+                return@upscale
+            }
             if (big == null) {
                 status.text = ""
                 AlertDialog.Builder(this).setTitle("It could not be made bigger").setMessage(error).setPositiveButton("OK", null).show()
                 return@upscale
             }
-            val ms = System.currentTimeMillis() - t0
-            app.pictures.save(big, p.prompt, p.style, p.model + " · 4×", p.seed, ms, p.steps)
-            status.text = "Made 4 times bigger: ${big.width} × ${big.height} in %.0f s".format(ms / 1000.0)
+            status.text = "Made 4 times bigger: ${big.width} × ${big.height} in ${minutesText(ms / 1000)}"
             onPicturesChanged()
         }
+    }
+
+    /** While a picture is being made bigger: how far, in the status line (called every second). */
+    private fun showUpscaleProgress() {
+        if (!upscaling) return
+        val (done, total) = PictureEngine.upscaleProgress()
+        val gone = (System.currentTimeMillis() - upscaleStarted) / 1000
+        status.text = if (total <= 0 || done <= 0) "Making it 4 times bigger…" else {
+            val left = gone * (total - done) / done
+            "Making it 4 times bigger: part $done of $total, about ${minutesText(left)} left"
+        }
+    }
+
+    private fun minutesText(seconds: Long): String = when {
+        seconds < 90 -> "${maxOf(1L, seconds)} s"
+        else -> "${(seconds + 30) / 60} minutes"
     }
 
     /** Starts [upscale] once the helper has downloaded (checks every 2 s for up to 10 minutes). */
@@ -1453,11 +1475,13 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
                     }
                 }
             }
-            if (maxOf(p.width, p.height) <= 1024) {
+            if (p.width.toLong() * p.height <= UPSCALE_MAX_PIXELS) {
                 val have = File(app.models.dir, PictureCatalog.UPSCALER_KEY).isFile
+                // measured: 512 x 512 in 580 s on four ARM cores (CI), in proportion to the pixels
+                val est = (UPSCALE_SECONDS_512 * p.width * p.height / (512.0 * 512.0) * 4 / maxOf(1, app.threadsNow())).toLong()
                 sheet.item("Make it 4 times bigger", R.drawable.ic_add,
-                    "${p.width * 4} × ${p.height * 4}, sharper; " + if (have) "takes a few minutes" else
-                        "downloads a ${ModelStore.formatBytes(PictureCatalog.UPSCALER_BYTES)} helper once (Real-ESRGAN)") { upscale(p) }
+                    "${p.width * 4} × ${p.height * 4}, sharper; about ${minutesText(est)}" + if (have) "" else
+                        ", after a ${ModelStore.formatBytes(PictureCatalog.UPSCALER_BYTES)} download once (Real-ESRGAN)") { upscale(p) }
             }
         }
         sheet.item("Delete", R.drawable.ic_close, danger = true) {
@@ -1585,6 +1609,12 @@ class PicturesActivity : AppCompatActivity(), PictureJobs.Listener {
     }
 
     companion object {
+        /** One picture made bigger at a time, kept across this screen being closed and opened. */
+        @Volatile private var upscaling = false
+        @Volatile private var upscaleStarted = 0L
+        /** Up to 768 x 768: about 20 minutes on four cores, already long. */
+        private const val UPSCALE_MAX_PIXELS = 768L * 768
+        private const val UPSCALE_SECONDS_512 = 580.0
         const val EXTRA_PROMPT = "prompt"
 
         /** How much a picture made from a photo may change it: name, what it means. */
