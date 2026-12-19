@@ -9,8 +9,18 @@ distribution at every token it wrote: reverse KL over the teacher's top tokens p
 mistakes Bit actually makes, where it makes them, instead of showing it answers it couldn't have written.
 
 The two share a tokenizer: Qwen4's tokenizer-compat files are Qwen3.5's (Bit's base) id for id, so the teacher's
-token ids are Bit's. Each reads its own no-thinking chat format (Bit's prompt is what the app sends; the teacher's has
-its "Reasoning effort is set to off." system line), followed by the same answer tokens.
+token ids are Bit's. Each reads its own chat format (Bit's prompt is what the app sends; the teacher's has its
+"Reasoning effort is set to off." system line, or "high" for the thinking rows), followed by the same answer tokens.
+
+Reasoning: the "reason" rows (marked "think") are asked with thinking on, as the app's Think button does. Bit thinks,
+and the teacher scores every thought token as well as the answer. The two lay out a thought differently (Bit:
+"<think>\n...\n</think>\n\n", Qwen4: "<think>...</think>"), so the tokens just before and just after "</think>" are
+left out of the loss; "</think>" itself is kept, since where to stop thinking is the teacher's to teach.
+
+Looped layers: a second student, trained after the first on the same teacher scores, runs one block of its layers
+twice in a row with the same weights (DEST/loop.txt, e.g. "12-19x2": layers 12 to 19, twice). It gets more compute per
+token from the same parameters. Its LoRA is shared by both passes, so merged, the repeated layers stay one set of
+weights: lora_loop.safetensors. Blocks of whole groups of four keep Qwen3.5's three-linear-one-full layer pattern.
 
 Prompts (bit4b/distill-in/prompts.jsonl, built by bit_distill_prompts.py): training splits only, decontaminated
 against every check set; GSM8K, MBPP, CoEdIT, Tatoeba, ARC claims and Dolly chat prompts. No fact questions: a teacher
@@ -27,18 +37,20 @@ is there and carries on):
   train    a rank-16 LoRA (alpha 32, merge at 1.0) on BASE in fp16, one copy per T4 with their gradients summed, one
            epoch; lora_distill.safetensors every DISTILL_SAVE steps, lora_distill_half.safetensors at half way
 Uploads to DEST: samples.jsonl, scores.bin, lora_distill.safetensors, lora_distill_half.safetensors, opt.pt,
-state.json, stats.json, distill.log ("DISTILL DONE" at the end).
+lora_loop.safetensors, opt_loop.pt, state.json, stats.json, distill.log ("DISTILL DONE" at the end).
 
 Steering from the work repo, without touching the notebook: DEST/base.txt (required: the merged Bit folder to distil,
-e.g. bit4b/rl1; the run waits for it) and DEST/budget_h.txt (the GPU hours left this week).
+e.g. bit4b/rl1; the run waits for it), DEST/budget_h.txt (the GPU hours left this week) and DEST/loop.txt (the
+looped student's block, or "off").
 Env: BUDGET_H (11.3), WORK (/kaggle/working), BIG (/tmp/distill: the large downloads), DEST (bit4b/distill),
 NO_UPLOAD=1, LLAMA_REF (master), DISTILL_BASE (used when there is no base.txt), DISTILL_N (2 answers per prompt),
 DISTILL_TEMP (0.9), DISTILL_LR (5e-5), DISTILL_ACCUM (16 sequences per step), DISTILL_TOPK (16), DISTILL_MAXLEN
-(1024), DISTILL_SAVE (25), DISTILL_TEACHER (UD-Q4_K_M).
+(1024; DISTILL_MAXLEN_THINK 2048 for the thinking rows), DISTILL_SAVE (25), DISTILL_TEACHER (UD-Q4_K_M), DISTILL_LOOP.
 Local dry run: SMOKE=1 (the first SMOKE_N prompts; Bit itself as the teacher, or the GGUF in SMOKE_TEACHER) with
 MODEL_DIR, LLAMA_BIN (a folder with llama-server and llama-teacher-score), LLAMA_SRC (a llama.cpp checkout, for its
 GGUF converter), PROMPTS, TS_CPP.
 """
+import gc
 import json
 import math
 import os
@@ -64,6 +76,7 @@ BUDGET = float(E("BUDGET_H", "11.3"))
 N, TEMP = int(E("DISTILL_N", "2")), float(E("DISTILL_TEMP", "0.9"))
 LR, ACCUM = float(E("DISTILL_LR", "5e-5")), int(E("DISTILL_ACCUM", "16"))
 TOPK, MAXLEN, SAVE = int(E("DISTILL_TOPK", "16")), int(E("DISTILL_MAXLEN", "1024")), int(E("DISTILL_SAVE", "25"))
+MAXLEN_THINK, CHUNK = int(E("DISTILL_MAXLEN_THINK", "2048")), 256     # CHUNK: answer tokens per piece of the loss
 TEACHER_REPO, TEACHER = "unsloth/Qwen4-35B-A3B-GGUF", E("DISTILL_TEACHER", "UD-Q4_K_M")
 QUANTS = ["UD-Q4_K_XL", "UD-Q4_K_M", "UD-Q4_K_S", "UD-IQ4_NL", "UD-IQ4_XS"]     # largest first: the fallbacks
 LLAMA_REF = E("LLAMA_REF", "master")
@@ -89,7 +102,8 @@ from transformers import AutoModelForImageTextToText, AutoTokenizer  # noqa: E40
 api = HfApi(token=TOK)
 F = {k: os.path.join(WORK, v) for k, v in dict(
     samples="samples.jsonl", scores="scores.bin", lora="lora_distill.safetensors", half="lora_distill_half.safetensors",
-    opt="opt.pt", state="state.json", stats="stats.json", log="distill.log").items()}
+    opt="opt.pt", lora_loop="lora_loop.safetensors", opt_loop="opt_loop.pt", state="state.json", stats="stats.json",
+    log="distill.log").items()}
 
 # ---------------------------------------------------------------- carry on from the last session
 if not NO_UPLOAD and not os.path.exists(F["state"]):
@@ -182,9 +196,10 @@ def free_gb(path):
 
 BUDGET = float(setting("budget_h.txt", BUDGET))
 BASE = setting("base.txt", E("DISTILL_BASE", "smoke" if SMOKE else ""))
+LOOP = E("DISTILL_LOOP", "1-2x2" if SMOKE else "16-19x2")      # DEST/loop.txt, read when the looped student starts
 if not BASE:
     raise SystemExit(f"{DEST}/base.txt (which Bit to distil) is not in the work repo yet: nothing to do until it is")
-state = json.load(open(F["state"])) if os.path.exists(F["state"]) else {"base": BASE, "step": 0}
+state = json.load(open(F["state"])) if os.path.exists(F["state"]) else {"base": BASE}
 if state["base"] != BASE:
     raise SystemExit(f"{DEST} holds a run on {state['base']}, not {BASE}: give this run another DEST")
 
@@ -212,19 +227,19 @@ def get_base():
 
 get_base()
 tok = AutoTokenizer.from_pretrained(MD)
-END = tok.convert_tokens_to_ids("<|im_end|>")
+END, THINK_END = tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("</think>")
 ROWS = jsonl(fetch("prompts.jsonl", "PROMPTS"))
 if SMOKE:
     ROWS = ROWS[:int(E("SMOKE_N", "24"))]
 
 
-def chat_ids(msgs, template=None):
-    p = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False,
+def chat_ids(msgs, template=None, think=False):
+    p = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=think,
                                 **({"chat_template": template} if template else {}))
     return tok(p, add_special_tokens=False)["input_ids"]
 
 
-P = [chat_ids(r["msgs"]) for r in ROWS]
+P = [chat_ids(r["msgs"], think=r.get("think", False)) for r in ROWS]
 log(f"{len(ROWS)} prompts:", {k: sum(r["kind"] == k for r in ROWS) for k in sorted({r["kind"] for r in ROWS})})
 
 
@@ -283,7 +298,7 @@ def post(port, path, body, timeout=3600):
 
 def start_server(binary, model, port, gpu, slots):
     args = [binary, "-m", model, "--host", "127.0.0.1", "--port", str(port), "-np", str(slots), "-c",
-            str(slots * 2048), "--no-webui"] + (["-ngl", "999"] if CUDA else ["-t", str(max(1, (os.cpu_count() or 4) // 2))])
+            str(slots * 2304), "--no-webui"] + (["-ngl", "999"] if CUDA else ["-t", str(max(1, (os.cpu_count() or 4) // 2))])
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu)) if CUDA else None
     logf = f"{BIG}/server{port}.log"
     log("$", " ".join(args))
@@ -387,7 +402,7 @@ def score(score_bin):
         f.write(struct.pack("<i", len(S)))
         for r in S:
             if r["i"] not in TP:
-                TP[r["i"]] = chat_ids(ROWS[r["i"]]["msgs"], tmpl)
+                TP[r["i"]] = chat_ids(ROWS[r["i"]]["msgs"], tmpl, think=ROWS[r["i"]].get("think", False))
             ids = TP[r["i"]] + r["ids"]
             f.write(struct.pack("<ii", len(ids), len(TP[r["i"]])))
             f.write(struct.pack(f"<{len(ids)}i", *ids))
@@ -445,7 +460,13 @@ def load_scored():
         m = len(r["ids"])
         rec = arr[pos:pos + m * (1 + 2 * k)].reshape(m, 1 + 2 * k)
         pos += m * (1 + 2 * k)
-        ex.append({"kind": r["kind"], "p": P[r["i"]], "a": r["ids"], "lp": rec[:, 0].copy(),
+        w = np.ones(m, dtype=np.float32)               # the loss weight per answer token
+        for j in np.nonzero(np.array(r["ids"]) == THINK_END)[0]:
+            w[max(0, j - 1)] = 0                        # the layouts differ around "</think>": see the top
+            if j + 1 < m:
+                w[j + 1] = 0
+        ex.append({"kind": r["kind"], "p": P[r["i"]], "a": r["ids"], "lp": rec[:, 0].copy(), "w": w,
+                   "think": ROWS[r["i"]].get("think", False),
                    "tid": rec[:, 1:1 + k].copy().view(np.int32), "tlp": rec[:, 1 + k:].copy()})
     assert pos == arr.size, (pos, arr.size)
     return ex
@@ -523,8 +544,63 @@ def rkl(logits, tid, tlp):
     return (ps * (s - tlp) * ok).sum(1) + rest_s * (rest_s.log() - rest_t.log())
 
 
-def train():
-    ex = [e for e in load_scored() if len(e["p"]) + len(e["a"]) <= MAXLEN]
+def loop_order(n, spec):
+    """The layer order for spec "a-bxR": layers a..b run R times in a row, the rest once."""
+    a, b = map(int, spec.split("x")[0].split("-"))
+    r = int(spec.split("x")[1])
+    assert 0 <= a <= b < n and r >= 1, spec
+    return list(range(b + 1)) + list(range(a, b + 1)) * (r - 1) + list(range(b + 1, n))
+
+
+def apply_loop(m, spec):
+    """Run a block of Bit's layers again: the same layer objects, so the same weights (and LoRAs), each pass."""
+    lm = m.model.language_model
+    c = lm.config
+    order = loop_order(c.num_hidden_layers, spec)
+    types = list(c.layer_types)
+    lm.layers = torch.nn.ModuleList([lm.layers[j] for j in order])
+    c.num_hidden_layers, c.layer_types = len(order), [types[j] for j in order]
+    return order
+
+
+def _piece(head, h, tid, tlp, w):
+    return (rkl(head(h), tid, tlp) * w).sum()
+
+
+def answer_kl(m, e, d):
+    """The weighted KL summed over the answer's tokens. The logits are made CHUNK tokens at a time and made again for
+    the backward pass, so a long thought (248k-token vocabulary) never holds them all at once."""
+    ids = torch.tensor([e["p"] + e["a"]], device=d)
+    n_p = len(e["p"])
+    with torch.autocast(d.type, dtype=HALF, enabled=CUDA):
+        h = m.model(input_ids=ids).last_hidden_state[0, n_p - 1:-1]       # the positions that predict the answer
+        tid, tlp = torch.from_numpy(e["tid"]).long().to(d), torch.from_numpy(e["tlp"]).to(d)
+        w = torch.from_numpy(e["w"]).to(d)
+        total = 0
+        for s in range(0, h.shape[0], CHUNK):
+            sl = slice(s, s + CHUNK)
+            total = total + torch.utils.checkpoint.checkpoint(_piece, m.lm_head, h[sl], tid[sl], tlp[sl], w[sl],
+                                                              use_reentrant=False)
+    return total
+
+
+ARMS = {"plain": ("lora", "opt"), "loop": ("lora_loop", "opt_loop")}
+
+
+def train(arm):
+    fk, ok_ = ARMS[arm]
+    st = state.setdefault(arm, {"step": 0})
+    if st.get("done"):
+        log(f"{arm}: done already")
+        return
+    spec = None
+    if arm == "loop":                         # read now, so it can be set while the run is going; kept once started
+        spec = st.get("spec") or setting("loop.txt", LOOP)
+        if spec == "off":
+            log("loop: off (DEST/loop.txt)")
+            return
+        st["spec"] = spec
+    ex = [e for e in load_scored() if len(e["p"]) + len(e["a"]) <= (MAXLEN_THINK if e["think"] else MAXLEN)]
     if "agreement" not in state:
         state["agreement"] = agreement(ex)
         save_state()
@@ -534,56 +610,56 @@ def train():
         log(f"  {kind:10s}", v)
     devs = [torch.device(f"cuda:{g}") for g in range(min(2, NGPU))] or [torch.device("cpu")]
     models = [build_student(d) for d in devs]
-    init = load_file(F["lora"]) if os.path.exists(F["lora"]) else new_lora(models[0])
+    init = load_file(F[fk]) if os.path.exists(F[fk]) else new_lora(models[0])
     names = sorted(k[:-len(".lora_a")] for k in init if k.endswith(".lora_a"))
     reps = [(m, {n: LoRA(m.get_submodule(n), init[n + ".lora_a"].float().to(d), init[n + ".lora_b"].float().to(d))
                  for n in names}) for m, d in zip(models, devs)]
+    if spec:                                  # after the LoRAs, which keep the layers' own names
+        order = [apply_loop(m, spec) for m in models][0]
+        log(f"{arm}: layers {spec}, {len(order)} layer passes from {len(set(order))} layers")
     params = [[p for l in ls.values() for p in (l.a, l.b)] for _, ls in reps]
-    log(f"{len(reps[0][1])} LoRA modules, {sum(p.numel() for p in params[0]) / 1e6:.1f} M trainable, on",
-        ", ".join(str(d) for d in devs), f", step {state['step']}")
+    log(f"{arm}: {len(reps[0][1])} LoRA modules, {sum(p.numel() for p in params[0]) / 1e6:.1f} M trainable, on",
+        ", ".join(str(d) for d in devs), f", step {st['step']}")
     opt = torch.optim.AdamW(params[0], lr=LR, weight_decay=0.0, betas=(0.9, 0.99))
-    if os.path.exists(F["opt"]) and os.path.exists(F["lora"]):
-        opt.load_state_dict(torch.load(F["opt"], map_location=devs[0]))
+    if os.path.exists(F[ok_]) and os.path.exists(F[fk]):
+        opt.load_state_dict(torch.load(F[ok_], map_location=devs[0]))
     order = list(range(len(ex)))
     random.Random(100).shuffle(order)
-    total = state["total"] = len(order) // ACCUM
-    warm, scale = max(1, total // 20), float(state.get("scale", 1024.0))
+    total = st["total"] = len(order) // ACCUM
+    warm, scale = max(1, total // 20), float(st.get("scale", 1024.0))
 
-    def save(step, path=F["lora"]):
+    def save(step, path=F[fk]):
         out = {}
         for n, l in reps[0][1].items():
             out[n + ".lora_a"], out[n + ".lora_b"] = l.a.detach().cpu().contiguous(), l.b.detach().cpu().contiguous()
-        save_file(out, path + ".tmp", metadata={"rank": str(RANK), "alpha": str(ALPHA)})
+        meta = {"rank": str(RANK), "alpha": str(ALPHA)} | ({"loop": spec} if spec else {})
+        save_file(out, path + ".tmp", metadata=meta)
         os.replace(path + ".tmp", path)
-        if path == F["lora"]:
-            torch.save(opt.state_dict(), F["opt"])
-            state["step"], state["scale"] = step, scale
+        if path == F[fk]:
+            torch.save(opt.state_dict(), F[ok_])
+            st["step"], st["scale"] = step, scale
             save_state()
 
     def run(r, items, ntok, out):
         m, _ = reps[r]
-        d = devs[r]
         kl_sum = 0.0
         for e in items:
-            ids = torch.tensor([e["p"] + e["a"]], device=d)
-            with torch.autocast(d.type, dtype=HALF, enabled=CUDA):
-                logits = m(input_ids=ids, logits_to_keep=len(e["a"]) + 1).logits[0, :-1]
-            kl = rkl(logits, torch.from_numpy(e["tid"]).long().to(d), torch.from_numpy(e["tlp"]).to(d))
-            (kl.sum() * scale / ntok).backward()
-            kl_sum += kl.sum().item()
+            kl = answer_kl(m, e, devs[r])
+            (kl * scale / ntok).backward()
+            kl_sum += kl.item()
         out[r] = kl_sum
 
-    step, t0, t_up = state["step"], time.time(), time.time()
+    step, t0, t_up = st["step"], time.time(), time.time()
     while step < total:
         if hours() > BUDGET - 0.3:
             save(step)
-            upload(["lora", "opt", "state", "log"], f"distill: step {step} (out of time)")
+            upload([fk, ok_, "state", "log"], f"distill: {arm} step {step} (out of time)")
             raise SystemExit("out of time while training: run the notebook again to carry on")
         lr = LR * min(1.0, (step + 1) / warm) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / total)))
         for g in opt.param_groups:
             g["lr"] = lr
         batch = [ex[i] for i in order[step * ACCUM:(step + 1) * ACCUM]]
-        ntok = sum(len(e["a"]) for e in batch)
+        ntok = max(1.0, float(sum(e["w"].sum() for e in batch)))
         parts = [[] for _ in reps]
         load = [0] * len(reps)
         for e in sorted(batch, key=lambda e: -len(e["p"]) - len(e["a"])):     # balance tokens across the GPUs
@@ -608,7 +684,7 @@ def train():
         if not torch.isfinite(gn):
             scale /= 2
             opt.zero_grad(set_to_none=True)
-            log(f"step {step + 1}: overflow, loss scale now {scale:g}")
+            log(f"{arm} step {step + 1}: overflow, loss scale now {scale:g}")
             continue
         opt.step()
         opt.zero_grad(set_to_none=True)
@@ -619,28 +695,31 @@ def train():
         step += 1
         if step % 200 == 0 and scale < 65536:
             scale *= 2
-        dt = (time.time() - t0) / (step - state["step"]) if step > state["step"] else 0
-        log(f"step {step}/{total} kl {sum(out) / ntok:.5f} grad {gn:.3g} lr {lr:.2e} | {dt:.1f} s/step,"
+        dt = (time.time() - t0) / (step - st["step"]) if step > st["step"] else 0
+        log(f"{arm} step {step}/{total} kl {sum(out) / ntok:.5f} grad {gn:.3g} lr {lr:.2e} | {dt:.1f} s/step,"
             f" {(total - step) * dt / 60:.0f} min left")
-        if step == total // 2:
+        if arm == "plain" and step == total // 2:
             save(step, F["half"])
             upload(["half"], f"distill: half way (step {step})")
         if step % SAVE == 0 or step == total:
             save(step)
             if time.time() - t_up > 1200 or step == total:
-                upload(["lora", "opt", "state", "log"], f"distill: step {step}")
+                upload([fk, ok_, "state", "log"], f"distill: {arm} step {step}")
                 t_up = time.time()
-    state["done"] = True
+    st["done"] = True
     save_state()
     stats = json.load(open(F["stats"])) if os.path.exists(F["stats"]) else {}
-    stats["train"] = {"steps": total, "sequences": len(ex), "lr": LR, "accum": ACCUM, "top": TOPK}
+    stats.setdefault("train", {})[arm] = {"steps": total, "sequences": len(ex), "lr": LR, "accum": ACCUM, "top": TOPK,
+                                          "loop": spec}
     json.dump(stats, open(F["stats"], "w"), indent=1)
-    upload(["lora", "half", "state", "stats", "log"], "distill: done")
-    log("DISTILL DONE: merge lora_distill.safetensors (rank 16, alpha 32) into", BASE, "at 1.0")
+    upload([fk] + (["half"] if arm == "plain" else []) + ["state", "stats", "log"], f"distill: {arm} done")
+    log(f"{arm} done: merge {os.path.basename(F[fk])} (rank 16, alpha 32) into", BASE, "at 1.0",
+        f"(then run layers {spec})" if spec else "")
 
 
 # ---------------------------------------------------------------- the run
-if state.get("done"):
+arms = list(ARMS)
+if all(state.get(a, {}).get("done") for a in arms):
     log("already done:", DEST)
 else:
     if not state.get("scored"):
@@ -651,4 +730,9 @@ else:
             shutil.rmtree(MD, ignore_errors=True)            # room for the teacher; downloaded again to train
         score(score_bin)
     get_base()
-    train()
+    for a in arms:
+        train(a)
+        gc.collect()                                         # the last student's memory, before the next
+        if CUDA:
+            torch.cuda.empty_cache()
+    log("DISTILL DONE:", ", ".join(f"{a}: {os.path.basename(F[ARMS[a][0]])}" for a in arms if state[a].get("done")))
