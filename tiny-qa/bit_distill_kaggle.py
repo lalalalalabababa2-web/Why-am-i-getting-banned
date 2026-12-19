@@ -103,7 +103,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from huggingface_hub import HfApi, CommitOperationAdd, hf_hub_download, snapshot_download  # noqa: E402
 from safetensors.torch import load_file, save_file  # noqa: E402
-from transformers import AutoModelForImageTextToText, AutoTokenizer  # noqa: E402
+from transformers import AutoModelForImageTextToText, AutoProcessor, AutoTokenizer  # noqa: E402
 
 api = HfApi(token=TOK)
 if not DEST:      # IN/dest.txt names this round's folder (round 1: bit4b/distill), so a new round needs no notebook change
@@ -114,7 +114,7 @@ if not DEST:      # IN/dest.txt names this round's folder (round 1: bit4b/distil
 F = {k: os.path.join(WORK, v) for k, v in dict(
     samples="samples.jsonl", scores="scores.bin", lora="lora_distill.safetensors", half="lora_distill_half.safetensors",
     opt="opt.pt", lora_loop="lora_loop.safetensors", opt_loop="opt_loop.pt", state="state.json", stats="stats.json",
-    log="distill.log").items()}
+    vteach="vteach.jsonl", log="distill.log").items()}
 
 # ---------------------------------------------------------------- carry on from the last session
 if not NO_UPLOAD and not os.path.exists(F["state"]):
@@ -226,6 +226,7 @@ BUDGET = float(setting("budget_h.txt", BUDGET))
 N = int(setting("n.txt", N))                       # raised in a later round: only the new answers are sampled and scored
 RUN = setting("arms.txt", "plain,loop").split(",")  # which students this round trains
 STEPS = int(setting("steps.txt", "0"))             # steps per student (0: one pass over the answers)
+VISION = int(E("DISTILL_VISION") or setting("vision.txt", "0"))   # picture prompts the teacher answers (IN/vision.jsonl)
 BASE = setting("base.txt", E("DISTILL_BASE", "smoke" if SMOKE else ""))
 LOOP = E("DISTILL_LOOP", "1-2x2" if SMOKE else "16-19x2")      # DEST/loop.txt, read when the looped student starts
 if not BASE:
@@ -258,6 +259,7 @@ def get_base():
 
 get_base()
 tok = AutoTokenizer.from_pretrained(MD)
+PROC = AutoProcessor.from_pretrained(MD) if VISION else None
 END, THINK_END = tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("</think>")
 ROWS = jsonl(fetch("prompts.jsonl", "PROMPTS"))
 if SMOKE:
@@ -327,10 +329,12 @@ def post(port, path, body, timeout=3600):
         return json.load(f)
 
 
-def start_server(binary, model, port, gpu, slots):
+def start_server(binary, model, port, gpu, slots, extra=(), ctx=2304):
+    """gpu: one GPU's number, or None for all of them (with extra's -sm layer)."""
     args = [binary, "-m", model, "--host", "127.0.0.1", "--port", str(port), "-np", str(slots), "-c",
-            str(slots * 2304), "--no-webui"] + (["-ngl", "999"] if CUDA else ["-t", str(max(1, (os.cpu_count() or 4) // 2))])
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu)) if CUDA else None
+            str(slots * ctx), "--no-webui"] + (["-ngl", "999"] if CUDA else ["-t", str(max(1, (os.cpu_count() or 4) // 2))])
+    args += list(extra)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu)) if CUDA and gpu is not None else None
     logf = f"{BIG}/server{port}.log"
     log("$", " ".join(args))
     proc = subprocess.Popen(args, stdout=open(logf, "w"), stderr=subprocess.STDOUT, env=env)
@@ -424,10 +428,19 @@ def teacher_files():
     raise SystemExit("no teacher quant fits on the disk")
 
 
+# the teacher on both T4s, its n-gram table (per_layer_token_embd) read from disk as needed
+TEACHER_ARGS = (["-sm", "layer"] if CUDA else []) + \
+    ([] if SMOKE else ["--load-mode", "mmap", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU"])
+
+
+def teacher_template():
+    return None if SMOKE else open(hf_hub_download("Qwen/Qwen4-35B-A3B", "tokenizer-compat/chat_template.jinja",
+                                                   local_dir=f"{BIG}/qwen4")).read()
+
+
 def score(score_bin):
     S = ordered_samples()
-    tmpl = None if SMOKE else open(hf_hub_download("Qwen/Qwen4-35B-A3B", "tokenizer-compat/chat_template.jinja",
-                                                   local_dir=f"{BIG}/qwen4")).read()
+    tmpl = teacher_template()
     TP = {}
     seqs = os.path.join(BIG, "seqs.bin")
     with open(seqs, "wb") as f:
@@ -453,10 +466,7 @@ def score(score_bin):
            logfile=f"{BIG}/convert.log")
     args = [score_bin, "-m", model, "-c", str(longest + 16), "-b", str(longest + 16), "-ub", "512",
             "-t", str(os.cpu_count() or 4)]
-    if CUDA:
-        args += ["-ngl", "999", "-sm", "layer"]
-    if not SMOKE:
-        args += ["--load-mode", "mmap", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU"]
+    args += (["-ngl", "999"] if CUDA else []) + TEACHER_ARGS
     env = dict(os.environ, TS_IN=seqs, TS_OUT=F["scores"], TS_K=str(TOPK))
     logf = os.path.join(BIG, "score.log")
     log("$", " ".join(args))
@@ -480,11 +490,110 @@ def score(score_bin):
         print(open(logf, errors="replace").read()[-6000:], flush=True)
         raise RuntimeError(f"teacher scoring failed ({proc.returncode})")
     log([x for x in open(logf, errors="replace").read().splitlines() if "model" in x.lower() and "type" in x.lower()][:3])
-    if not SMOKE:
+    if not SMOKE and not (VISION and not state.get("vteached")):
         shutil.rmtree(os.path.dirname(model), ignore_errors=True)        # the quant's own folder: room to train
     state["scored"] = True
     save_state()
     upload(["scores", "state", "log"], "distill: teacher scores")
+
+
+# ---------------------------------------------------------------- vision: the teacher answers the picture prompts
+IMG = "<|vision_start|><|image_pad|><|vision_end|>"     # how both chat templates write a picture
+
+
+def vision_rows():
+    return jsonl(fetch("vision.jsonl", "VISION_FILE"))[:VISION]
+
+
+def pic_msgs(q):
+    return [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": q}]}]
+
+
+def vteach(server_bin):
+    """The teacher sees each picture (its own vision projector) and answers; at every token of its answer it gives
+    its DISTILL_TOPK most likely tokens (llama-server's n_probs: from the raw logits, before sampling). Bit then learns
+    from these answers: off-policy for pictures, since scoring Bit's own picture answers would need the pictures in
+    teacher_score.cpp."""
+    V = vision_rows()
+    done = {r["n"] for r in jsonl(F["vteach"])}
+    todo = [n for n in range(len(V)) if n not in done]
+    log(f"vision: {len(done)} pictures answered already, {len(todo)} to go")
+    if todo:
+        model = teacher_files() or os.path.join(BIG, "student-Q8_0.gguf")
+        mm = E("SMOKE_TEACHER_MMPROJ") if SMOKE else \
+            hf_hub_download(TEACHER_REPO, "mmproj-F16.gguf", local_dir=os.path.dirname(model))
+        tmpl = teacher_template()
+        slots, port = 2 if SMOKE else 8, 8200
+        proc = start_server(server_bin, model, port, None, slots, ["--mmproj", mm] + TEACHER_ARGS, ctx=4096)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/props", timeout=60) as f:
+            marker = json.load(f).get("media_marker", "<__media__>")     # the server's own (random) picture marker
+        lock, out, n_done, t0 = threading.Lock(), open(F["vteach"], "a"), [0], time.time()
+
+        def one(n):
+            if hours() > BUDGET - 0.4:
+                return
+            v = V[n]
+            text = tok.apply_chat_template(pic_msgs(v["q"]), tokenize=False, add_generation_prompt=True,
+                                           enable_thinking=False, **({"chat_template": tmpl} if tmpl else {}))
+            assert text.count(IMG) == 1, text[:300]
+            r = post(port, "/completion", {
+                "prompt": {"prompt_string": text.replace(IMG, marker), "multimodal_data": [v["img"]]},
+                "n_predict": v["max_tokens"], "temperature": 0, "n_probs": TOPK, "cache_prompt": False})
+            pr = r.get("completion_probabilities") or []
+            ids = [x["id"] for x in pr]
+            if not ids or THINK_END in ids:
+                return
+            rec = {"n": n, "ids": ids, "eos": r.get("stop_type") == "eos", "lp": [x["logprob"] for x in pr],
+                   "tid": [[t["id"] for t in x["top_logprobs"]][:TOPK] for x in pr],
+                   "tlp": [[t["logprob"] for t in x["top_logprobs"]][:TOPK] for x in pr]}
+            if any(len(t) < TOPK for t in rec["tid"]):
+                return
+            with lock:
+                out.write(json.dumps(rec) + "\n")
+                out.flush()
+                n_done[0] += 1
+                if n_done[0] % 100 == 0:
+                    dt = time.time() - t0
+                    log(f"vision: {n_done[0]}/{len(todo)}, {dt / n_done[0] * (len(todo) - n_done[0]) / 60:.0f} min left")
+
+        with ThreadPoolExecutor(slots) as ex:
+            list(ex.map(one, todo))
+        out.close()
+        proc.terminate()
+        proc.wait()
+        if hours() > BUDGET - 0.4:
+            upload(["vteach", "log"], "distill: picture answers (partial)")
+            raise SystemExit("out of time while the teacher answered pictures: run the notebook again to carry on")
+        if not SMOKE:
+            shutil.rmtree(os.path.dirname(model), ignore_errors=True)
+    state["vteached"] = True
+    save_state()
+    upload(["vteach", "state", "log"], "distill: picture answers")
+
+
+def load_vision():
+    """The teacher's picture answers as training examples: Bit's own prompt for the picture (its processor's picture
+    tokens) and the teacher's answer, with the teacher's top tokens at each of its tokens."""
+    from PIL import Image
+    import base64
+    import io
+    V, out = vision_rows(), []
+    for r in jsonl(F["vteach"]):
+        v = V[r["n"]]
+        img = Image.open(io.BytesIO(base64.b64decode(v["img"]))).convert("RGB")
+        text = PROC.apply_chat_template(pic_msgs(v["q"]), tokenize=False, add_generation_prompt=True,
+                                        enable_thinking=False)
+        p = PROC(text=[text], images=[img], return_tensors="pt")["input_ids"][0].tolist()
+        a = list(r["ids"]) + ([] if r["ids"][-1] == END else [END] if r["eos"] else [])
+        m = len(r["ids"])
+        lp, tid, tlp = (np.zeros(len(a), np.float32), np.zeros((len(a), TOPK), np.int32),
+                        np.full((len(a), TOPK), -30.0, np.float32))
+        lp[:m], tid[:m], tlp[:m] = r["lp"], r["tid"], r["tlp"]
+        w = np.ones(len(a), np.float32)
+        w[m:] = 0                                        # an end token the server gave no numbers for
+        out.append({"kind": "vision:" + v["src"], "p": p, "a": a, "lp": lp, "w": w, "think": False, "tid": tid,
+                    "tlp": tlp, "img": img, "text": text})
+    return out
 
 
 # ---------------------------------------------------------------- train: Bit towards the teacher, token by token
@@ -542,7 +651,8 @@ HALF = torch.float16 if CUDA else torch.float32
 def build_student(device):
     m = AutoModelForImageTextToText.from_pretrained(MD, dtype=torch.bfloat16 if CUDA else torch.float32,
                                                      use_kernels=False)
-    m.model.visual = None                     # text only: the vision tower isn't trained
+    if not VISION:
+        m.model.visual = None                 # text only; with pictures the tower is on, but never trained
     for p in m.parameters():
         p.requires_grad_(False)
     for x in m.modules():                     # linears and embeddings in fp16, everything else (norms, ...) in fp32
@@ -612,8 +722,12 @@ def answer_kl(m, e, d):
     the backward pass, so a long thought (248k-token vocabulary) never holds them all at once."""
     ids = torch.tensor([e["p"] + e["a"]], device=d)
     n_p = len(e["p"])
+    pic = {}
+    if "img" in e:                            # the picture again (its pixels aren't kept: 10 MB a picture)
+        x = PROC(text=[e["text"]], images=[e["img"]], return_tensors="pt")
+        pic = {"pixel_values": x["pixel_values"].to(d, HALF), "image_grid_thw": x["image_grid_thw"].to(d)}
     with torch.autocast(d.type, dtype=HALF, enabled=CUDA):
-        h = m.model(input_ids=ids).last_hidden_state[0, n_p - 1:-1]       # the positions that predict the answer
+        h = m.model(input_ids=ids, **pic).last_hidden_state[0, n_p - 1:-1]   # the positions that predict the answer
         tid, tlp = torch.from_numpy(e["tid"]).long().to(d), torch.from_numpy(e["tlp"]).to(d)
         w = torch.from_numpy(e["w"]).to(d)
         total = 0
@@ -641,6 +755,9 @@ def train(arm):
             return
         st["spec"] = spec
     ex = [e for e in load_scored() if len(e["p"]) + len(e["a"]) <= (MAXLEN_THINK if e["think"] else MAXLEN)]
+    if VISION:
+        vx = [e for e in load_vision() if len(e["p"]) + len(e["a"]) <= MAXLEN_THINK]
+        log(f"{arm}: + {len(vx)} picture answers from the teacher")
     if "agreement" not in state:
         state["agreement"] = agreement(ex)
         save_state()
@@ -648,6 +765,8 @@ def train(arm):
     log("before training:", json.dumps(state["agreement"]["all"]))
     for kind, v in state["agreement"].items():
         log(f"  {kind:10s}", v)
+    if VISION:
+        ex += vx
     devs = [torch.device(f"cuda:{g}") for g in range(min(2, NGPU))] or [torch.device("cpu")]
     models = [build_student(d) for d in devs]
     for d in devs:        # load torch's CUDA linalg library here: first calls from two GPU threads at once race
@@ -775,13 +894,16 @@ arms = [a for a in ARMS if a in RUN]
 if all(state.get(a, {}).get("done") for a in arms):
     log("already done:", DEST)
 else:
+    bins = None
     if not state.get("scored"):
-        server_bin, score_bin, src = build()
+        bins = server_bin, score_bin, src = build()
         if not state.get("sampled"):
             sample(server_bin, src)
         if not E("MODEL_DIR"):
             shutil.rmtree(MD, ignore_errors=True)            # room for the teacher; downloaded again to train
         score(score_bin)
+    if VISION and not state.get("vteached"):
+        vteach((bins or build())[0])
     get_base()
     for a in arms:
         train(a)
