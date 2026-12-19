@@ -41,11 +41,15 @@ lora_loop.safetensors, opt_loop.pt, state.json, stats.json, distill.log ("DISTIL
 
 Steering from the work repo, without touching the notebook: DEST/base.txt (required: the merged Bit folder to distil,
 e.g. bit4b/rl1; the run waits for it), DEST/budget_h.txt (the GPU hours left this week) and DEST/loop.txt (the
-looped student's block, or "off").
-Env: BUDGET_H (11.3), WORK (/kaggle/working), BIG (/tmp/distill: the large downloads), DEST (bit4b/distill),
+looped student's block, or "off"). Later rounds: IN/dest.txt names the round's DEST (round 1: bit4b/distill), and
+DEST/n.txt (answers per prompt: a raised N keeps the answers and scores copied in from a round before and adds the
+rest), DEST/arms.txt ("plain,loop"), DEST/steps.txt (steps per student, past one pass if need be; 0 = one pass) and
+DEST/init_<arm>.txt (a LoRA in the work repo to start that student from). Replaced versions of DEST's files are
+permanently deleted from the repo after each upload: the private storage quota counts every version.
+Env: BUDGET_H (11.3), WORK (/kaggle/working), BIG (/tmp/distill: the large downloads), DEST (IN/dest.txt),
 NO_UPLOAD=1, LLAMA_REF (master), DISTILL_BASE (used when there is no base.txt), DISTILL_N (2 answers per prompt),
 DISTILL_TEMP (0.9), DISTILL_LR (5e-5), DISTILL_ACCUM (16 sequences per step), DISTILL_TOPK (16), DISTILL_MAXLEN
-(1024; DISTILL_MAXLEN_THINK 2048 for the thinking rows), DISTILL_SAVE (25), DISTILL_TEACHER (UD-Q4_K_M), DISTILL_LOOP.
+(1024; DISTILL_MAXLEN_THINK 2048 for the thinking rows), DISTILL_SAVE (25), DISTILL_UPLOAD_S (3600), DISTILL_TEACHER (UD-Q4_K_M), DISTILL_LOOP.
 Local dry run: SMOKE=1 (the first SMOKE_N prompts; Bit itself as the teacher, or the GGUF in SMOKE_TEACHER) with
 MODEL_DIR, LLAMA_BIN (a folder with llama-server and llama-teacher-score), LLAMA_SRC (a llama.cpp checkout, for its
 GGUF converter), PROMPTS, TS_CPP.
@@ -70,7 +74,7 @@ E = os.environ.get
 SMOKE = E("SMOKE") == "1"
 WORK, BIG = E("WORK", "/kaggle/working"), E("BIG", "/tmp/distill")
 REPO, IN = "Jaydonpalmer/bit-2b-liquid-work", "bit4b/distill-in"
-DEST = E("DEST", "bit4b/distill-smoke" if SMOKE else "bit4b/distill")
+DEST = E("DEST", "bit4b/distill-smoke" if SMOKE else "")           # else IN/dest.txt, after the imports
 NO_UPLOAD = E("NO_UPLOAD") == "1"
 BUDGET = float(E("BUDGET_H", "11.3"))
 N, TEMP = int(E("DISTILL_N", "2")), float(E("DISTILL_TEMP", "0.9"))
@@ -80,6 +84,7 @@ MAXLEN_THINK, CHUNK = int(E("DISTILL_MAXLEN_THINK", "2048")), 256     # CHUNK: a
 TEACHER_REPO, TEACHER = "unsloth/Qwen4-35B-A3B-GGUF", E("DISTILL_TEACHER", "UD-Q4_K_M")
 QUANTS = ["UD-Q4_K_XL", "UD-Q4_K_M", "UD-Q4_K_S", "UD-IQ4_NL", "UD-IQ4_XS"]     # largest first: the fallbacks
 LLAMA_REF = E("LLAMA_REF", "master")
+UPLOAD_S = int(E("DISTILL_UPLOAD_S", "3600"))      # training checkpoints to the repo at most this often
 RANK, ALPHA = 16, 32
 TARGETS = ("in_proj_qkv", "in_proj_z", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj",
            "down_proj")
@@ -101,6 +106,11 @@ from safetensors.torch import load_file, save_file  # noqa: E402
 from transformers import AutoModelForImageTextToText, AutoTokenizer  # noqa: E402
 
 api = HfApi(token=TOK)
+if not DEST:      # IN/dest.txt names this round's folder (round 1: bit4b/distill), so a new round needs no notebook change
+    try:
+        DEST = open(hf_hub_download(REPO, f"{IN}/dest.txt", token=TOK, local_dir=f"{BIG}/in")).read().strip()
+    except Exception:
+        DEST = "bit4b/distill"
 F = {k: os.path.join(WORK, v) for k, v in dict(
     samples="samples.jsonl", scores="scores.bin", lora="lora_distill.safetensors", half="lora_distill_half.safetensors",
     opt="opt.pt", lora_loop="lora_loop.safetensors", opt_loop="opt_loop.pt", state="state.json", stats="stats.json",
@@ -140,6 +150,21 @@ def upload(keys, msg):
         log("uploaded", ", ".join(keys))
     except Exception as e:
         log("UPLOAD FAILED (files kept in", WORK, "):", str(e)[:300])
+        return
+    prune()
+
+
+def prune():
+    """Free the replaced versions of DEST's files: the private storage quota counts every version ever uploaded.
+    Only files under DEST whose content is no longer anywhere in the repo's current tree."""
+    try:
+        live = {f.lfs.sha256 for f in api.list_repo_tree(REPO, recursive=True) if getattr(f, "lfs", None)}
+        old = [f for f in api.list_lfs_files(REPO) if f.filename.startswith(DEST + "/") and f.file_oid not in live]
+        if old:
+            api.permanently_delete_lfs_files(REPO, old)
+            log(f"freed {sum(f.size for f in old) / 1e9:.2f} GB of replaced versions")
+    except Exception as e:
+        log("prune skipped:", type(e).__name__, str(e)[:200])
 
 
 def _heartbeat():
@@ -198,6 +223,9 @@ def free_gb(path):
 
 
 BUDGET = float(setting("budget_h.txt", BUDGET))
+N = int(setting("n.txt", N))                       # raised in a later round: only the new answers are sampled and scored
+RUN = setting("arms.txt", "plain,loop").split(",")  # which students this round trains
+STEPS = int(setting("steps.txt", "0"))             # steps per student (0: one pass over the answers)
 BASE = setting("base.txt", E("DISTILL_BASE", "smoke" if SMOKE else ""))
 LOOP = E("DISTILL_LOOP", "1-2x2" if SMOKE else "16-19x2")      # DEST/loop.txt, read when the looped student starts
 if not BASE:
@@ -371,7 +399,8 @@ def sample(server_bin, src):
 def ordered_samples():
     """The scored answers, in the order of scores.bin: by prompt, then answer; empty answers left out."""
     s = [r for r in jsonl(F["samples"]) if r["ids"]]
-    return sorted(s, key=lambda r: (r["i"], r["k"]))
+    # by pairs first: answers 0-1 of every prompt (round 1's order), then 2-3, ...: a raised N appends to scores.bin
+    return sorted(s, key=lambda r: (r["k"] // 2, r["i"], r["k"]))
 
 
 # ---------------------------------------------------------------- score: the teacher reads every answer
@@ -410,6 +439,13 @@ def score(score_bin):
             f.write(struct.pack("<ii", len(ids), len(TP[r["i"]])))
             f.write(struct.pack(f"<{len(ids)}i", *ids))
     longest = max(len(TP[r["i"]]) + len(r["ids"]) for r in S)
+    if os.path.exists(F["scores"]):          # N raised since these scores: keep them (the first answers), score the rest
+        with open(F["scores"], "r+b") as f:
+            hn, hk = struct.unpack("<ii", f.read(8))
+            if hk == TOPK and hn < len(S):
+                f.seek(0)
+                f.write(struct.pack("<i", len(S)))
+                log(f"score: {hn} answers scored before, {len(S) - hn} new")
     log(f"score: {len(S)} answers, {sum(len(r['ids']) for r in S)} answer tokens, longest sequence {longest}")
     model = teacher_files() or os.path.join(BIG, "student-Q8_0.gguf")
     if SMOKE and not os.path.exists(model):
@@ -616,7 +652,14 @@ def train(arm):
     models = [build_student(d) for d in devs]
     for d in devs:        # load torch's CUDA linalg library here: first calls from two GPU threads at once race
         torch.linalg.solve_triangular(torch.eye(4, device=d), torch.ones(4, 2, device=d), upper=False, unitriangular=True)
-    init = load_file(F[fk]) if os.path.exists(F[fk]) else new_lora(models[0])
+    src = setting(f"init_{arm}.txt", "")     # a LoRA in the work repo to start from (an earlier round's), else new
+    if os.path.exists(F[fk]):
+        init = load_file(F[fk])
+    elif src:
+        init = load_file(hf_hub_download(REPO, src, token=TOK, local_dir=f"{BIG}/init"))
+        log(f"{arm}: starting from {src}")
+    else:
+        init = new_lora(models[0])
     names = sorted(k[:-len(".lora_a")] for k in init if k.endswith(".lora_a"))
     reps = [(m, {n: LoRA(m.get_submodule(n), init[n + ".lora_a"].float().to(d), init[n + ".lora_b"].float().to(d))
                  for n in names}) for m, d in zip(models, devs)]
@@ -629,9 +672,12 @@ def train(arm):
     opt = torch.optim.AdamW(params[0], lr=LR, weight_decay=0.0, betas=(0.9, 0.99))
     if os.path.exists(F[ok_]) and os.path.exists(F[fk]):
         opt.load_state_dict(torch.load(F[ok_], map_location=devs[0]))
-    order = list(range(len(ex)))
-    random.Random(100).shuffle(order)
-    total = st["total"] = len(order) // ACCUM
+    rng, order = random.Random(100), []
+    while not order or len(order) < STEPS * ACCUM:          # STEPS past one pass: a new shuffle for each pass
+        o = list(range(len(ex)))
+        rng.shuffle(o)
+        order += o
+    total = st["total"] = STEPS or len(order) // ACCUM
     warm, scale = max(1, total // 20), float(st.get("scale", 1024.0))
 
     def save(step, path=F[fk]):
@@ -710,7 +756,7 @@ def train(arm):
             upload(["half"], f"distill: half way (step {step})")
         if step % SAVE == 0 or step == total:
             save(step)
-            if time.time() - t_up > 1200 or step == total:
+            if time.time() - t_up > UPLOAD_S or step == total:
                 upload([fk, ok_, "state", "log"], f"distill: {arm} step {step}")
                 t_up = time.time()
     st["done"] = True
@@ -725,7 +771,7 @@ def train(arm):
 
 
 # ---------------------------------------------------------------- the run
-arms = list(ARMS)
+arms = [a for a in ARMS if a in RUN]
 if all(state.get(a, {}).get("done") for a in arms):
     log("already done:", DEST)
 else:
