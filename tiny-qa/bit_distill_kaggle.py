@@ -110,9 +110,11 @@ F = {k: os.path.join(WORK, v) for k, v in dict(
 if not NO_UPLOAD and not os.path.exists(F["state"]):
     for k in F:
         try:
-            os.replace(hf_hub_download(REPO, f"{DEST}/{os.path.basename(F[k])}", token=TOK, local_dir=f"{BIG}/prev"), F[k])
-        except Exception:
-            pass
+            # shutil.move: BIG and WORK are different disks on Kaggle, where os.replace fails
+            shutil.move(hf_hub_download(REPO, f"{DEST}/{os.path.basename(F[k])}", token=TOK, local_dir=f"{BIG}/prev"),
+                        F[k])
+        except Exception as e:
+            print("carry on:", os.path.basename(F[k]), "not restored:", type(e).__name__, str(e)[:200], flush=True)
 LOGF = open(F["log"], "a")
 LOG_LOCK = threading.Lock()
 
