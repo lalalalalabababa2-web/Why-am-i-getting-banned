@@ -726,6 +726,10 @@ def answer_kl(m, e, d):
     if "img" in e:                            # the picture again (its pixels aren't kept: 10 MB a picture)
         x = PROC(text=[e["text"]], images=[e["img"]], return_tensors="pt")
         pic = {"pixel_values": x["pixel_values"].to(d, HALF), "image_grid_thw": x["image_grid_thw"].to(d)}
+        if "mm_token_type_ids" in x:          # which tokens are the picture's (for M-RoPE); the answer's are text
+            t = x["mm_token_type_ids"][0].tolist()
+            assert len(t) == n_p, (len(t), n_p)
+            pic["mm_token_type_ids"] = torch.tensor([t + [0] * len(e["a"])], device=d)
     with torch.autocast(d.type, dtype=HALF, enabled=CUDA):
         h = m.model(input_ids=ids, **pic).last_hidden_state[0, n_p - 1:-1]   # the positions that predict the answer
         tid, tlp = torch.from_numpy(e["tid"]).long().to(d), torch.from_numpy(e["tlp"]).to(d)

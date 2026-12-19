@@ -38,8 +38,11 @@ def main(mix_pkl, out, n=N):
     test = []
     for repo, f in A.TEST:
         test += pq.read_table(hf_hub_download(repo, f, repo_type="dataset"), columns=["image"]).to_pylist()
-    th = list({A.ahash(r["image"]["bytes"]) for r in test})
-    near = lambda b: min(bin(A.ahash(b) ^ y).count("1") for y in th) <= 6
+    import numpy as np
+    bits = lambda h: np.frombuffer(h.to_bytes(32, "little"), np.uint8)
+    th = np.stack([bits(h) for h in {A.ahash(r["image"]["bytes"]) for r in test}])
+    print(len(th), "AI2D test pictures hashed", flush=True)
+    near = lambda b: np.unpackbits(th ^ bits(A.ahash(b)), axis=1).sum(1).min() <= 6
 
     rows, dropped = [], 0
     ai2d = []
