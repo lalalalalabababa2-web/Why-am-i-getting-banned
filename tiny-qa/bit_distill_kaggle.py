@@ -614,6 +614,8 @@ def train(arm):
         log(f"  {kind:10s}", v)
     devs = [torch.device(f"cuda:{g}") for g in range(min(2, NGPU))] or [torch.device("cpu")]
     models = [build_student(d) for d in devs]
+    for d in devs:        # load torch's CUDA linalg library here: first calls from two GPU threads at once race
+        torch.linalg.solve_triangular(torch.eye(4, device=d), torch.ones(4, 2, device=d), upper=False, unitriangular=True)
     init = load_file(F[fk]) if os.path.exists(F[fk]) else new_lora(models[0])
     names = sorted(k[:-len(".lora_a")] for k in init if k.endswith(".lora_a"))
     reps = [(m, {n: LoRA(m.get_submodule(n), init[n + ".lora_a"].float().to(d), init[n + ".lora_b"].float().to(d))
