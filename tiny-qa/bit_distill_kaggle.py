@@ -656,6 +656,7 @@ def train(arm):
         out[r] = kl_sum
 
     step, t0, t_up = st["step"], time.time(), time.time()
+    step0 = step
     while step < total:
         if hours() > BUDGET - 0.3:
             save(step)
@@ -701,7 +702,7 @@ def train(arm):
         step += 1
         if step % 200 == 0 and scale < 65536:
             scale *= 2
-        dt = (time.time() - t0) / (step - st["step"]) if step > st["step"] else 0
+        dt = (time.time() - t0) / (step - step0) if step > step0 else 0      # st["step"] moves at each save
         log(f"{arm} step {step}/{total} kl {sum(out) / ntok:.5f} grad {gn:.3g} lr {lr:.2e} | {dt:.1f} s/step,"
             f" {(total - step) * dt / 60:.0f} min left")
         if arm == "plain" and step == total // 2:
