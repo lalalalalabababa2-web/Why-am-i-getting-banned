@@ -92,6 +92,7 @@ except Exception:
     pass
 TOK = E("HF_TOKEN")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("USE_HUB_KERNELS", "NO")      # the hub fla kernel breaks on Kaggle's Triton; torch path instead
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -501,7 +502,8 @@ HALF = torch.float16 if CUDA else torch.float32
 
 
 def build_student(device):
-    m = AutoModelForImageTextToText.from_pretrained(MD, dtype=torch.bfloat16 if CUDA else torch.float32)
+    m = AutoModelForImageTextToText.from_pretrained(MD, dtype=torch.bfloat16 if CUDA else torch.float32,
+                                                     use_kernels=False)
     m.model.visual = None                     # text only: the vision tower isn't trained
     for p in m.parameters():
         p.requires_grad_(False)
