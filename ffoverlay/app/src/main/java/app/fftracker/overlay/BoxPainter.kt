@@ -2,8 +2,10 @@ package app.fftracker.overlay
 
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
+import kotlin.math.max
 
 /** Draws tracked boxes; shared by the live overlay and the recording. */
 class BoxPainter(density: Float) {
@@ -12,6 +14,10 @@ class BoxPainter(density: Float) {
         color = Color.rgb(255, 40, 40); style = Paint.Style.STROKE; strokeWidth = stroke
     }
     private val headDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 40, 40) }
+    private val headGuess = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 40, 40); style = Paint.Style.STROKE; strokeWidth = stroke * 0.8f
+        pathEffect = DashPathEffect(floatArrayOf(stroke * 2f, stroke * 1.5f), 0f)
+    }
     private val body = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(60, 220, 60); style = Paint.Style.STROKE; strokeWidth = stroke * 0.7f
     }
@@ -26,20 +32,37 @@ class BoxPainter(density: Float) {
 
     /** [sx], [sy] scale capture coordinates to the canvas. */
     fun draw(canvas: Canvas, tracks: List<Track>, sx: Float, sy: Float, showBodies: Boolean) {
+        val heads = tracks.filter { it.cls == Detector.HEAD }
         for (t in tracks) {
             r.set(t.box.left * sx, t.box.top * sy, t.box.right * sx, t.box.bottom * sy)
             if (t.cls == Detector.BODY) {
                 if (showBodies) canvas.drawRect(r, body)
+                // The model finds far more bodies than heads (far away, facing away). When a
+                // standing body has no head box in its top third, mark where the head should be.
+                val standing = r.height() > r.width() * 1.2f
+                val hasHead = heads.any { h ->
+                    val hx = h.box.centerX() * sx
+                    val hy = h.box.centerY() * sy
+                    hx in r.left..r.right && hy in r.top..(r.top + r.height() / 3f)
+                }
+                if (standing && !hasHead) {
+                    val radius = max(stroke * 2f, r.width() * 0.22f)
+                    canvas.drawCircle(r.centerX(), r.top + radius * 1.1f, radius, headGuess)
+                    drawLabel(canvas, "#${t.id}", r.centerX() - radius, r.top)
+                }
                 continue
             }
             canvas.drawRect(r, head)
             canvas.drawCircle(r.centerX(), r.centerY(), stroke * 1.2f, headDot)
-            val text = "#${t.id}"
-            val w = label.measureText(text) + 8f
-            val h = label.textSize + 6f
-            canvas.drawRect(r.left, r.top - h, r.left + w, r.top, labelBg)
-            canvas.drawText(text, r.left + 4f, r.top - 5f, label)
+            drawLabel(canvas, "#${t.id}", r.left, r.top)
         }
+    }
+
+    private fun drawLabel(canvas: Canvas, text: String, x: Float, y: Float) {
+        val w = label.measureText(text) + 8f
+        val h = label.textSize + 6f
+        canvas.drawRect(x, y - h, x + w, y, labelBg)
+        canvas.drawText(text, x + 4f, y - 5f, label)
     }
 
     fun drawStatus(canvas: Canvas, text: String, x: Float, y: Float) {

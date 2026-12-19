@@ -22,6 +22,15 @@ APK and the app has no internet permission.
    Free Fire.
 5. Stop from the app or the notification. A recording is saved to **Movies/FF Tracker**.
 
+On screen:
+
+- **Solid red box with a dot**: a head the model found, with the enemy's number.
+- **Dashed red circle**: the model found a standing enemy's body but not its head (far away or
+  facing away), so this marks where the head should be, in the top of the body.
+- **Green box**: an enemy's body, only with **Also box bodies** ticked.
+
+Teammates get boxed too: the model was trained on every player that isn't you.
+
 ## How it works
 
 - `TrackerService` mirrors the screen into a 1280-px-wide capture (MediaProjection), and each

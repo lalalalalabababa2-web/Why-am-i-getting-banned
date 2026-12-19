@@ -10,7 +10,7 @@ for running it on a computer.
 
 | | |
 |---|---|
-| Model | YOLO11n (Ultralytics), 2 classes: `enemy_body`, `enemy_head` |
+| Model | YOLO11n (Ultralytics), 2 classes: `enemy_body`, `enemy_head`; v2 weights in `weights/ff_head.pt` |
 | Input size | 416 px |
 | Language | Python 3.10+ |
 | Runs on | Android through the app; on a computer, Linux/Windows/macOS on CPU, CUDA or Apple GPU |
@@ -48,50 +48,72 @@ python track.py --source screen --region 0,40,1280,720
   iPhone Mirroring (macOS 15 or later with an iPhone) or an Android emulator window.
   Keep the preview window outside the captured region, otherwise it captures itself.
 
+## Results
+
+Scored on four whole matches neither model trained on (825 frames, 181 enemy bodies, 133 heads),
+at 416 px:
+
+| | mAP50 | bodies: mAP50 / found | heads: mAP50 / found |
+|---|---|---|---|
+| v1 (`get_data.py` labels, 9 epochs) | 0.114 | 0.227 / – | 0.001 / – |
+| **v2** (`autolabel.py` labels, 20 epochs) — shipped | **0.382** | **0.495 / 65%** | **0.268 / 28%** |
+
+v1's head boxes cover head and shoulders, so they hardly overlap the tight heads in this test.
+v2 finds far more bodies than heads (far away, facing away); the app marks the estimated head on
+those with a dashed circle. v2 trained in 1.2 hours on a 4-core CPU.
+
 ## Train it yourself
 
 ```sh
-python get_data.py         # downloads the dataset (106 MB), cleans the labels, writes data.yaml
-python train.py            # uses the Apple GPU on an M-series Mac
+python autolabel.py        # v2 data: 3.6 GB of match video -> ~14,000 frames labeled by a pose model
+python train.py            # trains on data_v2.yaml; uses a GPU if there is one
 python export_android.py   # weights/ff_head.pt -> the Android app's model
 ```
 
-On a Mac with Apple silicon or a CUDA GPU, `train.py` uses the GPU and is several times faster
-than the 4-core CPU the shipped weights were trained on. `--epochs` and `--imgsz` are the main knobs.
+`--epochs` and `--imgsz` are the main knobs; a CUDA GPU or Apple silicon is several times faster
+than the 4-core CPU the shipped weights were trained on. `python get_data.py` and
+`python train.py --data data.yaml --name ff_head_v1` rebuild v1.
 
 It saves a checkpoint every 500 training images (`--ckpt-every`) to
-`runs/ff_head/checkpoints/img_0000512.pt`, `img_0001008.pt`, … plus `latest.pt`. Each one
-loads like normal weights, e.g. `python track.py --weights runs/ff_head/checkpoints/latest.pt`.
-At the end the best epoch is copied to `weights/ff_head.pt`.
+`runs/<name>/checkpoints/img_0000512.pt`, `img_0001008.pt`, … plus `latest.pt` (129 for the
+v2 run). Each one loads like normal weights, e.g.
+`python track.py --weights runs/ff_head_v2/checkpoints/latest.pt`, or goes into the app with
+`python export_android.py --weights <checkpoint>`. At the end the best epoch is copied to
+`weights/ff_head.pt`.
 
-## Data
+## Data (v2, shipped)
 
-[`amer224/freefire-realgame-ds`](https://huggingface.co/datasets/amer224/freefire-realgame-ds)
-on Hugging Face: 7,003 training frames and 1,228 validation frames at 640×360, cut from 17
-YouTube match videos, with one head box and one body box per labeled box.
+`autolabel.py` takes the 17 source videos (259 minutes, 720p) of
+[`amer224/freefire-realgame-ds`](https://huggingface.co/datasets/amer224/freefire-realgame-ds),
+one frame every 1.5 s plus frames 0.5 s before and after every frame with an enemy, and labels
+them with YOLO11x-pose:
 
-**The labels as published mostly box the player, not enemies.** 86% of the "enemy" boxes are the
-player's own character, which Free Fire's third-person camera keeps at the same spot every frame
-(center x 0.39–0.47, y 0.56–0.75, 25–56% of the frame tall). `get_data.py` removes those, plus
-oversized junk boxes (gloo walls, parachutes, results-screen lineups). What's left:
+- every person it is at least 45% sure of becomes an `enemy_body`; below that the boxes were
+  mostly HUD icons, effects and the player;
+- the `enemy_head` box comes from the face keypoints, so it hugs the head;
+- the player's own character is dropped: at the standard camera spot, and when the camera is
+  close (aiming, Clash Squad rooms, round screens), where it is big and left of center.
+
+It finds players half hidden behind cars, trees and walls, far away, crouching, and knocked down
+crawling, which v1's labels mostly missed.
 
 | | frames | enemy bodies | enemy heads |
 |---|---|---|---|
-| train (as used) | 3,020: all 1,020 with enemies + 2,000 without | 1,087 | 1,076 |
-| val | 1,228 (231 with enemies) | 235 | 231 |
-
-The frames without enemies mostly show the player alone, unlabeled, which teaches the model not
-to box you. The 2,000 are a fixed random sample of the 5,983 available, so each epoch is
-quicker.
+| train | 3,243: 2,162 with enemies + 1,081 without | 2,449 | 1,825 |
+| val (4 held-out matches) | 825 | 181 | 133 |
 
 Known limits:
 
-- **Head boxes are loose.** In this dataset each head box is the top slice of its body box, so it
-  covers the head and shoulders. The model learns the same thing: its red box is centered a
-  little below the actual head.
-- **Small set.** About 1,100 enemies to learn from. Your own labeled screenshots would help
-  more than anything else.
-- **Match footage only.** No lobby or wardrobe renders, so full-size character models like
-  the lobby screen are out of its training data. Adding 30–50 labeled lobby screenshots would
-  fix that.
-- Some frames with two enemies label only one of them.
+- **Teammates get boxed too.** To the labeler a teammate is just another player.
+- **Tiny far-away enemies** and players inside gloo-wall effects are often missed.
+- A few non-gameplay screens (outro, scoreboard, loading art) carry boxes.
+- Your own screen recordings would help more than anything else: your phone's resolution and HUD.
+
+## Data (v1)
+
+`get_data.py` uses the dataset's published labels: 7,003 training and 1,228 validation frames at
+640×360 with one head box and one body box per labeled box. **They mostly box the player, not
+enemies:** 86% are the player's own character, which Free Fire's third-person camera keeps at the
+same spot every frame (center x 0.39–0.47, y 0.56–0.75, 25–56% of the frame tall). After removing
+those and junk boxes, 1,087 enemies are left in 1,020 frames, and their head boxes cover head and
+shoulders.
