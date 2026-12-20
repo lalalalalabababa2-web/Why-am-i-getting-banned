@@ -70,7 +70,7 @@ def gsm8k(i, item):
     c, u = ask(q.strip(), B.CHAT_TOKENS)
     v = B.gsm_answer(c["message"]["content"] or "")
     return {"ok": v is not None and abs(v - gold) < 1e-6, "ended": c["finish_reason"] == "stop",
-            "tokens": u.get("completion_tokens", 0)}
+            "tokens": u.get("completion_tokens", 0), "tail": (c["message"]["content"] or "")[-600:]}
 
 
 def claims(i, item):

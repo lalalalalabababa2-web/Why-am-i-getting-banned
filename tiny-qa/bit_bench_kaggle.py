@@ -404,9 +404,28 @@ def winogrande_test(m, items):
 NUM = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
 
 
+def _first_num(s):
+    n = NUM.findall(s)
+    try:
+        return float(n[0].replace(",", "").rstrip(".")) if n else None
+    except ValueError:
+        return None
+
+
 def gsm_answer(text):
-    text = text.split("</think>")[-1]
-    nums = NUM.findall(text.replace("$", ""))
+    """The stated answer: \\boxed{..}, else the first line with a number after the last "answer"
+    (the number after its last "=", else its first number), else the last number in the reply.
+    Taking the last number alone misreads endings like "pay $64 for the 16 glasses"."""
+    text = text.split("</think>")[-1].replace("$", "")
+    if boxed := re.findall(r"\\boxed\{([^{}]*)\}", text):
+        return _first_num(boxed[-1])
+    hits = list(re.finditer(r"\banswer\b", text, re.I))
+    if hits:
+        line = next((l for l in text[hits[-1].end():].splitlines() if NUM.search(l)), "")
+        if line:
+            return _first_num(line.rsplit("=", 1)[-1]) if "=" in line and NUM.search(line.rsplit("=", 1)[-1]) \
+                else _first_num(line)
+    nums = NUM.findall(text)
     if not nums:
         return None
     try:
