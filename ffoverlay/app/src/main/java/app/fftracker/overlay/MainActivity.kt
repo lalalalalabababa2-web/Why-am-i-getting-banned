@@ -14,7 +14,10 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
 import android.widget.CheckBox
+import android.view.View
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -74,12 +77,45 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("bodies", false)
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("bodies", on).apply() }
         })
+        col.addView(CheckBox(this).apply {
+            text = "Zoom in for far-away enemies (every 3rd frame looks at the middle of the screen up close)"
+            isChecked = prefs.getBoolean("zoom", true)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("zoom", on).apply() }
+        })
+        col.addView(TextView(this).apply {
+            textSize = 14f
+            text = "Run the AI on (full precision on all three; the status line shows which one ran):"
+        })
+        val backends = listOf(
+            "gpu" to "GPU (fastest on most phones)",
+            "nnapi" to "AI chip (NNAPI; depends on the phone's driver)",
+            "cpu" to "CPU",
+        )
+        val chosen = prefs.getString("backend", "gpu")
+        col.addView(RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+            for ((key, label) in backends) {
+                addView(RadioButton(this@MainActivity).apply {
+                    id = View.generateViewId()
+                    text = label
+                    tag = key
+                })
+            }
+            for (i in 0 until childCount) {
+                val b = getChildAt(i) as RadioButton
+                if (b.tag == chosen) check(b.id)
+            }
+            setOnCheckedChangeListener { group, id ->
+                val key = group.findViewById<RadioButton>(id)?.tag as? String ?: return@setOnCheckedChangeListener
+                prefs.edit().putString("backend", key).apply()
+            }
+        })
 
         val confLabel = TextView(this).apply { textSize = 14f }
         fun setConfLabel(v: Int) {
             confLabel.text = "How sure before drawing a box: $v%  (lower finds more, but more false boxes)"
         }
-        val conf = prefs.getInt("conf", 40)
+        val conf = prefs.getInt("conf", 30)
         setConfLabel(conf)
         col.addView(confLabel)
         col.addView(SeekBar(this).apply {

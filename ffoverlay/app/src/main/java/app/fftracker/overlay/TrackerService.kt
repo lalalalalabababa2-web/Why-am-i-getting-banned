@@ -11,7 +11,7 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
-import android.graphics.RectF
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -69,10 +69,16 @@ class TrackerService : Service() {
     private var capH = 0
     private var frame: Bitmap? = null
 
-    private var minConf = 0.4f
+    private var minConf = 0.3f
     private var showBodies = false
+    private var zoom = true
+    private var backend = "gpu"
     private var fps = 0f
+    private var frameMs = 100f
     private var lastFrameAt = 0L
+    private var frameCount = 0L
+    private val fullRegion = Rect()
+    private val zoomRegion = Rect()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -101,8 +107,10 @@ class TrackerService : Service() {
         }, main)
 
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        minConf = prefs.getInt("conf", 40) / 100f
+        minConf = prefs.getInt("conf", 30) / 100f
         showBodies = prefs.getBoolean("bodies", false)
+        zoom = prefs.getBoolean("zoom", true)
+        backend = prefs.getString("backend", "gpu") ?: "gpu"
         val record = prefs.getBoolean("record", false)
 
         val dm = getSystemService(DisplayManager::class.java)
@@ -114,7 +122,7 @@ class TrackerService : Service() {
         workerHandler = Handler(worker.looper)
 
         try {
-            detector = Detector(this)
+            detector = Detector.create(this, backend)
         } catch (e: Exception) {
             Log.e(TAG, "model failed to load", e)
             Toast.makeText(this, "Model failed to load: ${e.message}", Toast.LENGTH_LONG).show()
@@ -209,6 +217,7 @@ class TrackerService : Service() {
     }
 
     private fun onFrame(r: ImageReader) {
+        val capturedAt = SystemClock.uptimeMillis()
         val image = try {
             r.acquireLatestImage()
         } catch (e: IllegalStateException) {
@@ -231,22 +240,42 @@ class TrackerService : Service() {
         val bmp = frame ?: return
         val det = detector ?: return
 
-        val tracks = tracker.update(det.detect(bmp, w, h, minConf))
+        // Every third frame looks only at the middle of the screen, around the crosshair, at
+        // twice the detail: far-away enemies there are too small to find in the full view.
+        fullRegion.set(0, 0, w, h)
+        val zoomPass = zoom && frameCount++ % 3 == 2L
+        val dets = if (zoomPass) {
+            zoomRegion.set((w * 0.2f).toInt(), (h * 0.15f).toInt(), (w * 0.7f).toInt(), (h * 0.65f).toInt())
+            // A box cut off by the zoom's edge is a near enemy only partly inside; the full
+            // view has all of it, so leave it out instead of shrinking its track.
+            val m = 3f
+            det.detect(bmp, zoomRegion, minConf).filter {
+                it.box.left > zoomRegion.left + m && it.box.right < zoomRegion.right - m &&
+                    it.box.top > zoomRegion.top + m && it.box.bottom < zoomRegion.bottom - m
+            }
+        } else {
+            det.detect(bmp, fullRegion, minConf)
+        }
+        val tracks = tracker.update(SelfFilter.keep(dets, w, h))
         recorder?.drawFrame(bmp, w, h, tracks, showBodies)
 
-        val now = SystemClock.elapsedRealtime()
+        val now = SystemClock.uptimeMillis()
         if (lastFrameAt > 0) {
-            val inst = 1000f / (now - lastFrameAt).coerceAtLeast(1)
-            fps = if (fps == 0f) inst else fps * 0.9f + inst * 0.1f
+            val dt = (now - lastFrameAt).coerceAtLeast(1).toFloat()
+            frameMs = frameMs * 0.9f + dt * 0.1f
+            fps = 1000f / frameMs
         }
         lastFrameAt = now
 
-        val snapshot = tracks.map { Track(it.id, it.cls, RectF(it.box), it.conf) }
-        val heads = snapshot.count { it.cls == Detector.HEAD }
-        val status = "FF Tracker  ${fps.roundToInt()} fps  heads $heads" + if (recorder != null) "  ● REC" else ""
+        val snapshot = tracks.map { it.copy() }
+        val enemies = snapshot.map { it.player }.toSet().size
+        val screenFps = overlay?.drawRate()?.roundToInt() ?: 0
+        val status = "FF Tracker  screen $screenFps fps  AI ${fps.roundToInt()}/s (${det.backend})" +
+            "  enemies $enemies" +
+            if (recorder != null) "  ● REC" else ""
         val sx = screenW.toFloat() / w
         val sy = screenH.toFloat() / h
-        main.post { overlay?.show(snapshot, sx, sy, status) }
+        main.post { overlay?.show(snapshot, capturedAt, frameMs, sx, sy, status) }
     }
 
     private fun notification(): Notification {

@@ -21,7 +21,7 @@ class BoxPainter(density: Float) {
     private val body = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(60, 220, 60); style = Paint.Style.STROKE; strokeWidth = stroke * 0.7f
     }
-    private val labelBg = Paint().apply { color = Color.argb(170, 0, 0, 0) }
+    private val labelBg = Paint()
     private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE; textSize = 11f * density
     }
@@ -48,17 +48,21 @@ class BoxPainter(density: Float) {
                 if (standing && !hasHead) {
                     val radius = max(stroke * 2f, r.width() * 0.22f)
                     canvas.drawCircle(r.centerX(), r.top + radius * 1.1f, radius, headGuess)
-                    drawLabel(canvas, "#${t.id}", r.centerX() - radius, r.top)
+                    drawLabel(canvas, t.player, r.centerX() - radius, r.top)
                 }
                 continue
             }
             canvas.drawRect(r, head)
             canvas.drawCircle(r.centerX(), r.centerY(), stroke * 1.2f, headDot)
-            drawLabel(canvas, "#${t.id}", r.left, r.top)
+            drawLabel(canvas, t.player, r.left, r.top)
         }
     }
 
-    private fun drawLabel(canvas: Canvas, text: String, x: Float, y: Float) {
+    /** The enemy's number on a chip in that enemy's own color, so several enemies are easy to
+     *  tell apart at a glance. */
+    private fun drawLabel(canvas: Canvas, player: Int, x: Float, y: Float) {
+        val text = "#$player"
+        labelBg.color = PLAYER_COLORS[player % PLAYER_COLORS.size]
         val w = label.measureText(text) + 8f
         val h = label.textSize + 6f
         canvas.drawRect(x, y - h, x + w, y, labelBg)
@@ -67,5 +71,18 @@ class BoxPainter(density: Float) {
 
     fun drawStatus(canvas: Canvas, text: String, x: Float, y: Float) {
         canvas.drawText(text, x, y, status)
+    }
+
+    private companion object {
+        val PLAYER_COLORS = intArrayOf(
+            Color.argb(210, 229, 57, 53),   // red
+            Color.argb(210, 30, 136, 229),  // blue
+            Color.argb(210, 67, 160, 71),   // green
+            Color.argb(210, 245, 124, 0),   // orange
+            Color.argb(210, 142, 36, 170),  // purple
+            Color.argb(210, 0, 151, 167),   // teal
+            Color.argb(210, 216, 27, 96),   // pink
+            Color.argb(210, 93, 64, 55),    // brown
+        )
     }
 }

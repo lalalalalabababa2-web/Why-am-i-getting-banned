@@ -7,3 +7,4 @@ train_list.txt
 __pycache__/
 data_v2.yaml
 /yolo*.pt
+data_v3.yaml

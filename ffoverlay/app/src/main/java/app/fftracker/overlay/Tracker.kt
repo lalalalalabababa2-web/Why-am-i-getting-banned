@@ -1,48 +1,117 @@
 package app.fftracker.overlay
 
 import android.graphics.RectF
+import kotlin.math.hypot
+import kotlin.math.max
 
-/** A tracked enemy part. [box] is in capture coordinates. */
-class Track(val id: Int, val cls: Int, val box: RectF, var conf: Float) {
+/**
+ * A tracked enemy part. [box] is in capture coordinates. [player] is the enemy's number: a
+ * body's own ID, and for a head, the number of the body it sits on, so one enemy shows one number.
+ */
+class Track(val id: Int, val cls: Int, val box: RectF, var conf: Float, var player: Int = id) {
     var hits = 1
     var misses = 0
+    var vx = 0f  // center movement per frame, in capture pixels
+    var vy = 0f
+
+    fun copy() = Track(id, cls, RectF(box), conf, player).also {
+        it.hits = hits; it.misses = misses; it.vx = vx; it.vy = vy
+    }
 }
 
 /**
- * Keeps an ID on each enemy across frames: each new detection is matched to the track of the
- * same class it overlaps most. Boxes are smoothed so they don't jitter, a track survives a few
- * missed frames, and a box only shows once it has been seen twice (or once with high confidence),
- * which removes most one-frame false alarms.
+ * Follows every enemy on screen at once, each with its own number.
+ *
+ * - Each track remembers how fast it moves and is matched where it should be next, so a running
+ *   enemy keeps their number.
+ * - Matching is global: all track-detection pairs are ranked and the best are taken first, so
+ *   two enemies that pass close to each other don't swap numbers.
+ * - A small or fast box that no longer overlaps its last spot is still matched if it is close
+ *   and about the same size.
+ * - A track that isn't seen keeps moving for a few frames (behind a car, a tree, a wall) and gets
+ *   its number back when it reappears. It is drawn for at most [SHOW_COAST] frames meanwhile.
+ * - A box only shows once it has been seen twice (or once with high confidence), which removes
+ *   most one-frame false alarms.
  */
 class Tracker {
     private val tracks = ArrayList<Track>()
     private var nextId = 1
 
     fun update(dets: List<Det>): List<Track> {
-        val unmatched = dets.sortedByDescending { it.conf }.toMutableList()
-        val updated = HashSet<Track>()
+        for (t in tracks) t.box.offset(t.vx, t.vy)  // predict where each enemy is now
 
-        for (det in unmatched.toList()) {
-            val best = tracks
-                .filter { it.cls == det.cls && it !in updated }
-                .maxByOrNull { iou(it.box, det.box) }
-            if (best != null && iou(best.box, det.box) > 0.2f) {
-                smooth(best.box, det.box)
-                best.conf = det.conf
-                best.hits++
-                best.misses = 0
-                updated.add(best)
-                unmatched.remove(det)
-            }
+        val pairs = ArrayList<Triple<Track, Det, Float>>()
+        for (t in tracks) for (d in dets) {
+            if (t.cls != d.cls) continue
+            val s = score(t.box, d.box)
+            if (s > 0f) pairs.add(Triple(t, d, s))
         }
-        for (t in tracks) if (t !in updated) t.misses++
-        tracks.removeAll { it.misses > MAX_MISSES }
-        for (det in unmatched) tracks.add(Track(nextId++, det.cls, RectF(det.box), det.conf))
+        pairs.sortByDescending { it.third }
 
-        return tracks.filter { it.misses == 0 && (it.hits >= 2 || it.conf >= 0.6f) }
+        val usedT = HashSet<Track>()
+        val usedD = HashSet<Det>()
+        for ((t, d, _) in pairs) {
+            if (t in usedT || d in usedD) continue
+            usedT.add(t); usedD.add(d)
+            val mx = d.box.centerX() - (t.box.centerX() - t.vx)
+            val my = d.box.centerY() - (t.box.centerY() - t.vy)
+            t.vx = if (t.hits == 1) mx else t.vx + (mx - t.vx) * VEL_FOLLOW
+            t.vy = if (t.hits == 1) my else t.vy + (my - t.vy) * VEL_FOLLOW
+            smooth(t.box, d.box)
+            t.conf = d.conf
+            t.hits++
+            t.misses = 0
+        }
+        for (t in tracks) if (t !in usedT) {
+            t.misses++
+            t.vx *= COAST_DECAY
+            t.vy *= COAST_DECAY
+        }
+        tracks.removeAll { it.misses > MAX_MISSES }
+        for (d in dets) if (d !in usedD) {
+            val id = nextId++
+            tracks.add(Track(id, d.cls, RectF(d.box), d.conf))
+        }
+
+        linkHeadsToBodies()
+        return tracks.filter { it.misses <= SHOW_COAST && (it.hits >= 2 || it.conf >= 0.6f) }
     }
 
     fun clear() = tracks.clear()
+
+    /** Gives each head its body's number. A body that was just found again takes back the
+     *  number its head kept, so the enemy's number survives the body being lost for a moment. */
+    private fun linkHeadsToBodies() {
+        val bodies = tracks.filter { it.cls == Detector.BODY }
+        for (h in tracks) {
+            if (h.cls != Detector.HEAD) continue
+            val hx = h.box.centerX()
+            val hy = h.box.centerY()
+            val body = bodies
+                .filter { b -> hx in b.box.left..b.box.right && hy in b.box.top..(b.box.top + b.box.height() * 0.45f) }
+                .minByOrNull { it.box.width() * it.box.height() } ?: continue
+            val headNumberFree = bodies.none { it !== body && it.player == h.player }
+            if (body.hits <= 2 && h.player != h.id && headNumberFree) {
+                body.player = h.player
+            }
+            h.player = body.player
+        }
+    }
+
+    /** How well detection box [d] continues track box [t]: overlap first, else closeness. */
+    private fun score(t: RectF, d: RectF): Float {
+        val overlap = iou(t, d)
+        if (overlap >= MIN_IOU) return overlap
+        val ta = t.width() * t.height()
+        val da = d.width() * d.height()
+        if (ta <= 0f || da <= 0f) return 0f
+        val ratio = da / ta
+        if (ratio < 0.4f || ratio > 2.5f) return 0f
+        val reach = max(max(t.width(), t.height()), max(d.width(), d.height())) * 0.8f
+        val dist = hypot(d.centerX() - t.centerX(), d.centerY() - t.centerY())
+        // Always below MIN_IOU, so a real overlap wins over closeness.
+        return if (dist < reach) MIN_IOU * (1f - dist / reach) else 0f
+    }
 
     private fun smooth(old: RectF, new: RectF) {
         old.left += (new.left - old.left) * FOLLOW
@@ -52,7 +121,11 @@ class Tracker {
     }
 
     private companion object {
-        const val MAX_MISSES = 4
-        const val FOLLOW = 0.7f  // how far a box moves toward the new detection each frame
+        const val MIN_IOU = 0.15f
+        const val MAX_MISSES = 10    // frames a lost enemy keeps its number
+        const val SHOW_COAST = 2     // frames a lost enemy is still drawn where it's heading
+        const val FOLLOW = 0.7f      // how far a box moves toward the new detection each frame
+        const val VEL_FOLLOW = 0.5f
+        const val COAST_DECAY = 0.7f
     }
 }

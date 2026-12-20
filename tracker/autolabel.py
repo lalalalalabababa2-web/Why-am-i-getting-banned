@@ -131,12 +131,12 @@ def head_box(kp, body):
     return max(x1, bx1), max(y1, by1), min(x2, bx2), min(y2, by2)
 
 
-def label_frames():
+def label_frames(frames=FRAMES, labels=LABELS):
     from ultralytics import YOLO
 
-    LABELS.mkdir(parents=True, exist_ok=True)
-    todo = [f for f in sorted(FRAMES.glob("*.jpg")) if not (LABELS / (f.stem + ".txt")).exists()]
-    print(f"labeling {len(todo)} frames ({len(list(LABELS.glob('*.txt')))} already done)")
+    labels.mkdir(parents=True, exist_ok=True)
+    todo = [f for f in sorted(frames.glob("*.jpg")) if not (labels / (f.stem + ".txt")).exists()]
+    print(f"labeling {len(todo)} frames ({len(list(labels.glob('*.txt')))} already done)")
     if not todo:
         return
     teacher = YOLO(TEACHER)
@@ -164,16 +164,24 @@ def label_frames():
                     rows.append(f"1 {(hx1 + hx2) / 2 / W:.6f} {(hy1 + hy2) / 2 / H:.6f} "
                                 f"{(hx2 - hx1) / W:.6f} {(hy2 - hy1) / H:.6f} {conf:.3f}")
         # The teacher's confidence is kept as a 6th column for the sheet; split() strips it.
-        (LABELS / (frame.stem + ".txt")).write_text("".join(r + "\n" for r in rows))
+        (labels / (frame.stem + ".txt")).write_text("".join(r + "\n" for r in rows))
         if i % 100 == 0 or i == len(todo):
             print(f"labeled {i}/{len(todo)}", flush=True)
 
 
 def is_own_closeup(cx, cy, w, h):
-    """The player's own character when the camera is close: aiming, Clash Squad rooms, the
-    round and BOOYAH screens. It is then big (over 42% of the frame tall) and left of center,
-    where a real enemy that close almost never is."""
-    return h >= 0.42 and cx < 0.45
+    """The player's own character in any pose, and junk the teacher boxes in the same spot.
+
+    - Close camera (aiming, Clash Squad rooms, the round and BOOYAH screens): over 42% of the
+      frame tall and left of center, where a real enemy that close almost never is.
+    - The same zone as the app's SelfFilter: standing, aiming, parachuting or knocked down at the
+      third-person camera's spot. A check of 20 random boxes there found about 17 that were the
+      player, a shop menu or an end screen, so the few real enemies lost are worth it.
+    """
+    closeup = h >= 0.42 and cx < 0.45
+    standing = 0.34 <= cx <= 0.54 and 0.45 <= cy <= 0.88 and h >= 0.25
+    low = 0.30 <= cx <= 0.58 and 0.60 <= cy <= 0.92 and h >= 0.12 and w >= 0.12  # crouched, prone
+    return closeup or standing or low
 
 
 def confident(lab):

@@ -1,9 +1,9 @@
 """Fine-tune YOLO11n on Free Fire frames to find enemy heads and bodies.
 
-    python autolabel.py              # v2 data: ~10,000 frames labeled by a pose model
-    python train.py                  # Apple GPU on an M-series Mac, else CPU
-    python train.py --epochs 40 --imgsz 640
-    python train.py --data data.yaml --name ff_head_v1   # v1: get_data.py's cleaned labels
+    python autolabel.py && python autolabel_v3.py   # v3 data
+    python train.py                  # v3: from v2's weights at 640 px; GPU if there is one, else CPU
+    python train.py --data data_v2.yaml --name ff_head_v2 --imgsz 416 --model yolo11n.pt   # v2
+    python train.py --data data.yaml --name ff_head_v1 --imgsz 416 --model yolo11n.pt      # v1
 
 Writes a checkpoint every --ckpt-every training images to runs/<name>/checkpoints/
 (img_000512.pt, img_001024.pt, ... and latest.pt), plus Ultralytics' own best.pt and
@@ -70,21 +70,25 @@ def reset_batches(trainer):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=25)
-    ap.add_argument("--imgsz", type=int, default=416,
-                    help="416 keeps heads ~28 px wide on 640x360 frames")
+    ap.add_argument("--imgsz", type=int, default=640,
+                    help="v3: 640, so far-away players keep their pixels (v2 used 416)")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--ckpt-every", type=int, default=500, help="training images per checkpoint")
-    ap.add_argument("--model", default="yolo11n.pt",
-                    help="starting weights; downloaded by Ultralytics if missing")
+    ap.add_argument("--model", default=str(HERE / "weights" / "ff_head_v2.pt"),
+                    help="starting weights: v2, or yolo11n.pt to start from Ultralytics' COCO model")
     ap.add_argument("--device", default=None)
-    ap.add_argument("--data", default=str(HERE / "data_v2.yaml"),
-                    help="data_v2.yaml (autolabel.py) or data.yaml (get_data.py)")
-    ap.add_argument("--name", default="ff_head_v2", help="run folder under runs/")
+    ap.add_argument("--data", default=str(HERE / "data_v3.yaml"),
+                    help="data_v3.yaml (autolabel_v3.py), data_v2.yaml (autolabel.py) or data.yaml (get_data.py)")
+    ap.add_argument("--name", default="ff_head_v3", help="run folder under runs/")
+    ap.add_argument("--cache", default="disk",
+                    help="disk: decoded frames saved beside the images (v3's 10,000 frames at 640 "
+                         "need about 7 GB, too much for RAM next to everything else); ram; or none")
+    ap.add_argument("--patience", type=int, default=10, help="stop after this many epochs without a better score")
     args = ap.parse_args()
 
     data = Path(args.data)
     if not data.exists():
-        raise SystemExit(f"{data} is missing: run autolabel.py (or get_data.py for data.yaml)")
+        raise SystemExit(f"{data} is missing: run autolabel_v3.py (or autolabel.py, get_data.py)")
 
     model = YOLO(args.model)
     model.add_callback("on_train_epoch_start", reset_batches)
@@ -96,9 +100,9 @@ def main():
         imgsz=args.imgsz,
         batch=args.batch,
         device=args.device or pick_device(),
-        cache="ram",
+        cache=False if args.cache == "none" else args.cache,
         close_mosaic=5,   # last epochs on plain frames, closer to what it sees live
-        patience=8,
+        patience=args.patience,
         project=str(HERE / "runs"),
         name=args.name,
         exist_ok=True,

@@ -49,7 +49,8 @@ android {
     }
 
     androidResources {
-        noCompress += "onnx"
+        // Stored uncompressed: LiteRT maps the GPU model straight from the APK.
+        noCompress += listOf("onnx", "tflite")
     }
 
     lint {
@@ -59,5 +60,11 @@ android {
 }
 
 dependencies {
+    // CPU and NNAPI backends.
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    // GPU backend: LiteRT's classic Interpreter and GPU delegate. The 2.x releases replace the
+    // delegate with a new API that pulls in AndroidX lifecycle and Guava; 1.4.2 is the last with
+    // the plain delegate.
+    implementation("com.google.ai.edge.litert:litert:1.4.2")
+    implementation("com.google.ai.edge.litert:litert-gpu:1.4.2")
 }

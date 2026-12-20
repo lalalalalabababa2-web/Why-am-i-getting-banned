@@ -1,8 +1,5 @@
 package app.fftracker.overlay
 
-import ai.onnxruntime.OnnxTensor
-import ai.onnxruntime.OrtEnvironment
-import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -10,8 +7,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import android.util.Log
 import kotlin.math.max
 import kotlin.math.min
 
@@ -19,84 +15,100 @@ import kotlin.math.min
 class Det(val cls: Int, val conf: Float, val box: RectF)
 
 /**
- * YOLO11n exported to ONNX (assets/ff_head.onnx): input 1x3x416x416 RGB in 0..1, output
- * 1x6x3549 = per candidate (cx, cy, w, h) in input pixels, then the enemy_body and
- * enemy_head scores (already sigmoid).
+ * Finds enemies with the YOLO11n model, full 32-bit floats, on one of three backends:
+ *
+ * - "gpu": LiteRT with its GPU delegate, on assets/ff_head_gpu.tflite (800x352 input: the GPU
+ *   is fast enough for more detail). See [GpuDetector].
+ * - "nnapi": ONNX Runtime handing the model to Android's NNAPI, which runs it on the phone's AI
+ *   chip where the chip's driver supports it, on assets/ff_head.onnx (640x288). See [OrtDetector].
+ * - "cpu": ONNX Runtime on the CPU, same model.
+ *
+ * Every backend falls back to the CPU if it can't load, and [backend] says what really runs.
+ *
+ * Both models output 1x6xN: per candidate (cx, cy, w, h), then the enemy_body and enemy_head
+ * scores (already sigmoid). The backends hand [detect] the boxes in input pixels.
  */
-class Detector(context: Context) : AutoCloseable {
+abstract class Detector : AutoCloseable {
     companion object {
         const val BODY = 0
         const val HEAD = 1
-        private const val SIZE = 416
+        const val TAG = "FFDetector"
         private const val NMS_IOU = 0.45f
+
+        /** [choice] is "gpu", "nnapi" or "cpu" (the "backend" setting). */
+        fun create(context: Context, choice: String): Detector = when (choice) {
+            "gpu" -> GpuDetector(context)
+            "nnapi" -> runCatching { OrtDetector(context, nnapi = true) }.getOrElse {
+                Log.w(TAG, "NNAPI unavailable, using the CPU", it)
+                OrtDetector(context, nnapi = false, label = "CPU (AI chip failed)")
+            }
+            else -> OrtDetector(context, nnapi = false)
+        }
     }
 
-    private val env = OrtEnvironment.getEnvironment()
-    private val session: OrtSession
-    private val inputName: String
+    /** The model's input size, in pixels. */
+    abstract val inW: Int
+    abstract val inH: Int
 
-    private val plane = SIZE * SIZE
-    private val input = ByteBuffer.allocateDirect(3 * plane * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-    private val pixels = IntArray(plane)
-    private val letterbox = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-    private val canvas = Canvas(letterbox)
+    /** What runs the model, for the status line: "GPU", "AI chip", "CPU", "CPU (GPU failed)". */
+    abstract val backend: String
+
+    /** Runs the model on [pixels], the letterboxed frame as inW x inH ARGB ints. Returns the
+     *  1x6xN output flattened, with boxes in input pixels. The array may be reused. */
+    protected abstract fun infer(pixels: IntArray): FloatArray
+
+    private var letterbox: Bitmap? = null
+    private var canvas: Canvas? = null
+    private var pixels = IntArray(0)
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val src = Rect()
     private val dst = RectF()
 
-    init {
-        val model = context.assets.open("ff_head.onnx").use { it.readBytes() }
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(4)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+    /** Detects enemies inside [region] of [frame]; boxes come back in [frame]'s coordinates. */
+    open fun detect(frame: Bitmap, region: Rect, minConf: Float): List<Det> {
+        val w = inW
+        val h = inH
+        var lb = letterbox
+        if (lb == null || lb.width != w || lb.height != h) {
+            lb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            letterbox = lb
+            canvas = Canvas(lb)
+            pixels = IntArray(w * h)
         }
-        session = env.createSession(model, opts)
-        inputName = session.inputNames.first()
-    }
+        // Letterbox: scale the region to fit the input keeping its shape, pad with gray like training.
+        val rw = region.width()
+        val rh = region.height()
+        val scale = min(w.toFloat() / rw, h.toFloat() / rh)
+        val padX = (w - rw * scale) / 2f
+        val padY = (h - rh * scale) / 2f
+        val c = canvas!!
+        c.drawColor(Color.rgb(114, 114, 114))
+        dst.set(padX, padY, padX + rw * scale, padY + rh * scale)
+        c.drawBitmap(frame, region, dst, paint)
+        lb.getPixels(pixels, 0, w, 0, 0, w, h)
 
-    /** Detects enemies in the top-left [width] x [height] pixels of [frame]. */
-    fun detect(frame: Bitmap, width: Int, height: Int, minConf: Float): List<Det> {
-        // Letterbox: scale to fit 416x416 keeping the aspect ratio, pad with gray like training.
-        val scale = min(SIZE.toFloat() / width, SIZE.toFloat() / height)
-        val padX = (SIZE - width * scale) / 2f
-        val padY = (SIZE - height * scale) / 2f
-        canvas.drawColor(Color.rgb(114, 114, 114))
-        src.set(0, 0, width, height)
-        dst.set(padX, padY, padX + width * scale, padY + height * scale)
-        canvas.drawBitmap(frame, src, dst, paint)
-        letterbox.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
-
-        for (i in 0 until plane) {
-            val p = pixels[i]
-            input.put(i, ((p shr 16) and 0xFF) / 255f)
-            input.put(plane + i, ((p shr 8) and 0xFF) / 255f)
-            input.put(2 * plane + i, (p and 0xFF) / 255f)
-        }
-
+        val out = infer(pixels)
+        val n = out.size / 6
+        val left = region.left.toFloat()
+        val top = region.top.toFloat()
+        val right = region.right.toFloat()
+        val bottom = region.bottom.toFloat()
         val found = ArrayList<Det>()
-        OnnxTensor.createTensor(env, input, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong())).use { tensor ->
-            session.run(mapOf(inputName to tensor)).use { result ->
-                val out = (result.get(0) as OnnxTensor).floatBuffer
-                val n = out.capacity() / 6
-                for (i in 0 until n) {
-                    val body = out.get(4 * n + i)
-                    val head = out.get(5 * n + i)
-                    val cls = if (head >= body) HEAD else BODY
-                    val conf = max(head, body)
-                    if (conf < minConf) continue
-                    val cx = out.get(i)
-                    val cy = out.get(n + i)
-                    val w = out.get(2 * n + i)
-                    val h = out.get(3 * n + i)
-                    val box = RectF(
-                        ((cx - w / 2 - padX) / scale).coerceIn(0f, width.toFloat()),
-                        ((cy - h / 2 - padY) / scale).coerceIn(0f, height.toFloat()),
-                        ((cx + w / 2 - padX) / scale).coerceIn(0f, width.toFloat()),
-                        ((cy + h / 2 - padY) / scale).coerceIn(0f, height.toFloat()),
-                    )
-                    found.add(Det(cls, conf, box))
-                }
-            }
+        for (i in 0 until n) {
+            val body = out[4 * n + i]
+            val head = out[5 * n + i]
+            val conf = max(head, body)
+            if (conf < minConf) continue
+            val cx = out[i]
+            val cy = out[n + i]
+            val bw = out[2 * n + i]
+            val bh = out[3 * n + i]
+            val box = RectF(
+                (left + (cx - bw / 2 - padX) / scale).coerceIn(left, right),
+                (top + (cy - bh / 2 - padY) / scale).coerceIn(top, bottom),
+                (left + (cx + bw / 2 - padX) / scale).coerceIn(left, right),
+                (top + (cy + bh / 2 - padY) / scale).coerceIn(top, bottom),
+            )
+            found.add(Det(if (head >= body) HEAD else BODY, conf, box))
         }
         return nms(found)
     }
@@ -107,10 +119,6 @@ class Detector(context: Context) : AutoCloseable {
             if (kept.none { it.cls == d.cls && iou(it.box, d.box) > NMS_IOU }) kept.add(d)
         }
         return kept
-    }
-
-    override fun close() {
-        session.close()
     }
 }
 
