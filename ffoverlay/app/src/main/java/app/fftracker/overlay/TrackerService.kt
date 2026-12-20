@@ -47,6 +47,7 @@ class TrackerService : Service() {
         private const val TAG = "FFTracker"
         private const val CHANNEL = "tracker"
         private const val CAPTURE_LONG_SIDE = 1280
+        private const val ZOOM_MAX_H = 0.15f  // zoom-pass boxes taller than this share of the screen are ignored
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -246,11 +247,14 @@ class TrackerService : Service() {
         val zoomPass = zoom && frameCount++ % 3 == 2L
         val dets = if (zoomPass) {
             zoomRegion.set((w * 0.2f).toInt(), (h * 0.15f).toInt(), (w * 0.7f).toInt(), (h * 0.65f).toInt())
-            // A box cut off by the zoom's edge is a near enemy only partly inside; the full
-            // view has all of it, so leave it out instead of shrinking its track.
+            // The zoom is for far-away enemies only. A near enemy's box from the zoom differs a
+            // little from the full view's, and taking both every few frames makes it wobble; a box
+            // cut off by the zoom's edge is a near enemy only partly inside. The full view has those.
             val m = 3f
+            val far = h * ZOOM_MAX_H
             det.detect(bmp, zoomRegion, minConf).filter {
-                it.box.left > zoomRegion.left + m && it.box.right < zoomRegion.right - m &&
+                it.box.height() < far &&
+                    it.box.left > zoomRegion.left + m && it.box.right < zoomRegion.right - m &&
                     it.box.top > zoomRegion.top + m && it.box.bottom < zoomRegion.bottom - m
             }
         } else {
