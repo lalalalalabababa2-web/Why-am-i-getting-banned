@@ -35,8 +35,11 @@ class MainActivity : Activity() {
     private var gpuCrashed = false
     private val prefs by lazy { getSharedPreferences(TrackerService.PREFS, MODE_PRIVATE) }
 
+    private var crash: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(this)
         val d = resources.displayMetrics.density
         val pad = (20 * d).toInt()
 
@@ -57,7 +60,10 @@ class MainActivity : Activity() {
             textSize = 15f
         })
         gap()
-        status = TextView(this).apply { textSize = 15f }
+        status = TextView(this).apply {
+            textSize = 15f
+            setTextIsSelectable(true)  // a crash report can be copied
+        }
         col.addView(status)
         gap()
 
@@ -173,6 +179,7 @@ class MainActivity : Activity() {
             }
             gpuCrashed = true
         }
+        if (!TrackerService.running) CrashLog.takeNew(this)?.let { crash = it }
         val canDraw = Settings.canDrawOverlays(this)
         overlayButton.isEnabled = !canDraw
         overlayButton.text = if (canDraw) "1. Drawing over other apps: allowed" else "1. Allow drawing over other apps"
@@ -183,7 +190,7 @@ class MainActivity : Activity() {
             gpuCrashed -> "The GPU stopped the app while it was starting last time, so the CPU is " +
                 "picked now. You can pick the GPU again to retry."
             else -> "Ready."
-        }
+        } + (crash?.let { "\n\n$it\n\n(Screenshot this and send it to fix it.)" } ?: "")
     }
 
     private fun startTracker() {

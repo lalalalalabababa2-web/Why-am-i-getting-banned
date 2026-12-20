@@ -33,8 +33,10 @@ class Track(val id: Int, val cls: Int, val box: RectF, var conf: Float, var play
  *   and about the same size.
  * - A track that isn't seen keeps moving for a few frames (behind a car, a tree, a wall) and gets
  *   its number back when it reappears. It is drawn for at most [SHOW_COAST] frames meanwhile.
- * - A box only shows once it has been seen twice (or once with high confidence), which removes
- *   most one-frame false alarms.
+ * - A box shows once it has been seen twice, which removes most one-frame false alarms; or at
+ *   once, on the first frame, if the AI is sure of it, or if a head and a body were found
+ *   together (two parts agreeing), so an enemy stepping out from behind a wall gets a box on the
+ *   first AI frame that sees them, not the second.
  */
 class Tracker {
     private val tracks = ArrayList<Track>()
@@ -78,10 +80,18 @@ class Tracker {
         }
 
         linkHeadsToBodies()
-        return tracks.filter { it.misses <= SHOW_COAST && (it.hits >= 2 || it.conf >= 0.6f) }
+        return tracks.filter { it.misses <= SHOW_COAST && (it.hits >= 2 || firstSure(it)) }
     }
 
     fun clear() = tracks.clear()
+
+    /** Whether a track seen only once may already show. */
+    private fun firstSure(t: Track): Boolean {
+        if (t.conf >= FIRST_SURE) return true
+        if (t.conf < FIRST_PAIRED) return false
+        return if (t.cls == Detector.HEAD) t.player != t.id
+        else tracks.any { it.cls == Detector.HEAD && it.misses == 0 && it.player == t.player }
+    }
 
     /** Gives each head its body's number. A body that was just found again takes back the
      *  number its head kept, so the enemy's number survives the body being lost for a moment. */
@@ -137,5 +147,7 @@ class Tracker {
         const val VEL_FOLLOW = 0.35f
         const val VEL_FOLLOW_SLOWING = 0.8f
         const val COAST_DECAY = 0.7f
+        const val FIRST_SURE = 0.55f    // shown on the first frame alone
+        const val FIRST_PAIRED = 0.4f   // shown on the first frame when head and body agree
     }
 }

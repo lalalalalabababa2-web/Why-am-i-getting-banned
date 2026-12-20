@@ -46,6 +46,9 @@ class OverlayView(
     private val camNow = PointF()
     private val camThen = PointF()
 
+    /** Called once, on the first draw (the overlay is then really on screen). */
+    var onFirstDraw: (() -> Unit)? = null
+
     /** [tracks] are copies in capture coordinates from a frame captured at [capturedAt]
      *  (uptime ms); [frameMs] is the time between model results; [sx], [sy] scale to the screen. */
     fun show(tracks: List<Track>, capturedAt: Long, frameMs: Float, sx: Float, sy: Float, status: String) {
@@ -72,6 +75,7 @@ class OverlayView(
 
     override fun onDraw(canvas: Canvas) {
         val now = SystemClock.uptimeMillis()
+        onFirstDraw?.let { onFirstDraw = null; it() }
         val dt = if (lastDrawAt > 0) (now - lastDrawAt).coerceIn(1, 100) else 16
         if (lastDrawAt > 0) {
             val inst = 1000f / dt

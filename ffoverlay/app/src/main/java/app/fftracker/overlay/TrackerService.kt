@@ -54,6 +54,7 @@ class TrackerService : Service() {
         const val PREFS = "settings"
         /** Set while the GPU starts. Still set when the app next opens: the GPU took it down. */
         const val GPU_STARTING = "gpu_starting"
+        const val START_AFTER_MS = 700L  // the model starts this long after the overlay is up
         @Volatile var running = false
             private set
 
@@ -148,8 +149,11 @@ class TrackerService : Service() {
     private val processTask = Runnable { processNext() }
 
     // Start-up, shown on the status line until the first boxes come.
-    @Volatile private var startStep = ""
+    @Volatile private var startStep = "waiting for the screen"
     @Volatile private var gotResult = false
+    @Volatile private var overlayUpAt = 0L   // when the overlay first drew, uptime ms
+    private var modelStartPosted = false     // capture thread
+    private var modelPrefs: android.content.SharedPreferences? = null
     private var startedAt = 0L
     private val startTicker = object : Runnable {
         override fun run() {
@@ -170,6 +174,7 @@ class TrackerService : Service() {
         }
         if (running || intent == null) return START_NOT_STICKY
 
+        CrashLog.install(this)
         // Android requires the foreground notification before the capture starts.
         startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
 
@@ -206,38 +211,17 @@ class TrackerService : Service() {
 
         val det = try {
             Detector.create(this, backend)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e(TAG, "model failed to load", e)
             Toast.makeText(this, "Model failed to load: ${e.message}", Toast.LENGTH_LONG).show()
             stopSelf()
             return START_NOT_STICKY
         }
         detector = det
-        // The GPU delegate is made, used and closed on the model thread. Until it has started
-        // (seconds, the first time after an install) frames are only measured for the camera.
-        workerHandler.post {
-            if (synchronized(lock) { stopped }) return@post
-            val gpu = det as? GpuDetector
-            gpu?.step = { startStep = it }
-            if (gpu != null) prefs.edit().putBoolean(GPU_STARTING, true).commit()
-            try {
-                det.start()
-            } catch (e: Throwable) {
-                Log.e(TAG, "the AI failed to start", e)
-                main.post {
-                    Toast.makeText(this, "The AI failed to start: ${e.message}", Toast.LENGTH_LONG).show()
-                    stopSelf()
-                }
-                return@post
-            } finally {
-                gpu?.step = null
-                if (gpu != null) prefs.edit().putBoolean(GPU_STARTING, false).commit()
-            }
-            gpu?.failure?.let { why ->
-                main.post { Toast.makeText(this, "GPU failed ($why), using the CPU", Toast.LENGTH_LONG).show() }
-            }
-            spec = det.input
-        }
+        // The model is started by the capture thread once the overlay is on screen and frames
+        // come in (see [onImage]): starting the GPU while the overlay and the screen capture set
+        // up their own graphics stopped the app on a Galaxy S24 FE.
+        modelPrefs = prefs
 
         measure()
         addOverlay()
@@ -254,6 +238,35 @@ class TrackerService : Service() {
         }
         running = true
         return START_NOT_STICKY
+    }
+
+    /** Model thread: starts the model (the GPU delegate is made, used and closed on this thread).
+     *  Until it has started (seconds, the first time after an install) frames are only measured
+     *  for the camera. */
+    private fun startModel() {
+        if (synchronized(lock) { stopped }) return
+        val det = detector ?: return
+        val prefs = modelPrefs
+        val gpu = det as? GpuDetector
+        gpu?.step = { startStep = it }
+        if (gpu != null) prefs?.edit()?.putBoolean(GPU_STARTING, true)?.commit()
+        try {
+            det.start()
+        } catch (e: Throwable) {
+            Log.e(TAG, "the AI failed to start", e)
+            main.post {
+                Toast.makeText(this, "The AI failed to start: ${e.message}", Toast.LENGTH_LONG).show()
+                stopSelf()
+            }
+            return
+        } finally {
+            gpu?.step = null
+            if (gpu != null) prefs?.edit()?.putBoolean(GPU_STARTING, false)?.commit()
+        }
+        gpu?.failure?.let { why ->
+            main.post { Toast.makeText(this, "GPU failed ($why), using the CPU", Toast.LENGTH_LONG).show() }
+        }
+        spec = det.input
     }
 
     /** Full display size in the current rotation, and the capture size with the same shape. */
@@ -290,6 +303,7 @@ class TrackerService : Service() {
 
     private fun addOverlay() {
         val view = OverlayView(windowContext, showBodies, camera)
+        view.onFirstDraw = { if (overlayUpAt == 0L) overlayUpAt = SystemClock.uptimeMillis() }
         wm.addView(view, overlayParams())
         overlay = view
     }
@@ -350,6 +364,10 @@ class TrackerService : Service() {
         val w = image.width
         val h = image.height
         val s = spec  // null while the model starts: frames are only measured then
+        if (s == null && !modelStartPosted && overlayUpAt != 0L && t - overlayUpAt >= START_AFTER_MS) {
+            modelStartPosted = true
+            workerHandler.post { startModel() }
+        }
         var slot: Slot? = null
         var prepStart = 0L
         try {
@@ -372,14 +390,21 @@ class TrackerService : Service() {
         }
         if (s == null || slot == null) return
 
-        val lb = letterbox(w, h, slot.zoomPass, s)
-        val input = slot.input?.takeIf { it.spec === s } ?: InputBuffer(s).also { slot.input = it }
-        prep.prepare(slot.frame!!, lb, input)
-        slot.lb = lb
-        slot.w = w
-        slot.h = h
-        slot.capturedAt = t
-        slot.gen = gen
+        try {
+            val lb = letterbox(w, h, slot.zoomPass, s)
+            val input = slot.input?.takeIf { it.spec === s } ?: InputBuffer(s).also { slot.input = it }
+            prep.prepare(slot.frame!!, lb, input)
+            slot.lb = lb
+            slot.w = w
+            slot.h = h
+            slot.capturedAt = t
+            slot.gen = gen
+        } catch (e: Throwable) {
+            Log.e(TAG, "frame prep failed", e)
+            val msg = "FF Tracker  error: ${e.javaClass.simpleName}: ${e.message?.take(80)}"
+            main.post { overlay?.setStatus(msg) }
+            return
+        }
         prepMs = ema(prepMs, (System.nanoTime() - prepStart) / 1e6f)
         publish(slot)
     }
