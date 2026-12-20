@@ -6,9 +6,6 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import ai.onnxruntime.providers.NNAPIFlags
 import android.content.Context
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.FloatBuffer
 import java.util.EnumSet
 
 /**
@@ -27,13 +24,9 @@ class OrtDetector(
     private val env = OrtEnvironment.getEnvironment()
     private val session: OrtSession
     private val inputName: String
-    override val inW: Int
-    override val inH: Int
+    override val input: InputSpec
     override val backend = label ?: if (nnapi) "AI chip" else "CPU"
 
-    private val plane: Int
-    private val floats: FloatArray
-    private val input: FloatBuffer
     private val shape: LongArray
     private var out = FloatArray(0)
 
@@ -50,27 +43,15 @@ class OrtDetector(
         session = env.createSession(model, opts)
         inputName = session.inputNames.first()
         val s = (session.inputInfo.getValue(inputName).info as TensorInfo).shape  // 1, 3, H, W
-        inH = s[2].toInt()
-        inW = s[3].toInt()
-        shape = longArrayOf(1, 3, inH.toLong(), inW.toLong())
-        plane = inW * inH
-        floats = FloatArray(3 * plane)
-        input = ByteBuffer.allocateDirect(3 * plane * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        input = InputSpec(w = s[3].toInt(), h = s[2].toInt(), channelsFirst = true)
+        shape = longArrayOf(1, 3, input.h.toLong(), input.w.toLong())
     }
 
-    override fun infer(pixels: IntArray): FloatArray {
-        val f = floats
-        val p2 = 2 * plane
-        for (i in 0 until plane) {
-            val p = pixels[i]
-            f[i] = ((p shr 16) and 0xFF) * INV255
-            f[plane + i] = ((p shr 8) and 0xFF) * INV255
-            f[p2 + i] = (p and 0xFF) * INV255
-        }
-        input.rewind()
-        input.put(f)
-        input.rewind()
-        OnnxTensor.createTensor(env, input, shape).use { tensor ->
+    override fun infer(src: InputBuffer): FloatArray {
+        // A direct buffer: ONNX Runtime reads it in place, without a copy.
+        val data = src.floats
+        rewind(data)
+        OnnxTensor.createTensor(env, data, shape).use { tensor ->
             session.run(mapOf(inputName to tensor)).use { result ->
                 val buf = (result.get(0) as OnnxTensor).floatBuffer
                 if (out.size != buf.remaining()) out = FloatArray(buf.remaining())
@@ -82,9 +63,5 @@ class OrtDetector(
 
     override fun close() {
         session.close()
-    }
-
-    private companion object {
-        const val INV255 = 1f / 255f
     }
 }

@@ -11,9 +11,11 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.PointF
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -26,6 +28,7 @@ import android.util.Log
 import android.view.Display
 import android.view.WindowManager
 import android.widget.Toast
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -33,7 +36,15 @@ import kotlin.math.roundToInt
  *
  * Screen -> VirtualDisplay (mirror, long side 1280 px) -> ImageReader -> Detector -> Tracker
  * -> OverlayView (scaled back to screen pixels), and the Recorder if recording is on.
- * Frames are taken as fast as detection finishes; older frames are dropped.
+ *
+ * Two threads share the work, so the model never waits for the CPU's part:
+ * - The capture thread ("ff-capture") takes every frame the screen sends and measures the camera's
+ *   turn on it ([CameraMotion]). When the model will soon want a new frame, it also copies the
+ *   frame and prepares the model input from it (letterbox, floats) into a free [Slot].
+ * - The model thread ("ff-detect"), which owns the GPU delegate, takes the newest prepared slot and
+ *   runs the model, decode and NMS, the tracker and the recorder, and hands the boxes to the
+ *   overlay. Meanwhile the capture thread prepares the next frame.
+ * Only the newest prepared frame waits for the model; older ones are dropped, never queued.
  */
 class TrackerService : Service() {
     companion object {
@@ -48,11 +59,29 @@ class TrackerService : Service() {
         private const val CHANNEL = "tracker"
         private const val CAPTURE_LONG_SIDE = 1280
         private const val ZOOM_MAX_H = 0.15f  // zoom-pass boxes taller than this share of the screen are ignored
+        private const val SLOTS = 3  // one with the model, one ready for it, one being prepared
+    }
+
+    /** One frame on its way to the model: the frame itself (the recorder draws it, with the boxes
+     *  found on it) and the model input made from it. */
+    private class Slot {
+        var frame: Bitmap? = null
+        var input: InputBuffer? = null
+        var lb: Letterbox? = null
+        var w = 0
+        var h = 0
+        var capturedAt = 0L
+        var gen = 0          // which ImageReader it came from: a new one means the screen rotated
+        var index = 0L       // how many frames the model had taken before this one: decides the zoom pass
+        var zoomPass = false
+        var usedAt = 0L      // when last claimed or released, so the longest-idle free slot is reused
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private lateinit var worker: HandlerThread
+    private lateinit var worker: HandlerThread  // the model thread
     private lateinit var workerHandler: Handler
+    private lateinit var capture: HandlerThread  // the capture thread
+    private lateinit var captureHandler: Handler
     private lateinit var windowContext: Context
     private lateinit var wm: WindowManager
 
@@ -63,23 +92,56 @@ class TrackerService : Service() {
     private var detector: Detector? = null
     private var recorder: Recorder? = null
     private val tracker = Tracker()
+    private val camera = CameraMotion()
 
     private var screenW = 0
     private var screenH = 0
     private var capW = 0
     private var capH = 0
-    private var frame: Bitmap? = null
+    private var gen = 0  // main thread: ImageReaders made so far
 
     private var minConf = 0.3f
     private var showBodies = false
     private var zoom = true
     private var backend = "gpu"
+
+    // Hand-over between the capture thread and the model thread, all guarded by [lock].
+    private val lock = Any()
+    private val slots = Array(SLOTS) { Slot() }
+    private var ready: Slot? = null    // the newest prepared frame, not yet taken by the model
+    private var busy: Slot? = null     // the frame the model thread is working on
+    private var busySince = 0L         // when the model thread took it (uptime ms)
+    private var cycleMs = 0f           // the model thread's time per frame (average)
+    private var cycleDevMs = 0f        // and how far one frame's time is from that (average)
+    private var taken = 0L             // frames the model thread has taken
+    private var kicked = false         // a processNext() is posted or running
+    private var stopped = false
+    private var stamp = 0L
+    @Volatile private var spec: InputSpec? = null  // the model's input, once it has started
+
+    // Capture thread.
+    private val prep = FramePrep()
+    private var lbW = 0
+    private var lbH = 0
+    private var lbSpec: InputSpec? = null
+    private lateinit var lbFull: Letterbox
+    private lateinit var lbZoom: Letterbox
+    private var lastImageAt = 0L
+    private var frameGapMs = 16f
+    @Volatile private var prepMs = 0f  // average time to copy and prepare a frame
+    @Volatile private var camMs = 0f   // average time to measure the camera's turn on a frame
+
+    // Model thread.
     private var fps = 0f
     private var frameMs = 100f
     private var lastFrameAt = 0L
-    private var frameCount = 0L
-    private val fullRegion = Rect()
-    private val zoomRegion = Rect()
+    private var modelMs = 0f
+    private var postMs = 0f
+    private var lastGen = 0
+    private var prevCapturedAt = 0L
+    private val camNow = PointF()
+    private val camThen = PointF()
+    private val processTask = Runnable { processNext() }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -121,14 +183,24 @@ class TrackerService : Service() {
 
         worker = HandlerThread("ff-detect").apply { start() }
         workerHandler = Handler(worker.looper)
+        capture = HandlerThread("ff-capture").apply { start() }
+        captureHandler = Handler(capture.looper)
 
-        try {
-            detector = Detector.create(this, backend)
+        val det = try {
+            Detector.create(this, backend)
         } catch (e: Exception) {
             Log.e(TAG, "model failed to load", e)
             Toast.makeText(this, "Model failed to load: ${e.message}", Toast.LENGTH_LONG).show()
             stopSelf()
             return START_NOT_STICKY
+        }
+        detector = det
+        // The GPU delegate is made, used and closed on the model thread. Until it has started
+        // (seconds, the first time after an install) frames are only measured for the camera.
+        workerHandler.post {
+            if (synchronized(lock) { stopped }) return@post
+            det.start()
+            spec = det.input
         }
 
         measure()
@@ -179,19 +251,26 @@ class TrackerService : Service() {
     }
 
     private fun addOverlay() {
-        val view = OverlayView(windowContext, showBodies)
+        val view = OverlayView(windowContext, showBodies, camera)
         wm.addView(view, overlayParams())
         overlay = view
     }
 
     private fun startCapture() {
-        val r = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3)
-        r.setOnImageAvailableListener({ onFrame(it) }, workerHandler)
+        val r = newReader()
         reader = r
         display = projection?.createVirtualDisplay(
             "ff-tracker", capW, capH, resources.displayMetrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, main,
         )
+    }
+
+    /** An ImageReader of the capture size, handing its frames to the capture thread. */
+    private fun newReader(): ImageReader {
+        val g = ++gen
+        val r = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3)
+        r.setOnImageAvailableListener({ onImage(it, g) }, captureHandler)
+        return r
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -202,65 +281,231 @@ class TrackerService : Service() {
 
     /** The phone rotated: resize the capture and the overlay to the new screen shape. */
     private fun reconfigure() {
+        if (!running) return
         val oldW = screenW
         val oldH = screenH
         measure()
         if (screenW == oldW && screenH == oldH) return
-        tracker.clear()
+        // The camera measure starts afresh. The tracker is the model thread's: it clears it, and
+        // forgets the last frame's time, at the first frame from the new reader, since frames of
+        // the old size may still be on their way.
+        camera.reset()
         overlay?.let { wm.updateViewLayout(it, overlayParams()) }
         val old = reader
-        val r = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3)
-        r.setOnImageAvailableListener({ onFrame(it) }, workerHandler)
+        val r = newReader()
         reader = r
         display?.resize(capW, capH, resources.displayMetrics.densityDpi)
         display?.surface = r.surface
-        workerHandler.post { old?.close() }
+        captureHandler.post { old?.close() }
     }
 
-    private fun onFrame(r: ImageReader) {
-        val capturedAt = SystemClock.uptimeMillis()
+    /** Capture thread: every frame the screen sends. */
+    private fun onImage(r: ImageReader, gen: Int) {
         val image = try {
             r.acquireLatestImage()
         } catch (e: IllegalStateException) {
             null  // reader closed during a rotation
         } ?: return
+        val t = SystemClock.uptimeMillis()
+        if (lastImageAt > 0) frameGapMs = frameGapMs * 0.9f + (t - lastImageAt).coerceIn(1, 100) * 0.1f
+        lastImageAt = t
         val w = image.width
         val h = image.height
+        val s = spec  // null while the model starts: frames are only measured then
+        var slot: Slot? = null
+        var prepStart = 0L
         try {
             val plane = image.planes[0]
-            val bmpW = plane.rowStride / plane.pixelStride
-            var bmp = frame
-            if (bmp == null || bmp.width != bmpW || bmp.height != h) {
-                bmp = Bitmap.createBitmap(bmpW, h, Bitmap.Config.ARGB_8888)
-                frame = bmp
+            val c0 = System.nanoTime()
+            camera.onFrame(plane.buffer, plane.rowStride, plane.pixelStride, w, h, t)
+            camMs = ema(camMs, (System.nanoTime() - c0) / 1e6f)
+            if (s != null) slot = claim(t)
+            if (slot != null) {
+                prepStart = System.nanoTime()
+                copy(plane, h, slot)
             }
-            bmp.copyPixelsFromBuffer(plane.buffer)
         } finally {
-            image.close()
+            image.close()  // back to the screen right away, copied first if the model takes it
         }
-        val bmp = frame ?: return
-        val det = detector ?: return
+        if (s == null || slot == null) return
 
-        // Every third frame looks only at the middle of the screen, around the crosshair, at
-        // twice the detail: far-away enemies there are too small to find in the full view.
-        fullRegion.set(0, 0, w, h)
-        val zoomPass = zoom && frameCount++ % 3 == 2L
-        val dets = if (zoomPass) {
-            zoomRegion.set((w * 0.2f).toInt(), (h * 0.15f).toInt(), (w * 0.7f).toInt(), (h * 0.65f).toInt())
+        val lb = letterbox(w, h, slot.zoomPass, s)
+        val input = slot.input?.takeIf { it.spec === s } ?: InputBuffer(s).also { slot.input = it }
+        prep.prepare(slot.frame!!, lb, input)
+        slot.lb = lb
+        slot.w = w
+        slot.h = h
+        slot.capturedAt = t
+        slot.gen = gen
+        prepMs = ema(prepMs, (System.nanoTime() - prepStart) / 1e6f)
+        publish(slot)
+    }
+
+    /** Capture thread: a free slot for the frame captured at [now], or null if the model is
+     *  better served by a later frame, or is stopping. */
+    private fun claim(now: Long): Slot? {
+        synchronized(lock) {
+            if (stopped || !wanted(now)) return null
+            var pick: Slot? = null
+            for (s in slots) {
+                if (s === ready || s === busy) continue
+                if (pick == null || s.usedAt < pick.usedAt) pick = s
+            }
+            pick?.apply {
+                usedAt = ++stamp
+                index = taken
+                zoomPass = zoom && taken % 3 == 2L
+            }
+            return pick
+        }
+    }
+
+    /**
+     * Whether to prepare the frame captured at [now] (holding [lock]). The screen sends frames
+     * faster than the model takes them, and preparing one costs a few ms of CPU the game could
+     * use, so only a frame that will be the newest ready one when the model next asks is prepared:
+     * when the model is idle, or near the end of its current frame, once the next frame might not
+     * be ready in time (allowing for the model finishing early by its usual spread). A ready frame
+     * is replaced only if the new one will be ready before the model asks, or, when the model runs
+     * late, once the ready frame is two frames old.
+     */
+    private fun wanted(now: Long): Boolean {
+        val r = ready
+        if (busy == null) return r == null
+        val left = busySince + cycleMs - now  // ms until the model should be done
+        val lead = frameGapMs + prepMs + 2f * cycleDevMs + 2f
+        return when {
+            left > lead -> false
+            r == null -> true
+            left >= prepMs -> true
+            else -> left < 0f && now - r.capturedAt > 2 * frameGapMs
+        }
+    }
+
+    /** Capture thread: copies the frame into [slot]'s bitmap, which the recorder draws later. */
+    private fun copy(plane: Image.Plane, h: Int, slot: Slot) {
+        val bmpW = plane.rowStride / plane.pixelStride
+        var bmp = slot.frame
+        if (bmp == null || bmp.width != bmpW || bmp.height != h) {
+            bmp = Bitmap.createBitmap(bmpW, h, Bitmap.Config.ARGB_8888)
+            slot.frame = bmp
+        }
+        bmp.copyPixelsFromBuffer(plane.buffer)
+    }
+
+    /** Capture thread: where the full view or the zoom pass of a [w] x [h] frame goes in the
+     *  model's input, worked out once per size. */
+    private fun letterbox(w: Int, h: Int, zoomPass: Boolean, spec: InputSpec): Letterbox {
+        if (w != lbW || h != lbH || spec !== lbSpec) {
+            lbW = w
+            lbH = h
+            lbSpec = spec
+            lbFull = Letterbox(Rect(0, 0, w, h), spec)
+            // Every third frame looks only at the middle of the screen, around the crosshair, at
+            // twice the detail: far-away enemies there are too small to find in the full view.
+            lbZoom = Letterbox(
+                Rect((w * 0.2f).toInt(), (h * 0.15f).toInt(), (w * 0.7f).toInt(), (h * 0.65f).toInt()),
+                spec,
+            )
+        }
+        return if (zoomPass) lbZoom else lbFull
+    }
+
+    /** Capture thread: [slot] is ready for the model, in place of any older ready frame. */
+    private fun publish(slot: Slot) {
+        val kick = synchronized(lock) {
+            // If the model took another frame meanwhile, this one's zoom turn is out of date; a
+            // newer frame is prepared for the model's next turn.
+            if (stopped || slot.index != taken) return
+            ready = slot
+            if (kicked) false else {
+                kicked = true
+                true
+            }
+        }
+        if (kick) workerHandler.post(processTask)
+    }
+
+    /** Model thread: runs the newest ready frame, if there is one. */
+    private fun processNext() {
+        val slot = synchronized(lock) {
+            val s = ready
+            if (stopped || s == null) {
+                kicked = false
+                return
+            }
+            ready = null
+            busy = s
+            busySince = SystemClock.uptimeMillis()
+            taken++
+            s
+        }
+        val start = System.nanoTime()
+        try {
+            process(slot)
+        } finally {
+            val again = synchronized(lock) {
+                busy = null
+                slot.usedAt = ++stamp
+                val c = (System.nanoTime() - start) / 1e6f
+                if (cycleMs > 0f) cycleDevMs = ema(cycleDevMs, abs(c - cycleMs))
+                cycleMs = ema(cycleMs, c)
+                if (!stopped && ready != null) true else {
+                    kicked = false
+                    false
+                }
+            }
+            // One frame per message, so the recorder's start and the shutdown get their turn.
+            if (again) workerHandler.post(processTask)
+        }
+    }
+
+    /** Model thread: one frame through the model, the tracker, the recorder and the overlay. */
+    private fun process(slot: Slot) {
+        val det = detector ?: return
+        val bmp = slot.frame ?: return
+        val input = slot.input ?: return
+        val lb = slot.lb ?: return
+        val w = slot.w
+        val h = slot.h
+        val capturedAt = slot.capturedAt
+        if (slot.gen != lastGen) {
+            // The first frame, or the first since the phone rotated: start afresh.
+            lastGen = slot.gen
+            tracker.clear()
+            prevCapturedAt = 0L
+        }
+
+        val t0 = System.nanoTime()
+        val out = det.infer(input)
+        val t1 = System.nanoTime()
+        val found = Detector.decode(out, lb, minConf)
+        val dets = if (slot.zoomPass) {
             // The zoom is for far-away enemies only. A near enemy's box from the zoom differs a
             // little from the full view's, and taking both every few frames makes it wobble; a box
             // cut off by the zoom's edge is a near enemy only partly inside. The full view has those.
+            val zoomRegion = lb.region
             val m = 3f
             val far = h * ZOOM_MAX_H
-            det.detect(bmp, zoomRegion, minConf).filter {
+            found.filter {
                 it.box.height() < far &&
                     it.box.left > zoomRegion.left + m && it.box.right < zoomRegion.right - m &&
                     it.box.top > zoomRegion.top + m && it.box.bottom < zoomRegion.bottom - m
             }
         } else {
-            det.detect(bmp, fullRegion, minConf)
+            found
         }
-        val tracks = tracker.update(SelfFilter.keep(dets, w, h))
+        // How far the picture slid since the last model frame (camera turns), for the tracker.
+        var camDx = 0f
+        var camDy = 0f
+        if (prevCapturedAt != 0L) {
+            camera.shiftAt(capturedAt, camNow)
+            camera.shiftAt(prevCapturedAt, camThen)
+            camDx = camNow.x - camThen.x
+            camDy = camNow.y - camThen.y
+        }
+        prevCapturedAt = capturedAt
+        val tracks = tracker.update(SelfFilter.keep(dets, w, h), camDx, camDy)
         recorder?.drawFrame(bmp, w, h, tracks, showBodies)
 
         val now = SystemClock.uptimeMillis()
@@ -273,14 +518,22 @@ class TrackerService : Service() {
 
         val snapshot = tracks.map { it.copy() }
         val enemies = snapshot.map { it.player }.toSet().size
+        modelMs = ema(modelMs, (t1 - t0) / 1e6f)
+        postMs = ema(postMs, (System.nanoTime() - t1) / 1e6f)
         val screenFps = overlay?.drawRate()?.roundToInt() ?: 0
         val status = "FF Tracker  screen $screenFps fps  AI ${fps.roundToInt()}/s (${det.backend})" +
+            "  prep ${prepMs.roundToInt()} ms  model ${modelMs.roundToInt()} ms" +
+            "  post ${postMs.roundToInt()} ms  cam ${camMs.roundToInt()} ms" +
             "  enemies $enemies" +
             if (recorder != null) "  ● REC" else ""
         val sx = screenW.toFloat() / w
         val sy = screenH.toFloat() / h
-        main.post { overlay?.show(snapshot, capturedAt, frameMs, sx, sy, status) }
+        val ms = frameMs
+        main.post { overlay?.show(snapshot, capturedAt, ms, sx, sy, status) }
     }
+
+    /** A running average that starts at the first value. */
+    private fun ema(avg: Float, x: Float) = if (avg == 0f) x else avg * 0.9f + x * 0.1f
 
     private fun notification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
@@ -306,17 +559,25 @@ class TrackerService : Service() {
 
     override fun onDestroy() {
         running = false
+        synchronized(lock) { stopped = true }
         display?.release()
         display = null
         projection?.stop()
         projection = null
         overlay?.let { runCatching { wm.removeView(it) } }
         overlay = null
+        val r = reader
+        reader = null
+        if (::capture.isInitialized) {
+            // Close the reader on the capture thread, after the frame it may be preparing.
+            captureHandler.post {
+                r?.close()
+                capture.quitSafely()
+            }
+        }
         if (::worker.isInitialized) {
-            // Finish the video and free the model on the detection thread, after its last frame.
+            // Finish the video and free the model on the model thread, after its last frame.
             workerHandler.post {
-                reader?.close()
-                reader = null
                 recorder?.let { rec ->
                     rec.finish()
                     main.post { Toast.makeText(this, "Video saved to Movies/FF Tracker", Toast.LENGTH_LONG).show() }
