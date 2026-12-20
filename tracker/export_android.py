@@ -1,14 +1,14 @@
-"""Export trained weights for the FF Tracker Android app, in full 32-bit floats.
+"""Export trained weights for the Bot Train Android app, in full 32-bit floats.
 
-    python export_android.py                                   # weights/ff_head.pt
-    python export_android.py --weights runs/ff_head_v3/checkpoints/latest.pt
+    python export_android.py                                   # weights/bot_head.pt
+    python export_android.py --weights runs/bot_head_v3/checkpoints/latest.pt
 
-Writes two models into ../ffoverlay/app/src/main/assets/:
+Writes two models into ../bottrain/app/src/main/assets/:
 
-- ff_head.onnx, input 1x3x288x640, output 1x6x3780, boxes in input pixels: for the app's CPU
+- bot_head.onnx, input 1x3x288x640, output 1x6x3780, boxes in input pixels: for the app's CPU
   and AI chip (NNAPI) backends, through ONNX Runtime. 640x288 is wide like a phone screen
   (20:9), so the whole input is game, not gray padding.
-- ff_head_gpu.tflite, input 1x3x352x800, output 1x6x5775, boxes as fractions of the input:
+- bot_head_gpu.tflite, input 1x3x352x800, output 1x6x5775, boxes as fractions of the input:
   for the GPU backend, through LiteRT. A phone GPU runs this much faster than the CPU, so it gets
   a larger input and sees far-away enemies in more detail.
 
@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-ASSETS = HERE.parent / "ffoverlay" / "app" / "src" / "main" / "assets"
+ASSETS = HERE.parent / "bottrain" / "app" / "src" / "main" / "assets"
 CPU_SIZE = (288, 640)  # height, width
 GPU_SIZE = (352, 800)
 
@@ -77,40 +77,40 @@ def main():
     from ultralytics import YOLO
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--weights", default=str(HERE / "weights" / "ff_head.pt"))
-    ap.add_argument("--frames", default=str(HERE / "datasets" / "ff_v2" / "images" / "val" / "*.jpg"),
+    ap.add_argument("--weights", default=str(HERE / "weights" / "bot_head.pt"))
+    ap.add_argument("--frames", default=str(HERE / "datasets" / "bot_v2" / "images" / "val" / "*.jpg"),
                     help="frames for the TFLite check")
     args = ap.parse_args()
 
     ASSETS.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         # Export next to a copy, so the export doesn't drop files beside the original weights.
-        w = Path(tmp) / "ff_head.pt"
+        w = Path(tmp) / "bot_head.pt"
         shutil.copy(args.weights, w)
         cpu = YOLO(str(w)).export(format="onnx", imgsz=CPU_SIZE, opset=17, simplify=True,
                                   dynamic=False, half=False, device="cpu")
-        shutil.copy(cpu, ASSETS / "ff_head.onnx")
+        shutil.copy(cpu, ASSETS / "bot_head.onnx")
 
         gpu = YOLO(str(w)).export(format="tflite", imgsz=GPU_SIZE, half=False, int8=False,
                                   nms=False, device="cpu")
-        shutil.copy(gpu, ASSETS / "ff_head_gpu.tflite")
+        shutil.copy(gpu, ASSETS / "bot_head_gpu.tflite")
 
         # The same weights at the GPU size through ONNX Runtime, as the reference.
         ref_dir = Path(tmp) / "ref"
         ref_dir.mkdir()
-        shutil.copy(args.weights, ref_dir / "ff_head.pt")
-        ref = YOLO(str(ref_dir / "ff_head.pt")).export(format="onnx", imgsz=GPU_SIZE, opset=17,
+        shutil.copy(args.weights, ref_dir / "bot_head.pt")
+        ref = YOLO(str(ref_dir / "bot_head.pt")).export(format="onnx", imgsz=GPU_SIZE, opset=17,
                                                        simplify=True, dynamic=False, device="cpu")
         frames = sorted(glob.glob(args.frames))[::50][:8]
         if frames:
-            worst = check(ASSETS / "ff_head_gpu.tflite", ref, frames)
+            worst = check(ASSETS / "bot_head_gpu.tflite", ref, frames)
             print(f"TFLite vs ONNX Runtime on {len(frames)} frames: boxes differ by at most {worst:.3f} px")
             if worst > 1.0:
                 raise SystemExit("the TFLite model disagrees with ONNX Runtime; not safe to ship")
         else:
             print(f"no frames in {args.frames}: skipped the TFLite check")
 
-    for name in ("ff_head.onnx", "ff_head_gpu.tflite"):
+    for name in ("bot_head.onnx", "bot_head_gpu.tflite"):
         print(f"wrote {ASSETS / name} ({(ASSETS / name).stat().st_size / 1e6:.1f} MB)")
 
 

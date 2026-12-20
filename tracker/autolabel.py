@@ -34,7 +34,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "datasets"
 VIDEOS = DATA / "videos"
-V2 = DATA / "ff_v2"
+V2 = DATA / "bot_v2"
 FRAMES = V2 / "frames"
 LABELS = V2 / "labels_all"
 REPO = "amer224/freefire-realgame-ds"

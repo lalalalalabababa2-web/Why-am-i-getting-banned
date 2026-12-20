@@ -6,7 +6,7 @@ APK and the app has no internet permission.
 
 | | |
 |---|---|
-| Model | YOLO11n from `../tracker`, full 32-bit precision (not compressed): `ff_head_gpu.tflite` (800×352) for the GPU, `ff_head.onnx` (640×288) for the CPU and AI chip, in `app/src/main/assets/` |
+| Model | YOLO11n from `../tracker`, full 32-bit precision (not compressed): `bot_head_gpu.tflite` (800×352) for the GPU, `bot_head.onnx` (640×288) for the CPU and AI chip, in `app/src/main/assets/` |
 | Inference | GPU: LiteRT 1.4.2 GPU delegate, full precision (the default). CPU: ONNX Runtime 1.32.0, 4 threads. AI chip: NNAPI through ONNX Runtime |
 | Platform | Android 11+ (API 30), arm64-v8a |
 | Language | Kotlin, no AndroidX |
@@ -109,8 +109,8 @@ boxed. Teammates still get boxed: to the model they are players like any other.
 ## Build
 
 ```sh
-python ../tracker/export_android.py     # trained weights -> ff_head.onnx and ff_head_gpu.tflite
-./gradlew -p ffoverlay :app:assembleRelease   # from the repository root
+python ../tracker/export_android.py     # trained weights -> bot_head.onnx and bot_head_gpu.tflite
+./gradlew -p bottrain :app:assembleRelease   # from the repository root
 ```
 
 The APK is `app/build/outputs/apk/release/app-release.apk`, signed with the repository's

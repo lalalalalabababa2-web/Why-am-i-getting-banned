@@ -5,10 +5,10 @@
 
 New in v3:
 
-1. 1,000 Free Fire gameplay screenshots from the Kaggle dataset aditmagotra/gameplay-images
+1. 1,000 gameplay screenshots from the Kaggle dataset aditmagotra/gameplay-images
    (other matches, maps, vehicles, parachuting, scopes, an older HUD); near-copies dropped.
 2. A tablet screen recording from the Kaggle dataset daoudbirouchi/ffree-firee, 4 frames a second.
-3. Your own screen recordings, if you put any in datasets/ff_v3/raw/mine/ (4 frames a second):
+3. Your own screen recordings, if you put any in datasets/bot_v3/raw/mine/ (4 frames a second):
    your phone's resolution and HUD.
 4. Mined frames from the 17 training matches: one frame halfway between every two v2 frames
    (10,000 more), scanned by the v2 model in 0.02 s each. Only the ones where v2 sees anything,
@@ -38,7 +38,7 @@ import numpy as np
 import autolabel as v2
 from autolabel import DATA, HERE, VAL_VIDEOS, confident, label_frames, video_of
 
-V3 = DATA / "ff_v3"
+V3 = DATA / "bot_v3"
 RAW = V3 / "raw"
 FRAMES = V3 / "frames"
 LABELS = V3 / "labels_all"
@@ -47,7 +47,7 @@ POOL = V3 / "pool"  # half-step frames before the v2 scan
 KAGGLE_IMAGES = ("aditmagotra/gameplay-images", "Dataset/Free Fire/image_{}.png", 1000)
 KAGGLE_VIDEOS = [("daoudbirouchi/ffree-firee", "ScreenRecording_08-19-2026 21-57-13_1.mp4", "rec1")]
 SCAN_CONF = 0.15
-STUDENT = HERE / "weights" / "ff_head_v2.pt"
+STUDENT = HERE / "weights" / "bot_head_v2.pt"
 
 
 def kaggle_get(dataset, name, dst):
@@ -122,7 +122,7 @@ def kaggle_videos():
 
 
 def own_videos():
-    """Your own screen recordings: put them in datasets/ff_v3/raw/mine/, 4 frames a second, at
+    """Your own screen recordings: put them in datasets/bot_v3/raw/mine/, 4 frames a second, at
     their full resolution so the tile pass can find far-away players in them."""
     mine = RAW / "mine"
     mine.mkdir(parents=True, exist_ok=True)

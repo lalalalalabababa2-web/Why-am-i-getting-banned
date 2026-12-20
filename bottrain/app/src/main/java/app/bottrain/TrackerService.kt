@@ -1,4 +1,4 @@
-package app.fftracker.overlay
+package app.bottrain
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -50,7 +50,7 @@ class TrackerService : Service() {
     companion object {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
-        const val ACTION_STOP = "app.fftracker.overlay.STOP"
+        const val ACTION_STOP = "app.bottrain.STOP"
         const val PREFS = "settings"
         /** Set while the GPU starts. Still set when the app next opens: the GPU took it down. */
         const val GPU_STARTING = "gpu_starting"

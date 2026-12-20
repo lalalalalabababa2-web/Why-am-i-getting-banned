@@ -1,4 +1,4 @@
-package app.fftracker.overlay
+package app.bottrain
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
@@ -9,7 +9,7 @@ import android.content.Context
 import java.util.EnumSet
 
 /**
- * ONNX Runtime on assets/ff_head.onnx (fp32, 1x3x288x640 RGB in 0..1, boxes in input pixels),
+ * ONNX Runtime on assets/bot_head.onnx (fp32, 1x3x288x640 RGB in 0..1, boxes in input pixels),
  * on the CPU or through NNAPI.
  *
  * NNAPI gets the model in full 32-bit floats (no USE_FP16) and CPU_DISABLED, so only a real
@@ -31,7 +31,7 @@ class OrtDetector(
     private var out = FloatArray(0)
 
     init {
-        val model = context.assets.open("ff_head.onnx").use { it.readBytes() }
+        val model = context.assets.open("bot_head.onnx").use { it.readBytes() }
         val opts = OrtSession.SessionOptions().apply {
             // 4 threads, not 6: the S24 FE's Exynos 2400e has 6 fast cores (1 X4 + 5 A720), but
             // The game's own game and render threads need some of them. Taking 6 would make the game

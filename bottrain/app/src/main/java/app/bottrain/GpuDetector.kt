@@ -1,4 +1,4 @@
-package app.fftracker.overlay
+package app.bottrain
 
 import android.content.Context
 import android.util.Log
@@ -15,7 +15,7 @@ import org.tensorflow.lite.gpu.GpuDelegate
 import org.tensorflow.lite.gpu.GpuDelegateFactory
 
 /**
- * LiteRT with its GPU delegate, on assets/ff_head_gpu.tflite: fp32, input 1x3x352x800 RGB in
+ * LiteRT with its GPU delegate, on assets/bot_head_gpu.tflite: fp32, input 1x3x352x800 RGB in
  * 0..1 (channels first, as exported from PyTorch; channels-last models work too), output 1x6x5775
  * with boxes as fractions of the input size.
  *
@@ -34,7 +34,7 @@ import org.tensorflow.lite.gpu.GpuDelegateFactory
  * says so.
  */
 class GpuDetector(private val context: Context) : Detector() {
-    private val model: MappedByteBuffer = mapAsset(context, "ff_head_gpu.tflite")
+    private val model: MappedByteBuffer = mapAsset(context, "bot_head_gpu.tflite")
     private val own: InputSpec
     override val input: InputSpec get() = fallback?.input ?: own
 
@@ -200,7 +200,7 @@ class GpuDetector(private val context: Context) : Detector() {
             b.get(chunk, 0, len)
             crc.update(chunk, 0, len)
         }
-        "ff_head_gpu_%08x".format(crc.value)
+        "bot_head_gpu_%08x".format(crc.value)
     }
 
     override fun close() {

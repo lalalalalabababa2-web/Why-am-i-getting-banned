@@ -1,13 +1,13 @@
-"""Fine-tune YOLO11n on Free Fire frames to find enemy heads and bodies.
+"""Fine-tune YOLO11n on gameplay frames to find enemy heads and bodies.
 
     python autolabel.py && python autolabel_v3.py   # v3 data
     python train.py                  # v3: from v2's weights at 640 px; GPU if there is one, else CPU
-    python train.py --data data_v2.yaml --name ff_head_v2 --imgsz 416 --model yolo11n.pt   # v2
-    python train.py --data data.yaml --name ff_head_v1 --imgsz 416 --model yolo11n.pt      # v1
+    python train.py --data data_v2.yaml --name bot_head_v2 --imgsz 416 --model yolo11n.pt   # v2
+    python train.py --data data.yaml --name bot_head_v1 --imgsz 416 --model yolo11n.pt      # v1
 
 Writes a checkpoint every --ckpt-every training images to runs/<name>/checkpoints/
 (img_000512.pt, img_001024.pt, ... and latest.pt), plus Ultralytics' own best.pt and
-last.pt at each epoch end. The best one is copied to weights/ff_head.pt at the end.
+last.pt at each epoch end. The best one is copied to weights/bot_head.pt at the end.
 Any checkpoint loads like normal weights: python track.py --weights <checkpoint>.
 """
 
@@ -74,12 +74,12 @@ def main():
                     help="v3: 640, so far-away players keep their pixels (v2 used 416)")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--ckpt-every", type=int, default=500, help="training images per checkpoint")
-    ap.add_argument("--model", default=str(HERE / "weights" / "ff_head_v2.pt"),
+    ap.add_argument("--model", default=str(HERE / "weights" / "bot_head_v2.pt"),
                     help="starting weights: v2, or yolo11n.pt to start from Ultralytics' COCO model")
     ap.add_argument("--device", default=None)
     ap.add_argument("--data", default=str(HERE / "data_v3.yaml"),
                     help="data_v3.yaml (autolabel_v3.py), data_v2.yaml (autolabel.py) or data.yaml (get_data.py)")
-    ap.add_argument("--name", default="ff_head_v3", help="run folder under runs/")
+    ap.add_argument("--name", default="bot_head_v3", help="run folder under runs/")
     ap.add_argument("--cache", default="disk",
                     help="disk: decoded frames saved beside the images (v3's 10,000 frames at 640 "
                          "need about 7 GB, too much for RAM next to everything else); ram; or none")
@@ -119,8 +119,8 @@ def main():
 
     best = HERE / "runs" / args.name / "weights" / "best.pt"
     (HERE / "weights").mkdir(exist_ok=True)
-    shutil.copy(best, HERE / "weights" / "ff_head.pt")
-    print(f"saved {HERE / 'weights' / 'ff_head.pt'}")
+    shutil.copy(best, HERE / "weights" / "bot_head.pt")
+    print(f"saved {HERE / 'weights' / 'bot_head.pt'}")
 
 
 if __name__ == "__main__":

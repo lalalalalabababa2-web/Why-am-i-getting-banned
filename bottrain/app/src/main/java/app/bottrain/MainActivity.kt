@@ -1,4 +1,4 @@
-package app.fftracker.overlay
+package app.bottrain
 
 import android.Manifest
 import android.app.Activity

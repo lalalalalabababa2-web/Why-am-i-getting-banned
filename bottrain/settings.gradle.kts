@@ -1,5 +1,5 @@
 // Bot Train: its own Gradle build, separate from Offline AI, run with the repository's wrapper:
-//   ./gradlew -p ffoverlay :app:assembleRelease
+//   ./gradlew -p bottrain :app:assembleRelease
 pluginManagement {
     repositories {
         google()

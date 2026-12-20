@@ -1,16 +1,16 @@
-# Free Fire head tracker
+# Bot Train head tracker
 
-A small YOLO11n detector, fine-tuned on Free Fire match footage, that finds enemy heads and
+A small YOLO11n detector, fine-tuned on match footage of the game, that finds enemy heads and
 bodies, plus a script that tracks them across frames with a numbered ID per enemy. It runs on a
 recording, a screenshot, or a live part of your screen.
 
-**On the phone, use the Android app in [`../ffoverlay`](../ffoverlay)**: it runs this model on
+**On the phone, use the Android app in [`../bottrain`](../bottrain)**: it runs this model on
 the phone and draws the boxes over the game. Everything below is for training the model and
 for running it on a computer.
 
 | | |
 |---|---|
-| Model | YOLO11n (Ultralytics), 2 classes: `enemy_body`, `enemy_head`; v2 weights in `weights/ff_head.pt` |
+| Model | YOLO11n (Ultralytics), 2 classes: `enemy_body`, `enemy_head`; v2 weights in `weights/bot_head.pt` |
 | Input size | 416 px |
 | Language | Python 3.10+ |
 | Runs on | Android through the app; on a computer, Linux/Windows/macOS on CPU, CUDA or Apple GPU |
@@ -23,7 +23,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-The trained weights are in `weights/ff_head.pt`.
+The trained weights are in `weights/bot_head.pt`.
 
 ## Track
 
@@ -67,19 +67,19 @@ those with a dashed circle. v2 trained in 1.2 hours on a 4-core CPU.
 ```sh
 python autolabel.py        # v2 data: 3.6 GB of match video -> ~14,000 frames labeled by a pose model
 python train.py            # trains on data_v2.yaml; uses a GPU if there is one
-python export_android.py   # weights/ff_head.pt -> the Android app's model
+python export_android.py   # weights/bot_head.pt -> the Android app's model
 ```
 
 `--epochs` and `--imgsz` are the main knobs; a CUDA GPU or Apple silicon is several times faster
 than the 4-core CPU the shipped weights were trained on. `python get_data.py` and
-`python train.py --data data.yaml --name ff_head_v1` rebuild v1.
+`python train.py --data data.yaml --name bot_head_v1` rebuild v1.
 
 It saves a checkpoint every 500 training images (`--ckpt-every`) to
 `runs/<name>/checkpoints/img_0000512.pt`, `img_0001008.pt`, … plus `latest.pt` (129 for the
 v2 run). Each one loads like normal weights, e.g.
-`python track.py --weights runs/ff_head_v2/checkpoints/latest.pt`, or goes into the app with
+`python track.py --weights runs/bot_head_v2/checkpoints/latest.pt`, or goes into the app with
 `python export_android.py --weights <checkpoint>`. At the end the best epoch is copied to
-`weights/ff_head.pt`.
+`weights/bot_head.pt`.
 
 ## Data (v2, shipped)
 
@@ -113,7 +113,7 @@ Known limits:
 
 `get_data.py` uses the dataset's published labels: 7,003 training and 1,228 validation frames at
 640×360 with one head box and one body box per labeled box. **They mostly box the player, not
-enemies:** 86% are the player's own character, which Free Fire's third-person camera keeps at the
+enemies:** 86% are the player's own character, which the game's third-person camera keeps at the
 same spot every frame (center x 0.39–0.47, y 0.56–0.75, 25–56% of the frame tall). After removing
 those and junk boxes, 1,087 enemies are left in 1,020 frames, and their head boxes cover head and
 shoulders.

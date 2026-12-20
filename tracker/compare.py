@@ -170,7 +170,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("old")
     ap.add_argument("new")
-    ap.add_argument("--val", default=str(HERE / "datasets" / "ff_v3" / "images" / "val" / "*.jpg"))
+    ap.add_argument("--val", default=str(HERE / "datasets" / "bot_v3" / "images" / "val" / "*.jpg"))
     ap.add_argument("--conf", type=float, default=0.3)
     ap.add_argument("--old-conf", type=float, default=0.4, help="the v2 app's default")
     ap.add_argument("--new-zoom", action="store_true")

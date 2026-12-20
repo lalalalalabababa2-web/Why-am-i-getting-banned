@@ -1,4 +1,4 @@
-"""Track Free Fire enemies' heads in a recording, a screenshot, or a live part of the screen.
+"""Track enemies' heads in a recording, a screenshot, or a live part of the screen.
 
     python track.py --source clip.mp4 --save tracked.mp4
     python track.py --source screen --region 0,40,1280,720
@@ -83,7 +83,7 @@ def draw(frame, result, show_bodies):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True, help="video, image, or 'screen'")
-    ap.add_argument("--weights", default=str(HERE / "weights" / "ff_head.pt"))
+    ap.add_argument("--weights", default=str(HERE / "weights" / "bot_head.pt"))
     ap.add_argument("--region", help="screen region x,y,w,h (default: whole main display)")
     ap.add_argument("--imgsz", type=int, default=416)
     ap.add_argument("--conf", type=float, default=0.35)
@@ -107,7 +107,7 @@ def main():
         cv2.imwrite(out, frame)
         print(f"{n} head(s) -> {out}")
         if not args.no_show:
-            cv2.imshow("ff tracker", frame)
+            cv2.imshow("bot train", frame)
             cv2.waitKey(0)
         return
 
@@ -139,7 +139,7 @@ def main():
                 writer = cv2.VideoWriter(args.save, cv2.VideoWriter_fourcc(*"mp4v"), fps_in, (w, h))
             writer.write(frame)
         if not args.no_show:
-            cv2.imshow("ff tracker", frame)
+            cv2.imshow("bot train", frame)
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
 

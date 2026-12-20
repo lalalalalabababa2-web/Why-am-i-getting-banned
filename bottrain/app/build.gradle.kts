@@ -5,14 +5,14 @@ plugins {
 val buildNumber: Int = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
 
 android {
-    namespace = "app.fftracker.overlay"
+    namespace = "app.bottrain"
 
     compileSdk {
         version = release(36)
     }
 
     defaultConfig {
-        applicationId = "app.fftracker.overlay"
+        applicationId = "app.bottrain"
         minSdk = 30
         targetSdk = 36
         versionCode = buildNumber
