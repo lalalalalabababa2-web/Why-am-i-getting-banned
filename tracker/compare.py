@@ -34,13 +34,17 @@ FAR_H = 0.12
 
 def self_body(cx, cy, w, h):
     """SelfFilter.isSelfBody, in frame fractions."""
-    standing = 0.34 <= cx <= 0.54 and 0.45 <= cy <= 0.88 and h >= 0.25
-    low = 0.30 <= cx <= 0.58 and 0.60 <= cy <= 0.92 and h >= 0.12 and w >= 0.12
-    return standing or low
+    off = abs(cx - SELF_X)
+    upright = off <= 0.055 and 0.52 <= cy <= 0.85 and h >= 0.30
+    lying = off <= 0.12 and cy >= 0.70 and w >= 0.12 and 0.08 <= h <= 0.30
+    return upright or lying
 
 
 def self_head(cx, cy, w, h):
-    return 0.37 <= cx <= 0.52 and 0.38 <= cy <= 0.62 and h >= 0.045
+    return abs(cx - SELF_X) <= 0.035 and 0.40 <= cy <= 0.58 and h >= 0.05
+
+
+SELF_X = 0.445  # the player's own character's center, as a share of the screen width
 
 
 def iou(a, b):

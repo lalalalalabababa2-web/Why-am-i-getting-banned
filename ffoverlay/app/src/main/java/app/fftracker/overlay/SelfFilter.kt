@@ -1,12 +1,15 @@
 package app.fftracker.overlay
 
 import android.graphics.RectF
+import kotlin.math.abs
 
 /**
- * Drops your own character. Free Fire's third-person camera keeps it in the same spot: centered a
- * little left of the middle, standing on the lower half of the screen, about half the screen tall
- * (on a Galaxy S24 FE: x 0.40-0.49, y 0.46-0.95). An enemy that big in exactly that spot would be
- * behind your character anyway.
+ * Drops your own character. Free Fire's third-person camera keeps it in the same spot: centered at
+ * 44.5% across, on the lower half of the screen. Measured on a Galaxy S24 FE: standing it is about
+ * half the screen tall (center 70% down), crouched about 37%. So only a box that big, centered
+ * within 5.5% of that line, counts as you; an enemy standing right next to you is smaller (a bot
+ * beside you measured 28% tall) and is kept. Lying down or knocked, you are short and wide, low on
+ * the screen.
  */
 object SelfFilter {
     fun keep(dets: List<Det>, w: Int, h: Int): List<Det> {
@@ -28,15 +31,18 @@ object SelfFilter {
         val cy = b.centerY() / h
         val bw = b.width() / w
         val bh = b.height() / h
-        val standing = cx in 0.34f..0.54f && cy in 0.45f..0.88f && bh >= 0.25f
-        val lowDown = cx in 0.30f..0.58f && cy in 0.60f..0.92f && bh >= 0.12f && bw >= 0.12f  // crouched or prone
-        return standing || lowDown
+        val off = abs(cx - SELF_X)
+        val upright = off <= 0.055f && cy in 0.52f..0.85f && bh >= 0.30f  // standing or crouched
+        val lying = off <= 0.12f && cy >= 0.70f && bw >= 0.12f && bh in 0.08f..0.30f  // prone or knocked
+        return upright || lying
     }
 
     /** The head of your character, when the model finds the head but not the body. */
     private fun isSelfHead(b: RectF, w: Int, h: Int): Boolean {
         val cx = b.centerX() / w
         val cy = b.centerY() / h
-        return cx in 0.37f..0.52f && cy in 0.38f..0.62f && b.height() / h >= 0.045f
+        return abs(cx - SELF_X) <= 0.035f && cy in 0.40f..0.58f && b.height() / h >= 0.05f
     }
+
+    private const val SELF_X = 0.445f  // your character's center, as a share of the screen width
 }
