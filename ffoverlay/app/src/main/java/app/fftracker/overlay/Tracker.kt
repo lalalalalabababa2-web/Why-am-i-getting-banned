@@ -1,6 +1,7 @@
 package app.fftracker.overlay
 
 import android.graphics.RectF
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 
@@ -11,8 +12,8 @@ import kotlin.math.max
 class Track(val id: Int, val cls: Int, val box: RectF, var conf: Float, var player: Int = id) {
     var hits = 1
     var misses = 0
-    var vx = 0f  // center movement per frame, in capture pixels
-    var vy = 0f
+    var vx = 0f  // the enemy's own center movement per model frame, in capture pixels (camera
+    var vy = 0f  // turns are measured apart, see [Tracker.update])
 
     fun copy() = Track(id, cls, RectF(box), conf, player).also {
         it.hits = hits; it.misses = misses; it.vx = vx; it.vy = vy
@@ -22,6 +23,8 @@ class Track(val id: Int, val cls: Int, val box: RectF, var conf: Float, var play
 /**
  * Follows every enemy on screen at once, each with its own number.
  *
+ * - When you turn the camera, every track first slides by the measured camera turn, so it is
+ *   looked for where the enemy now is on screen, and its speed is the enemy's own running.
  * - Each track remembers how fast it moves and is matched where it should be next, so a running
  *   enemy keeps their number.
  * - Matching is global: all track-detection pairs are ranked and the best are taken first, so
@@ -37,8 +40,9 @@ class Tracker {
     private val tracks = ArrayList<Track>()
     private var nextId = 1
 
-    fun update(dets: List<Det>): List<Track> {
-        for (t in tracks) t.box.offset(t.vx, t.vy)  // predict where each enemy is now
+    /** [camDx], [camDy]: how far the picture slid since the last model frame (capture pixels). */
+    fun update(dets: List<Det>, camDx: Float = 0f, camDy: Float = 0f): List<Track> {
+        for (t in tracks) t.box.offset(t.vx + camDx, t.vy + camDy)  // where each enemy should be now
 
         val pairs = ArrayList<Triple<Track, Det, Float>>()
         for (t in tracks) for (d in dets) {
@@ -55,8 +59,8 @@ class Tracker {
             usedT.add(t); usedD.add(d)
             val mx = d.box.centerX() - (t.box.centerX() - t.vx)
             val my = d.box.centerY() - (t.box.centerY() - t.vy)
-            t.vx = if (t.hits == 1) mx else t.vx + (mx - t.vx) * VEL_FOLLOW
-            t.vy = if (t.hits == 1) my else t.vy + (my - t.vy) * VEL_FOLLOW
+            t.vx = if (t.hits == 1) mx else t.vx + (mx - t.vx) * velFollow(t.vx, mx)
+            t.vy = if (t.hits == 1) my else t.vy + (my - t.vy) * velFollow(t.vy, my)
             smooth(t.box, d.box)
             t.conf = d.conf
             t.hits++
@@ -113,6 +117,11 @@ class Tracker {
         return if (dist < reach) MIN_IOU * (1f - dist / reach) else 0f
     }
 
+    /** Speeding up is followed gently, since one noisy frame shouldn't fling the box ahead;
+     *  slowing down or turning back is followed fast, so the box doesn't overshoot a stop. */
+    private fun velFollow(v: Float, m: Float) =
+        if (m * v < 0f || abs(m) < abs(v)) VEL_FOLLOW_SLOWING else VEL_FOLLOW
+
     private fun smooth(old: RectF, new: RectF) {
         old.left += (new.left - old.left) * FOLLOW
         old.top += (new.top - old.top) * FOLLOW
@@ -125,7 +134,8 @@ class Tracker {
         const val MAX_MISSES = 10    // frames a lost enemy keeps its number
         const val SHOW_COAST = 2     // frames a lost enemy is still drawn where it's heading
         const val FOLLOW = 0.7f      // how far a box moves toward the new detection each frame
-        const val VEL_FOLLOW = 0.5f
+        const val VEL_FOLLOW = 0.35f
+        const val VEL_FOLLOW_SLOWING = 0.8f
         const val COAST_DECAY = 0.7f
     }
 }
