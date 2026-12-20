@@ -1,5 +1,6 @@
 package app.fftracker.overlay
 
+import android.graphics.PointF
 import android.graphics.RectF
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -14,6 +15,8 @@ class Track(val id: Int, val cls: Int, val box: RectF, var conf: Float, var play
     var misses = 0
     var vx = 0f  // the enemy's own center movement per model frame, in capture pixels (camera
     var vy = 0f  // turns are measured apart, see [Tracker.update])
+    internal var lastX = 0f  // box center before this frame's prediction
+    internal var lastY = 0f
 
     fun copy() = Track(id, cls, RectF(box), conf, player).also {
         it.hits = hits; it.misses = misses; it.vx = vx; it.vy = vy
@@ -42,9 +45,25 @@ class Tracker {
     private val tracks = ArrayList<Track>()
     private var nextId = 1
 
-    /** [camDx], [camDy]: how far the picture slid since the last model frame (capture pixels). */
-    fun update(dets: List<Det>, camDx: Float = 0f, camDy: Float = 0f): List<Track> {
-        for (t in tracks) t.box.offset(t.vx + camDx, t.vy + camDy)  // where each enemy should be now
+    /**
+     * [camDx], [camDy]: how far the picture slid since the last model frame (capture pixels).
+     * [followed] gives how far the follower of the enemy with this track number saw them move
+     * since the last model frame (camera turn included), if one did; a head on a body is asked
+     * for with the body's number.
+     */
+    fun update(
+        dets: List<Det>,
+        camDx: Float = 0f,
+        camDy: Float = 0f,
+        followed: ((Int, PointF) -> Boolean)? = null,
+    ): List<Track> {
+        for (t in tracks) {  // where each enemy should be now
+            t.lastX = t.box.centerX()
+            t.lastY = t.box.centerY()
+            val id = if (t.cls == Detector.HEAD) bodyOf(t)?.id ?: t.id else t.id
+            if (followed != null && followed(id, moved)) t.box.offset(moved.x, moved.y)
+            else t.box.offset(t.vx + camDx, t.vy + camDy)
+        }
 
         val pairs = ArrayList<Triple<Track, Det, Float>>()
         for (t in tracks) for (d in dets) {
@@ -59,8 +78,9 @@ class Tracker {
         for ((t, d, _) in pairs) {
             if (t in usedT || d in usedD) continue
             usedT.add(t); usedD.add(d)
-            val mx = d.box.centerX() - (t.box.centerX() - t.vx)
-            val my = d.box.centerY() - (t.box.centerY() - t.vy)
+            // The enemy's own movement: the camera turn taken out.
+            val mx = d.box.centerX() - t.lastX - camDx
+            val my = d.box.centerY() - t.lastY - camDy
             t.vx = if (t.hits == 1) mx else t.vx + (mx - t.vx) * velFollow(t.vx, mx)
             t.vy = if (t.hits == 1) my else t.vy + (my - t.vy) * velFollow(t.vy, my)
             smooth(t.box, d.box)
@@ -84,6 +104,12 @@ class Tracker {
     }
 
     fun clear() = tracks.clear()
+
+    private val moved = PointF()
+
+    private fun bodyOf(head: Track): Track? =
+        if (head.player == head.id) null
+        else tracks.firstOrNull { it.cls == Detector.BODY && it.player == head.player }
 
     /** Whether a track seen only once may already show. */
     private fun firstSure(t: Track): Boolean {

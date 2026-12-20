@@ -63,7 +63,7 @@ class TrackerService : Service() {
         private const val CAPTURE_LONG_SIDE = 1280
         private const val ZOOM_MAX_H = 0.15f  // zoom-pass boxes taller than this share of the screen are ignored
         private const val SLOTS = 3  // one with the model, one ready for it, one being prepared
-        private const val CAM_EVERY_MS = 14  // measure the camera at most ~70 times a second
+        private const val CAM_EVERY_MS = 6  // the camera and the enemies are measured on every frame, up to 120 a second
     }
 
     /** One frame on its way to the model: the frame itself (the recorder draws it, with the boxes
@@ -78,6 +78,7 @@ class TrackerService : Service() {
         var gen = 0          // which ImageReader it came from: a new one means the screen rotated
         var index = 0L       // how many frames the model had taken before this one: decides the zoom pass
         var zoomPass = false
+        var zoomRight = false  // which half of the screen the zoom pass looks at
         var usedAt = 0L      // when last claimed or released, so the longest-idle free slot is reused
     }
 
@@ -97,6 +98,7 @@ class TrackerService : Service() {
     private var recorder: Recorder? = null
     private val tracker = Tracker()
     private val camera = CameraMotion()
+    private val followers = Followers(camera)
 
     private var screenW = 0
     private var screenH = 0
@@ -129,12 +131,14 @@ class TrackerService : Service() {
     private var lbH = 0
     private var lbSpec: InputSpec? = null
     private lateinit var lbFull: Letterbox
-    private lateinit var lbZoom: Letterbox
+    private lateinit var lbZoomLeft: Letterbox
+    private lateinit var lbZoomRight: Letterbox
     private var lastImageAt = 0L
     private var frameGapMs = 16f
     @Volatile private var prepMs = 0f  // average time to copy and prepare a frame
     private var lastCamAt = 0L
     @Volatile private var camMs = 0f   // average time to measure the camera's turn on a frame
+    @Volatile private var followMs = 0f  // average time to follow the enemies on a frame
 
     // Model thread.
     private var fps = 0f
@@ -302,7 +306,7 @@ class TrackerService : Service() {
     }
 
     private fun addOverlay() {
-        val view = OverlayView(windowContext, showBodies, camera)
+        val view = OverlayView(windowContext, showBodies, camera, followers)
         view.onFirstDraw = { if (overlayUpAt == 0L) overlayUpAt = SystemClock.uptimeMillis() }
         wm.addView(view, overlayParams())
         overlay = view
@@ -379,7 +383,10 @@ class TrackerService : Service() {
                 lastCamAt = t
                 val c0 = System.nanoTime()
                 camera.onFrame(plane.buffer, plane.rowStride, plane.pixelStride, w, h, t)
-                camMs = ema(camMs, (System.nanoTime() - c0) / 1e6f)
+                val c1 = System.nanoTime()
+                camMs = ema(camMs, (c1 - c0) / 1e6f)
+                followers.onFrame(plane.buffer, plane.rowStride, plane.pixelStride, w, h, t)
+                followMs = ema(followMs, (System.nanoTime() - c1) / 1e6f)
             }
             if (slot != null) {
                 prepStart = System.nanoTime()
@@ -391,7 +398,7 @@ class TrackerService : Service() {
         if (s == null || slot == null) return
 
         try {
-            val lb = letterbox(w, h, slot.zoomPass, s)
+            val lb = letterbox(w, h, slot, s)
             val input = slot.input?.takeIf { it.spec === s } ?: InputBuffer(s).also { slot.input = it }
             prep.prepare(slot.frame!!, lb, input)
             slot.lb = lb
@@ -423,6 +430,7 @@ class TrackerService : Service() {
                 usedAt = ++stamp
                 index = taken
                 zoomPass = zoom && taken % 3 == 2L
+                zoomRight = taken / 3 % 2 == 1L
             }
             return pick
         }
@@ -463,20 +471,25 @@ class TrackerService : Service() {
 
     /** Capture thread: where the full view or the zoom pass of a [w] x [h] frame goes in the
      *  model's input, worked out once per size. */
-    private fun letterbox(w: Int, h: Int, zoomPass: Boolean, spec: InputSpec): Letterbox {
+    private fun letterbox(w: Int, h: Int, slot: Slot, spec: InputSpec): Letterbox {
         if (w != lbW || h != lbH || spec !== lbSpec) {
             lbW = w
             lbH = h
             lbSpec = spec
             lbFull = Letterbox(Rect(0, 0, w, h), spec)
-            // Every third frame looks only at the middle of the screen, around the crosshair, at
-            // twice the detail: far-away enemies there are too small to find in the full view.
-            lbZoom = Letterbox(
-                Rect((w * 0.2f).toInt(), (h * 0.15f).toInt(), (w * 0.7f).toInt(), (h * 0.65f).toInt()),
-                spec,
-            )
+            // Every third frame looks at one half of the middle band of the screen (where the
+            // horizon and far-away enemies are), left and right in turn, both over the crosshair,
+            // at twice the detail: far-away enemies are too small to find in the full view.
+            val top = (h * 0.14f).toInt()
+            val bottom = (h * 0.6f).toInt()
+            lbZoomLeft = Letterbox(Rect((w * 0.06f).toInt(), top, (w * 0.54f).toInt(), bottom), spec)
+            lbZoomRight = Letterbox(Rect((w * 0.46f).toInt(), top, (w * 0.94f).toInt(), bottom), spec)
         }
-        return if (zoomPass) lbZoom else lbFull
+        return when {
+            !slot.zoomPass -> lbFull
+            slot.zoomRight -> lbZoomRight
+            else -> lbZoomLeft
+        }
     }
 
     /** Capture thread: [slot] is ready for the model, in place of any older ready frame. */
@@ -588,8 +601,14 @@ class TrackerService : Service() {
             camDx = camNow.x - camThen.x
             camDy = camNow.y - camThen.y
         }
+        val prevAt = prevCapturedAt
         prevCapturedAt = capturedAt
-        val tracks = tracker.update(SelfFilter.keep(dets, w, h), camDx, camDy)
+        // Each enemy is looked for where its follower saw it go since the last AI frame; an
+        // enemy without one, where the camera turn and its speed put it.
+        val tracks = tracker.update(SelfFilter.keep(dets, w, h), camDx, camDy) { id, out ->
+            prevAt != 0L && followers.moved(id, prevAt, capturedAt, out)
+        }
+        followers.anchor(anchors(tracks), capturedAt)
         recorder?.drawFrame(bmp, w, h, tracks, showBodies)
 
         val now = SystemClock.uptimeMillis()
@@ -608,6 +627,7 @@ class TrackerService : Service() {
         val status = "FF Tracker  screen $screenFps fps  AI ${fps.roundToInt()}/s (${det.backend})" +
             "  prep ${prepMs.roundToInt()} ms  model ${modelMs.roundToInt()} ms" +
             "  post ${postMs.roundToInt()} ms  cam ${camMs.roundToInt()} ms" +
+            "  follow ${"%.1f".format(followMs)} ms" +
             "  enemies $enemies" +
             (if (recorder != null) "  ● REC" else "") +
             ((det as? GpuDetector)?.failure?.let { "  GPU error: $it" } ?: "")
@@ -616,6 +636,17 @@ class TrackerService : Service() {
         val sy = screenH.toFloat() / h
         val ms = frameMs
         main.post { overlay?.show(snapshot, capturedAt, ms, sx, sy, status) }
+    }
+
+    /** The enemies to follow between AI frames: each body, and each head that sits on no body
+     *  (a head on a body moves with the body's follower). Nearest (biggest) first. */
+    private fun anchors(tracks: List<Track>): List<Anchor> {
+        val bodies = tracks.filter { it.cls == Detector.BODY }
+        val players = bodies.mapTo(HashSet()) { it.player }
+        return tracks
+            .filter { it.cls == Detector.BODY || it.player !in players }
+            .sortedByDescending { it.box.height() }
+            .map { Anchor(it.id, it.cls, it.box.centerX(), it.box.centerY(), it.box.width(), it.box.height(), it.misses == 0) }
     }
 
     /** A running average that starts at the first value. */

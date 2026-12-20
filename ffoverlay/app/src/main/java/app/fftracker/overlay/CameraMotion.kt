@@ -27,7 +27,7 @@ import kotlin.math.min
  * far as the camera turns).
  *
  * [onFrame] runs on the capture thread, on every frame the model takes and often enough between
- * them for smooth boxes (about 60 times a second).
+ * them, up to every frame the screen sends (120 a second).
  * [shiftAt], [latest] and [reset] can be called from any thread.
  */
 class CameraMotion {

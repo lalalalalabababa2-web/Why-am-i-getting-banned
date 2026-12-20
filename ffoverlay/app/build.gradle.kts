@@ -67,4 +67,5 @@ dependencies {
     // the plain delegate.
     implementation("com.google.ai.edge.litert:litert:1.4.2")
     implementation("com.google.ai.edge.litert:litert-gpu:1.4.2")
+    testImplementation("junit:junit:4.13.2")
 }
