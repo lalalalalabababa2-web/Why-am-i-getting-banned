@@ -38,8 +38,12 @@ On screen:
   facing away), so this marks where the head should be, in the top of the body.
 - **Green box**: an enemy's body, only with **Also box bodies** ticked.
 - The status line: **screen** is how often the boxes are redrawn (your screen's refresh rate,
-  60 or 120), **AI** is how many frames a second the model looks at, and **enemies** is how
-  many are on screen.
+  60 or 120), **AI** is how many frames a second the model looks at and what runs it (e.g.
+  `GPU OpenCL`), then where each frame's time goes: **prep** (copying the frame and making the
+  model's input, done while the model works on the previous frame), **model**, **post** (boxes,
+  tracking, recording) and **cam** (measuring the camera turn, on every frame), and **enemies**
+  is how many are on screen. If **model** is most of the time between AI frames, the GPU itself
+  is the limit.
 
 Your own character is left out: the model was trained with it as background, and the app also
 drops a box only if it is your character's size (about half the screen tall standing, a third
@@ -48,12 +52,14 @@ boxed. Teammates still get boxed: to the model they are players like any other.
 
 ## How it works
 
-- `TrackerService` mirrors the screen into a 1280-px-wide capture (MediaProjection), and each
-  frame goes through `Detector`: letterboxed to 640×288, run through the model, decoded and
-  filtered with per-class NMS. Every third frame, with zoom on, the model looks only at the
-  middle half of the screen instead, at twice the detail; boxes cut off by the zoom's edge are
-  left to the full view. Frames that arrive while one is being processed are dropped, so it
-  runs as fast as the model does.
+- `TrackerService` mirrors the screen into a 1280-px-wide capture (MediaProjection). Two threads
+  share the work. The capture thread takes every frame, measures the camera turn on it, and,
+  shortly before the model wants its next frame, letterboxes the newest one to the model's size
+  (800×352 on the GPU, 640×288 otherwise) into one of three slots. The model thread, which owns
+  the GPU, takes the newest prepared frame, runs the model, decodes it and filters it with
+  per-class NMS, so the CPU's part never holds up the GPU. Older frames are dropped, never
+  queued. Every third model frame, with zoom on, looks only at the middle of the screen at
+  twice the detail, and keeps only small (far-away) enemies not cut off by its edge.
 - `CameraMotion` measures, on every captured frame, how far the picture slid: turning the camera
   slides the whole world across the screen. It sums the brightness of each pixel column and row
   of three patches above your character and finds the shift that lines them up with the last
