@@ -4,7 +4,7 @@ import android.graphics.RectF
 import kotlin.math.abs
 
 /**
- * Drops your own character. Free Fire's third-person camera keeps it in the same spot: centered at
+ * Drops your own character. The game's third-person camera keeps it in the same spot: centered at
  * 44.5% across, on the lower half of the screen. Measured on a Galaxy S24 FE: standing it is about
  * half the screen tall (center 70% down), crouched about 37%. So only a box that big, centered
  * within 5.5% of that line, counts as you; an enemy standing right next to you is smaller (a bot

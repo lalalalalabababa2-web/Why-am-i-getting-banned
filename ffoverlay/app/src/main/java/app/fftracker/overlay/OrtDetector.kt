@@ -34,7 +34,7 @@ class OrtDetector(
         val model = context.assets.open("ff_head.onnx").use { it.readBytes() }
         val opts = OrtSession.SessionOptions().apply {
             // 4 threads, not 6: the S24 FE's Exynos 2400e has 6 fast cores (1 X4 + 5 A720), but
-            // Free Fire's game and render threads need some of them. Taking 6 would make the game
+            // The game's own game and render threads need some of them. Taking 6 would make the game
             // and the model fight over cores and stutter both; 4 leaves the game room.
             setIntraOpNumThreads(4)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)

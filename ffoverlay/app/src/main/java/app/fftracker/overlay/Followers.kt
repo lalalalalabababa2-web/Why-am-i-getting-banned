@@ -27,7 +27,7 @@ class Anchor(
  *   afresh at the corrected spot.
  * - The overlay and the tracker ask [moved]: how far an enemy went between two frames.
  *
- * Measured on Free Fire footage (AI 5 times a second): running enemies are boxed 19 px from their
+ * Measured on gameplay footage (AI 5 times a second): running enemies are boxed 19 px from their
  * center on the median instead of 32 px with the last AI box moved by the camera and their speed.
  */
 class Followers(private val camera: CameraMotion) {

@@ -107,7 +107,7 @@ object CrashLog {
         for (r in runs) {
             val l = r.lowercase(Locale.US)
             if ("sig" in l || "abort" in l || "fault" in l || ".so" in l || "assert" in l ||
-                "fatal" in l || "error" in l || "fail" in l || "thread" in l || "ff-" in l
+                "fatal" in l || "error" in l || "fail" in l || "thread" in l || "bot-" in l
             ) keep.add(r.take(160))
             if (keep.size >= 18) break
         }

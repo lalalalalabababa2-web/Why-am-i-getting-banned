@@ -1,4 +1,4 @@
-// FF Tracker: its own Gradle build, separate from Offline AI, run with the repository's wrapper:
+// Bot Train: its own Gradle build, separate from Offline AI, run with the repository's wrapper:
 //   ./gradlew -p ffoverlay :app:assembleRelease
 pluginManagement {
     repositories {
@@ -16,5 +16,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "FFTracker"
+rootProject.name = "BotTrain"
 include(":app")

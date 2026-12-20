@@ -18,7 +18,7 @@ android {
         versionCode = buildNumber
         versionName = "0.1.$buildNumber"
         ndk {
-            // ONNX Runtime ships four ABIs; phones that run Free Fire well are all 64-bit ARM.
+            // ONNX Runtime ships four ABIs; phones that run the game well are all 64-bit ARM.
             abiFilters += listOf("arm64-v8a")
         }
     }

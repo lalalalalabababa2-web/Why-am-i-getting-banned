@@ -64,7 +64,7 @@ abstract class Detector : AutoCloseable {
     companion object {
         const val BODY = 0
         const val HEAD = 1
-        const val TAG = "FFDetector"
+        const val TAG = "BotTrain"
         private const val NMS_IOU = 0.45f
         private val BY_CONF_DESC = Comparator<Det> { a, b -> b.conf.compareTo(a.conf) }
 

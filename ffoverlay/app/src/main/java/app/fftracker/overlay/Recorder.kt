@@ -25,7 +25,7 @@ import kotlin.math.min
 /**
  * Records what the tracker sees, boxes drawn in, to an H.264 MP4. Each processed frame is
  * drawn onto the encoder's input surface; when recording stops the file is moved to the
- * gallery under Movies/FF Tracker.
+ * gallery under Movies/Bot Train.
  *
  * Android 14+ allows one capture display per screen-capture permission, and the tracker
  * already uses it, so the video is made from the tracker's frames rather than a second
@@ -56,7 +56,7 @@ class Recorder(private val context: Context, val width: Int, val height: Int, de
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         surface = codec.createInputSurface()
         codec.start()
-        drainer = thread(name = "ff-recorder") { drain() }
+        drainer = thread(name = "bot-recorder") { drain() }
     }
 
     /** Draws one frame (top-left [w] x [h] of [frame]) with its boxes. Call from one thread. */
@@ -136,7 +136,7 @@ class Recorder(private val context: Context, val width: Int, val height: Int, de
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/FF Tracker")
+            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/Bot Train")
         }
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return

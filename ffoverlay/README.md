@@ -1,6 +1,6 @@
-# FF Tracker (Android)
+# Bot Train (Android)
 
-Boxes every enemy's head over Free Fire while you play, each with their own number and color, and
+Boxes every enemy's head during bot play, each with their own number and color, and
 can record the match with the boxes drawn in. Everything runs on the phone: the model is in the
 APK and the app has no internet permission.
 
@@ -14,7 +14,7 @@ APK and the app has no internet permission.
 
 ## Use
 
-1. Install the APK and open **FF Tracker**.
+1. Install the APK and open **Bot Train**.
 2. **Allow drawing over other apps** (opens Settings; switch it on, come back).
 3. Optional:
    - **Record a video** with the boxes.
@@ -30,8 +30,8 @@ APK and the app has no internet permission.
      whole app down while starting, the app picks the CPU next time and says so.
    - How sure it must be before it draws a box (30% by default).
 4. **Start tracker** and pick **Entire screen** when Android asks what to share, then open
-   Free Fire.
-5. Stop from the app or the notification. A recording is saved to **Movies/FF Tracker**.
+   the game for bot play.
+5. Stop from the app or the notification. A recording is saved to **Movies/Bot Train**.
 
 On screen:
 
@@ -77,8 +77,8 @@ boxed. Teammates still get boxed: to the model they are players like any other.
   body's) that follows how they look on every frame the screen sends, up to 120 a second:
   a MOSSE correlation filter on a 32×64 grid around the enemy, first moved by the camera turn,
   about 0.2 ms per enemy. AI results are late, so each one corrects the follower by how far off
-  it was at the frame the AI saw, and the follower learns the enemy's look afresh there. On Free
-  Fire footage with the AI 5 times a second, running enemies were boxed 19 px from their center
+  it was at the frame the AI saw, and the follower learns the enemy's look afresh there. On gameplay
+  footage with the AI 5 times a second, running enemies were boxed 19 px from their center
   (median) instead of 32 px with the last AI box moved by the camera turn and the enemy's speed;
   at 10 times a second, 13 px instead of 21. A follower whose match isn't clear for 3 frames in
   a row is not used until the next AI result.

@@ -50,7 +50,7 @@ class MainActivity : Activity() {
         fun gap() = col.addView(android.view.View(this), LinearLayout.LayoutParams(MATCH_PARENT, (14 * d).toInt()))
 
         col.addView(TextView(this).apply {
-            text = "FF Tracker"
+            text = "Bot Train"
             textSize = 26f
             setTypeface(typeface, Typeface.BOLD)
         })
@@ -76,7 +76,7 @@ class MainActivity : Activity() {
         col.addView(overlayButton, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         col.addView(CheckBox(this).apply {
-            text = "Record a video with the boxes (saved to Movies/FF Tracker)"
+            text = "Record a video with the boxes (saved to Movies/Bot Train)"
             isChecked = prefs.getBoolean("record", false)
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("record", on).apply() }
         })
@@ -185,8 +185,8 @@ class MainActivity : Activity() {
         overlayButton.text = if (canDraw) "1. Drawing over other apps: allowed" else "1. Allow drawing over other apps"
         startButton.text = if (TrackerService.running) "Stop tracker" else "2. Start tracker"
         status.text = when {
-            TrackerService.running -> "Running. Switch to Free Fire."
-            !canDraw -> "Step 1 first: let FF Tracker draw over other apps."
+            TrackerService.running -> "Running. Switch to bot play."
+            !canDraw -> "Step 1 first: let Bot Train draw over other apps."
             gpuCrashed -> "The GPU stopped the app while it was starting last time, so the CPU is " +
                 "picked now. You can pick the GPU again to retry."
             else -> "Ready."

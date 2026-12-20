@@ -38,10 +38,10 @@ import kotlin.math.roundToInt
  * -> OverlayView (scaled back to screen pixels), and the Recorder if recording is on.
  *
  * Two threads share the work, so the model never waits for the CPU's part:
- * - The capture thread ("ff-capture") takes every frame the screen sends and measures the camera's
+ * - The capture thread ("bot-capture") takes every frame the screen sends and measures the camera's
  *   turn on it ([CameraMotion]). When the model will soon want a new frame, it also copies the
  *   frame and prepares the model input from it (letterbox, floats) into a free [Slot].
- * - The model thread ("ff-detect"), which owns the GPU delegate, takes the newest prepared slot and
+ * - The model thread ("bot-detect"), which owns the GPU delegate, takes the newest prepared slot and
  *   runs the model, decode and NMS, the tracker and the recorder, and hands the boxes to the
  *   overlay. Meanwhile the capture thread prepares the next frame.
  * Only the newest prepared frame waits for the model; older ones are dropped, never queued.
@@ -58,7 +58,7 @@ class TrackerService : Service() {
         @Volatile var running = false
             private set
 
-        private const val TAG = "FFTracker"
+        private const val TAG = "BotTrain"
         private const val CHANNEL = "tracker"
         private const val CAPTURE_LONG_SIDE = 1280
         private const val ZOOM_MAX_H = 0.15f  // zoom-pass boxes taller than this share of the screen are ignored
@@ -164,7 +164,7 @@ class TrackerService : Service() {
             if (!running || gotResult) return
             val secs = (SystemClock.uptimeMillis() - startedAt) / 1000
             val what = when (backend) { "gpu" -> "GPU"; "nnapi" -> "AI chip"; else -> "CPU" }
-            overlay?.setStatus("FF Tracker  starting the AI on the $what... $secs s  $startStep")
+            overlay?.setStatus("Bot Train  starting the AI on the $what... $secs s  $startStep")
             main.postDelayed(this, 500)
         }
     }
@@ -208,9 +208,9 @@ class TrackerService : Service() {
             .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
         wm = windowContext.getSystemService(WindowManager::class.java)
 
-        worker = HandlerThread("ff-detect").apply { start() }
+        worker = HandlerThread("bot-detect").apply { start() }
         workerHandler = Handler(worker.looper)
-        capture = HandlerThread("ff-capture").apply { start() }
+        capture = HandlerThread("bot-capture").apply { start() }
         captureHandler = Handler(capture.looper)
 
         val det = try {
@@ -302,7 +302,7 @@ class TrackerService : Service() {
         alpha = 0.8f
         layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         fitInsetsTypes = 0
-        title = "FF Tracker overlay"
+        title = "Bot Train overlay"
     }
 
     private fun addOverlay() {
@@ -316,7 +316,7 @@ class TrackerService : Service() {
         val r = newReader()
         reader = r
         display = projection?.createVirtualDisplay(
-            "ff-tracker", capW, capH, resources.displayMetrics.densityDpi,
+            "bot-train", capW, capH, resources.displayMetrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, main,
         )
     }
@@ -408,7 +408,7 @@ class TrackerService : Service() {
             slot.gen = gen
         } catch (e: Throwable) {
             Log.e(TAG, "frame prep failed", e)
-            val msg = "FF Tracker  error: ${e.javaClass.simpleName}: ${e.message?.take(80)}"
+            val msg = "Bot Train  error: ${e.javaClass.simpleName}: ${e.message?.take(80)}"
             main.post { overlay?.setStatus(msg) }
             return
         }
@@ -527,7 +527,7 @@ class TrackerService : Service() {
         } catch (e: Throwable) {
             // Show it instead of taking the app down; the next frame tries again.
             Log.e(TAG, "frame failed", e)
-            val msg = "FF Tracker  error: ${e.javaClass.simpleName}: ${e.message?.take(80)}"
+            val msg = "Bot Train  error: ${e.javaClass.simpleName}: ${e.message?.take(80)}"
             main.post { overlay?.setStatus(msg) }
         } finally {
             val again = synchronized(lock) {
@@ -624,7 +624,7 @@ class TrackerService : Service() {
         modelMs = ema(modelMs, (t1 - t0) / 1e6f)
         postMs = ema(postMs, (System.nanoTime() - t1) / 1e6f)
         val screenFps = overlay?.drawRate()?.roundToInt() ?: 0
-        val status = "FF Tracker  screen $screenFps fps  AI ${fps.roundToInt()}/s (${det.backend})" +
+        val status = "Bot Train  screen $screenFps fps  AI ${fps.roundToInt()}/s (${det.backend})" +
             "  prep ${prepMs.roundToInt()} ms  model ${modelMs.roundToInt()} ms" +
             "  post ${postMs.roundToInt()} ms  cam ${camMs.roundToInt()} ms" +
             "  follow ${"%.1f".format(followMs)} ms" +
@@ -666,7 +666,7 @@ class TrackerService : Service() {
         )
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_target)
-            .setContentTitle("FF Tracker is running")
+            .setContentTitle("Bot Train is running")
             .setContentText("Tap Stop to end tracking" + if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("record", false)) " and save the video" else "")
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
@@ -697,7 +697,7 @@ class TrackerService : Service() {
             workerHandler.post {
                 recorder?.let { rec ->
                     rec.finish()
-                    main.post { Toast.makeText(this, "Video saved to Movies/FF Tracker", Toast.LENGTH_LONG).show() }
+                    main.post { Toast.makeText(this, "Video saved to Movies/Bot Train", Toast.LENGTH_LONG).show() }
                 }
                 recorder = null
                 detector?.close()
