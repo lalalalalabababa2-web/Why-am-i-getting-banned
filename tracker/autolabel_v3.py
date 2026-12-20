@@ -193,6 +193,9 @@ def frame_sets():
         elif has:
             pos.append(stem)
         elif stem.endswith("_h"):  # v2 boxed something here, and the teacher found no one
+            # Not used for training: in a check of 16, about half held a real enemy the teacher
+            # missed (far away, knocked, on a vehicle). As "no one here" they taught the model to
+            # miss exactly those, and its score fell below v2's.
             mined_neg.append(stem)
         else:
             neg.append(stem)
@@ -200,8 +203,8 @@ def frame_sets():
     return where, pos, mined_neg, neg, val
 
 
-def neg_count(pos, mined_neg):
-    return max(0, int(len(pos) * v2.NEG_PER_POS) - len(mined_neg))
+def neg_count(pos):
+    return int(len(pos) * v2.NEG_PER_POS)
 
 
 def tile_pass():
@@ -325,7 +328,7 @@ def split():
     shutil.rmtree(ZOOM, ignore_errors=True)
     ZOOM.mkdir(parents=True)
     where, pos, mined_neg, neg, val = frame_sets()
-    train = pos + mined_neg + neg[: neg_count(pos, mined_neg)]
+    train = pos + neg[: neg_count(pos)]
     for part, stems in (("train", train), ("val", val)):
         (V3 / "images" / part).mkdir(parents=True)
         (V3 / "labels" / part).mkdir(parents=True)
@@ -358,7 +361,8 @@ def split():
     small = lambda part: sum(l.startswith("0 ") and float(l.split()[4]) < 0.1
                              for p in (V3 / "labels" / part).glob("*.txt") if "_zoom" not in p.stem
                              for l in p.read_text().splitlines())
-    print(f"train: {len(train)} frames ({len(pos)} with enemies, {len(mined_neg)} mined negatives) "
+    print(f"train: {len(train)} frames ({len(pos)} with enemies; {len(mined_neg)} mined frames "
+          f"with no teacher boxes left out) "
           f"+ {zoomed} zoomed views ({zoomed_neg} without enemies), "
           f"{count('train', 0)} bodies ({small('train')} far away), {count('train', 1)} heads")
     print(f"val:   {len(val)} frames, {count('val', 0)} bodies ({small('val')} far away), "

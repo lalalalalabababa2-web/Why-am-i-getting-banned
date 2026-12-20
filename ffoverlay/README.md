@@ -23,8 +23,11 @@ APK and the app has no internet permission.
      the screen, around the crosshair, at twice the detail.
    - **Run the AI on**: **GPU** (default), **AI chip** or **CPU**. Compare the AI number in the
      status line. If the GPU or the chip can't run the model, the app uses the CPU and says so in
-     brackets, e.g. `(CPU (AI chip failed))`. On a Galaxy S24 FE the GPU gave 15 AI frames a
-     second, the CPU 5, and the AI chip failed.
+     brackets, e.g. `(CPU (AI chip failed))`, with the GPU's error at the end of the line. On a
+     Galaxy S24 FE the GPU gave 15 AI frames a second, the CPU 5, and the AI chip failed. While
+     the AI starts, the status line counts the seconds and names the step; the GPU's first start
+     after an install builds its programs and can take up to a minute. If the GPU ever takes the
+     whole app down while starting, the app picks the CPU next time and says so.
    - How sure it must be before it draws a box (30% by default).
 4. **Start tracker** and pick **Entire screen** when Android asks what to share, then open
    Free Fire.
@@ -60,7 +63,8 @@ boxed. Teammates still get boxed: to the model they are players like any other.
   per-class NMS, so the CPU's part never holds up the GPU. Older frames are dropped, never
   queued. Every third model frame, with zoom on, looks only at the middle of the screen at
   twice the detail, and keeps only small (far-away) enemies not cut off by its edge.
-- `CameraMotion` measures, on every captured frame, how far the picture slid: turning the camera
+- `CameraMotion` measures, on every frame the model takes and about 60 times a second in
+  between, how far the picture slid: turning the camera
   slides the whole world across the screen. It sums the brightness of each pixel column and row
   of three patches above your character and finds the shift that lines them up with the last
   frame's, taking the middle of the three answers. It learns which spots never change while the

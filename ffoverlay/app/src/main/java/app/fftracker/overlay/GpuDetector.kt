@@ -23,8 +23,8 @@ import org.tensorflow.lite.gpu.GpuDelegateFactory
  *   the same boxes as the CPU (checked against ONNX Runtime: identical outputs).
  * - Sustained speed: tuned for running every frame for minutes, not for one fast answer (this
  *   also lets the delegate pick its fastest kernels; it never changes the precision).
- * - OpenCL is tried first, then OpenGL (what the delegate does by itself, but this way [backend]
- *   names the one that runs, and a GPU whose OpenCL answer is wrong still gets OpenGL).
+ * - The delegate picks OpenCL or OpenGL by itself. (Forcing one of them made the GPU start fail on
+ *   a Galaxy S24 FE, where the delegate's own choice runs at 15 frames a second.)
  * - The compiled GPU programs are cached in the app's code cache, so only the first start after
  *   installing a new model is slow.
  *
@@ -42,8 +42,10 @@ class GpuDetector(private val context: Context) : Detector() {
     private var gpu: GpuDelegate? = null
     private var fallback: Detector? = null
     private var normalized = true
-    private var label = "GPU"
-    override val backend: String get() = fallback?.backend ?: label
+    override val backend: String get() = fallback?.backend ?: "GPU"
+
+    /** Told each start-up step, on the model thread, so the status line can show it. */
+    var step: ((String) -> Unit)? = null
 
     private var output: ByteBuffer = ByteBuffer.allocateDirect(0)
     private var outputFloats: FloatBuffer = output.asFloatBuffer()
@@ -64,31 +66,40 @@ class GpuDetector(private val context: Context) : Detector() {
         )
     }
 
+    /** Why the GPU isn't used, for the status line; null while it is. */
+    var failure: String? = null
+        private set
+
     override fun start() {
         // LiteRT's list only names GPUs Google has tested; others (like Samsung's Xclipse) often
         // work. So the GPU is tried either way, and its answer is checked against the CPU's below.
         val listed = runCatching { CompatibilityList().use { it.isDelegateSupportedOnThisDevice } }
         Log.i(TAG, "GPU on LiteRT's tested list: ${listed.getOrNull()}")
-        for ((api, name) in GPU_APIS) {
-            try {
-                open(api)
-                label = "GPU $name"
-                Log.i(TAG, "running on the GPU with $name")
-                return
-            } catch (e: Throwable) {
-                Log.w(TAG, "GPU with $name unavailable", e)
-                release()
-            }
+        try {
+            open()
+            Log.i(TAG, "running on the GPU")
+        } catch (e: Throwable) {
+            Log.w(TAG, "GPU unavailable", e)
+            release()
+            useCpu(e)
         }
+    }
+
+    /** The GPU failed (at start or while running): the CPU takes over from the next frame. Its
+     *  input is smaller, so frames already prepared for the GPU must be dropped. */
+    fun useCpu(why: Throwable) {
+        if (fallback != null) return
+        release()
+        failure = (why.message ?: why.javaClass.simpleName).take(80)
         fallback = OrtDetector(context, nnapi = false, label = "CPU (GPU failed)")
     }
 
-    private fun open(api: GpuDelegateFactory.Options.GpuBackend) {
+    private fun open() {
+        step?.invoke("loading the GPU")
         val opts = GpuDelegateFactory.Options().apply {
             setPrecisionLossAllowed(false)
             setInferencePreference(GpuDelegateFactory.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
             setSerializationParams(context.codeCacheDir.absolutePath, modelToken)
-            setForceBackend(api)
         }
         val delegate = GpuDelegate(opts)
         gpu = delegate
@@ -103,12 +114,14 @@ class GpuDetector(private val context: Context) : Detector() {
         outputs[0] = output
         // First run: builds the GPU programs (slow once), and shows whether boxes come as
         // fractions of the input (LiteRT export) or in pixels.
+        step?.invoke("first GPU run (after an install it builds its programs, up to a minute)")
         val test = InputBuffer(own)
         test.floats.put(FloatArray(own.size) { 114f / 255f })
         run(interp, test)
         var maxX = 0f
         for (i in 0 until n / 6) maxX = maxOf(maxX, out[i])
         normalized = maxX <= 2f
+        step?.invoke("checking the GPU's answer against the CPU's")
         checkAgainstCpu(test, n)
     }
 
@@ -196,11 +209,6 @@ class GpuDetector(private val context: Context) : Detector() {
     }
 
     private companion object {
-        val GPU_APIS = listOf(
-            GpuDelegateFactory.Options.GpuBackend.OPENCL to "OpenCL",
-            GpuDelegateFactory.Options.GpuBackend.OPENGL to "OpenGL",
-        )
-
         fun mapAsset(context: Context, name: String): MappedByteBuffer =
             context.assets.openFd(name).use { fd ->
                 FileInputStream(fd.fileDescriptor).use { s ->

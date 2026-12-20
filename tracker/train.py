@@ -84,6 +84,11 @@ def main():
                     help="disk: decoded frames saved beside the images (v3's 10,000 frames at 640 "
                          "need about 7 GB, too much for RAM next to everything else); ram; or none")
     ap.add_argument("--patience", type=int, default=10, help="stop after this many epochs without a better score")
+    ap.add_argument("--lr0", type=float, default=0.003,
+                    help="starting learning rate. Going on from v2, Ultralytics' usual 0.01 pulled the "
+                         "model away from what it knew (its score fell for 3 epochs)")
+    ap.add_argument("--optimizer", default="SGD",
+                    help="SGD keeps --lr0; Ultralytics' 'auto' picks its own rate and ignores --lr0")
     args = ap.parse_args()
 
     data = Path(args.data)
@@ -102,6 +107,10 @@ def main():
         device=args.device or pick_device(),
         cache=False if args.cache == "none" else args.cache,
         close_mosaic=5,   # last epochs on plain frames, closer to what it sees live
+        optimizer=args.optimizer,
+        lr0=args.lr0,
+        lrf=0.1,          # ends at a tenth of lr0
+        warmup_epochs=1,
         patience=args.patience,
         project=str(HERE / "runs"),
         name=args.name,

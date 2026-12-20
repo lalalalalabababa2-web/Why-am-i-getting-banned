@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.view.View
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.min
 
 /**
  * Full-screen, see-through, untouchable view that draws the boxes over the game.
@@ -18,7 +19,7 @@ import kotlin.math.exp
  *   captured, measured on every captured frame by [camera]. This is what keeps boxes from
  *   trailing and snapping forward while you look around.
  * - The enemy's own running: the box is moved on by their speed for the time since the frame was
- *   captured, at most one model frame ahead (a guess, so it is kept short).
+ *   captured, at most one model frame and 100 ms ahead (a guess, so it is kept short).
  * - The box on screen then glides toward that spot: its center within about [TAU_POS_MS], so it
  *   keeps up; its size more slowly, within about [TAU_SIZE_MS], since the model's box size wobbles
  *   a little from frame to frame while an enemy's real size on screen changes slowly. Changes
@@ -60,6 +61,12 @@ class OverlayView(
         postInvalidateOnAnimation()
     }
 
+    /** Only the status line, e.g. while the AI starts. */
+    fun setStatus(status: String) {
+        this.status = status
+        postInvalidateOnAnimation()
+    }
+
     /** Overlay redraws per second, for the status line. */
     fun drawRate() = drawFps
 
@@ -80,7 +87,9 @@ class OverlayView(
             slideX = camNow.x - camThen.x
             slideY = camNow.y - camThen.y
         }
-        val ahead = ((now - capturedAt) / frameMs).coerceIn(0f, MAX_AHEAD)
+        // The enemy's own running is guessed ahead for at most [MAX_AHEAD_MS]: when the AI is slow,
+        // a longer guess drifts the box off the enemy (camera turns are measured, not guessed).
+        val ahead = (min(now - capturedAt, MAX_AHEAD_MS) / frameMs).coerceIn(0f, MAX_AHEAD)
         val easePos = 1f - exp(-dt / TAU_POS_MS)
         val easeSize = 1f - exp(-dt / TAU_SIZE_MS)
         for (i in tracks.indices) {
@@ -114,6 +123,7 @@ class OverlayView(
 
     private companion object {
         const val MAX_AHEAD = 1f
+        const val MAX_AHEAD_MS = 100L
         const val TAU_POS_MS = 30f
         const val TAU_SIZE_MS = 90f
         const val DEAD_PX = 0.5f   // capture pixels, about 1 screen pixel

@@ -1,6 +1,7 @@
 package app.fftracker.overlay
 
 import android.graphics.PointF
+import java.nio.Buffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -25,7 +26,8 @@ import kotlin.math.min
  * 2.5 pixels, against 10.4 with no correction (measured on standing bots, which slide exactly as
  * far as the camera turns).
  *
- * [onFrame] runs on the capture thread for every captured frame and takes about a millisecond.
+ * [onFrame] runs on the capture thread, on every frame the model takes and often enough between
+ * them for smooth boxes (about 60 times a second).
  * [shiftAt], [latest] and [reset] can be called from any thread.
  */
 class CameraMotion {
@@ -49,6 +51,7 @@ class CameraMotion {
     private var bw = 0    // grid columns per patch
     private var gray = IntArray(0)
     private var prevGray = IntArray(0)
+    private var rowPixels = IntArray(0)
     private var activity = FloatArray(0)  // how much each sampled spot changes while the picture moves
     private var keep = BooleanArray(0)    // false for spots that never change: the HUD
     private var haveActivity = false
@@ -171,6 +174,7 @@ class CameraMotion {
         bw = gw / PATCHES
         gray = IntArray(gw * gh)
         prevGray = IntArray(gw * gh)
+        rowPixels = IntArray((gw - 1) * GRID + 1)
         activity = FloatArray(gw * gh)
         keep = BooleanArray(gw * gh) { true }
         haveActivity = false
@@ -184,14 +188,21 @@ class CameraMotion {
     }
 
     private fun sample(buf: ByteBuffer, rowStride: Int) {
-        val b = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN)  // bytes R,G,B,A
+        val d = buf.duplicate()
+        rewind(d)
+        val ib = d.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()  // bytes R,G,B,A -> one int a pixel
+        val strideInts = rowStride / 4
+        val span = (gw - 1) * GRID + 1
         var k = 0
         for (gy in 0 until gh) {
-            var at = (y0 + gy * GRID) * rowStride + x0 * 4
+            // One bulk copy of the row's measured stretch, then plain array reads.
+            (ib as Buffer).position((y0 + gy * GRID) * strideInts + x0)
+            ib.get(rowPixels, 0, span)
+            var at = 0
             for (gx in 0 until gw) {
-                val v = b.getInt(at)
+                val v = rowPixels[at]
                 gray[k++] = (v and 0xff) + ((v shr 7) and 0x1fe) + ((v shr 16) and 0xff)  // R + 2G + B
-                at += GRID * 4
+                at += GRID
             }
         }
     }
@@ -321,7 +332,7 @@ class CameraMotion {
     private companion object {
         const val RING = 128         // about 1-2 s of frames
         const val PATCHES = 3
-        const val GRID = 2           // sample every 2nd pixel each way
+        const val GRID = 4           // sample every 4th pixel each way (as accurate as every 2nd)
         const val X0 = 0.15f         // the measured area, as screen shares: clear of the minimap,
         const val X1 = 0.85f         // the side buttons and your own character below it
         const val Y0 = 0.08f

@@ -31,6 +31,8 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var overlayButton: Button
     private lateinit var startButton: Button
+    private lateinit var backendGroup: RadioGroup
+    private var gpuCrashed = false
     private val prefs by lazy { getSharedPreferences(TrackerService.PREFS, MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,7 +94,8 @@ class MainActivity : Activity() {
             "cpu" to "CPU",
         )
         val chosen = prefs.getString("backend", "gpu")
-        col.addView(RadioGroup(this).apply {
+        backendGroup = RadioGroup(this)
+        col.addView(backendGroup.apply {
             orientation = RadioGroup.VERTICAL
             for ((key, label) in backends) {
                 addView(RadioButton(this@MainActivity).apply {
@@ -160,6 +163,16 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
+        // The service marks the GPU's start and unmarks it once the GPU runs or has given up. A
+        // mark left behind means the GPU took the whole app down while starting: pick the CPU.
+        if (!TrackerService.running && prefs.getBoolean(TrackerService.GPU_STARTING, false)) {
+            prefs.edit().putBoolean(TrackerService.GPU_STARTING, false).putString("backend", "cpu").apply()
+            for (i in 0 until backendGroup.childCount) {
+                val b = backendGroup.getChildAt(i) as RadioButton
+                if (b.tag == "cpu") backendGroup.check(b.id)
+            }
+            gpuCrashed = true
+        }
         val canDraw = Settings.canDrawOverlays(this)
         overlayButton.isEnabled = !canDraw
         overlayButton.text = if (canDraw) "1. Drawing over other apps: allowed" else "1. Allow drawing over other apps"
@@ -167,6 +180,8 @@ class MainActivity : Activity() {
         status.text = when {
             TrackerService.running -> "Running. Switch to Free Fire."
             !canDraw -> "Step 1 first: let FF Tracker draw over other apps."
+            gpuCrashed -> "The GPU stopped the app while it was starting last time, so the CPU is " +
+                "picked now. You can pick the GPU again to retry."
             else -> "Ready."
         }
     }

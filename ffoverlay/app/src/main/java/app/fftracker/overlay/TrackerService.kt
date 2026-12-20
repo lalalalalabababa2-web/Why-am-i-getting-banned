@@ -52,6 +52,8 @@ class TrackerService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         const val ACTION_STOP = "app.fftracker.overlay.STOP"
         const val PREFS = "settings"
+        /** Set while the GPU starts. Still set when the app next opens: the GPU took it down. */
+        const val GPU_STARTING = "gpu_starting"
         @Volatile var running = false
             private set
 
@@ -60,6 +62,7 @@ class TrackerService : Service() {
         private const val CAPTURE_LONG_SIDE = 1280
         private const val ZOOM_MAX_H = 0.15f  // zoom-pass boxes taller than this share of the screen are ignored
         private const val SLOTS = 3  // one with the model, one ready for it, one being prepared
+        private const val CAM_EVERY_MS = 14  // measure the camera at most ~70 times a second
     }
 
     /** One frame on its way to the model: the frame itself (the recorder draws it, with the boxes
@@ -129,6 +132,7 @@ class TrackerService : Service() {
     private var lastImageAt = 0L
     private var frameGapMs = 16f
     @Volatile private var prepMs = 0f  // average time to copy and prepare a frame
+    private var lastCamAt = 0L
     @Volatile private var camMs = 0f   // average time to measure the camera's turn on a frame
 
     // Model thread.
@@ -142,6 +146,20 @@ class TrackerService : Service() {
     private val camNow = PointF()
     private val camThen = PointF()
     private val processTask = Runnable { processNext() }
+
+    // Start-up, shown on the status line until the first boxes come.
+    @Volatile private var startStep = ""
+    @Volatile private var gotResult = false
+    private var startedAt = 0L
+    private val startTicker = object : Runnable {
+        override fun run() {
+            if (!running || gotResult) return
+            val secs = (SystemClock.uptimeMillis() - startedAt) / 1000
+            val what = when (backend) { "gpu" -> "GPU"; "nnapi" -> "AI chip"; else -> "CPU" }
+            overlay?.setStatus("FF Tracker  starting the AI on the $what... $secs s  $startStep")
+            main.postDelayed(this, 500)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -199,12 +217,32 @@ class TrackerService : Service() {
         // (seconds, the first time after an install) frames are only measured for the camera.
         workerHandler.post {
             if (synchronized(lock) { stopped }) return@post
-            det.start()
+            val gpu = det as? GpuDetector
+            gpu?.step = { startStep = it }
+            if (gpu != null) prefs.edit().putBoolean(GPU_STARTING, true).commit()
+            try {
+                det.start()
+            } catch (e: Throwable) {
+                Log.e(TAG, "the AI failed to start", e)
+                main.post {
+                    Toast.makeText(this, "The AI failed to start: ${e.message}", Toast.LENGTH_LONG).show()
+                    stopSelf()
+                }
+                return@post
+            } finally {
+                gpu?.step = null
+                if (gpu != null) prefs.edit().putBoolean(GPU_STARTING, false).commit()
+            }
+            gpu?.failure?.let { why ->
+                main.post { Toast.makeText(this, "GPU failed ($why), using the CPU", Toast.LENGTH_LONG).show() }
+            }
             spec = det.input
         }
 
         measure()
         addOverlay()
+        startedAt = SystemClock.uptimeMillis()
+        main.post(startTicker)
         startCapture()
         if (record) {
             val density = resources.displayMetrics.density * capW / screenW
@@ -316,10 +354,15 @@ class TrackerService : Service() {
         var prepStart = 0L
         try {
             val plane = image.planes[0]
-            val c0 = System.nanoTime()
-            camera.onFrame(plane.buffer, plane.rowStride, plane.pixelStride, w, h, t)
-            camMs = ema(camMs, (System.nanoTime() - c0) / 1e6f)
             if (s != null) slot = claim(t)
+            // Every frame the model takes is measured (its boxes are moved from its own time);
+            // others only often enough for smooth boxes, so this leaves the CPU to the game and AI.
+            if (slot != null || t - lastCamAt >= CAM_EVERY_MS) {
+                lastCamAt = t
+                val c0 = System.nanoTime()
+                camera.onFrame(plane.buffer, plane.rowStride, plane.pixelStride, w, h, t)
+                camMs = ema(camMs, (System.nanoTime() - c0) / 1e6f)
+            }
             if (slot != null) {
                 prepStart = System.nanoTime()
                 copy(plane, h, slot)
@@ -443,6 +486,11 @@ class TrackerService : Service() {
         val start = System.nanoTime()
         try {
             process(slot)
+        } catch (e: Throwable) {
+            // Show it instead of taking the app down; the next frame tries again.
+            Log.e(TAG, "frame failed", e)
+            val msg = "FF Tracker  error: ${e.javaClass.simpleName}: ${e.message?.take(80)}"
+            main.post { overlay?.setStatus(msg) }
         } finally {
             val again = synchronized(lock) {
                 busy = null
@@ -476,8 +524,19 @@ class TrackerService : Service() {
             prevCapturedAt = 0L
         }
 
+        if (input.spec !== det.input) return  // prepared for the GPU before the CPU took over
         val t0 = System.nanoTime()
-        val out = det.infer(input)
+        val out = try {
+            det.infer(input)
+        } catch (e: Throwable) {
+            val gpu = det as? GpuDetector
+            if (gpu == null || gpu.failure != null) throw e
+            Log.e(TAG, "GPU failed while running", e)
+            gpu.useCpu(e)
+            spec = det.input
+            main.post { Toast.makeText(this, "GPU failed (${gpu.failure}), using the CPU", Toast.LENGTH_LONG).show() }
+            return
+        }
         val t1 = System.nanoTime()
         val found = Detector.decode(out, lb, minConf)
         val dets = if (slot.zoomPass) {
@@ -525,7 +584,9 @@ class TrackerService : Service() {
             "  prep ${prepMs.roundToInt()} ms  model ${modelMs.roundToInt()} ms" +
             "  post ${postMs.roundToInt()} ms  cam ${camMs.roundToInt()} ms" +
             "  enemies $enemies" +
-            if (recorder != null) "  ● REC" else ""
+            (if (recorder != null) "  ● REC" else "") +
+            ((det as? GpuDetector)?.failure?.let { "  GPU error: $it" } ?: "")
+        gotResult = true
         val sx = screenW.toFloat() / w
         val sy = screenH.toFloat() / h
         val ms = frameMs
