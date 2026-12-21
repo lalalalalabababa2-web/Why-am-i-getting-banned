@@ -125,8 +125,8 @@ class MainActivity : Activity() {
             text = "AI model:"
         })
         val models = listOf(
-            "fast" to "Fast: smaller AI, more frames a second",
-            "accurate" to "Accurate: bigger AI, finds about a quarter more enemies with fewer false boxes, about 3x the work per frame",
+            "fast" to "Fast: smaller AI, more frames a second, fewer false boxes",
+            "accurate" to "Accurate: bigger AI, finds a few more enemies, about 3x the work per frame",
         )
         val chosenModel = prefs.getString("model", "fast")
         col.addView(RadioGroup(this).apply {
