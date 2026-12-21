@@ -2,8 +2,10 @@
 
     python export_android.py                                   # weights/bot_head.pt
     python export_android.py --weights runs/bot_head_v3/checkpoints/latest.pt
+    python export_android.py --weights weights/bot_head_s.pt --name bot_head_s   # "Accurate" model
 
-Writes two models into ../bottrain/app/src/main/assets/:
+Writes two models into ../bottrain/app/src/main/assets/ (named after --name; bot_head is the
+app's "Fast" model, bot_head_s its "Accurate" one):
 
 - bot_head.onnx, input 1x3x288x640, output 1x6x3780, boxes in input pixels: for the app's CPU
   and AI chip (NNAPI) backends, through ONNX Runtime. 640x288 is wide like a phone screen
@@ -80,7 +82,10 @@ def main():
     ap.add_argument("--weights", default=str(HERE / "weights" / "bot_head.pt"))
     ap.add_argument("--frames", default=str(HERE / "datasets" / "bot_v2" / "images" / "val" / "*.jpg"),
                     help="frames for the TFLite check")
+    ap.add_argument("--name", default="bot_head", help="model file names in the app")
     args = ap.parse_args()
+    onnx_name = f"{args.name}.onnx"
+    tflite_name = f"{args.name}_gpu.tflite"
 
     ASSETS.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -89,11 +94,11 @@ def main():
         shutil.copy(args.weights, w)
         cpu = YOLO(str(w)).export(format="onnx", imgsz=CPU_SIZE, opset=17, simplify=True,
                                   dynamic=False, half=False, device="cpu")
-        shutil.copy(cpu, ASSETS / "bot_head.onnx")
+        shutil.copy(cpu, ASSETS / onnx_name)
 
         gpu = YOLO(str(w)).export(format="tflite", imgsz=GPU_SIZE, half=False, int8=False,
                                   nms=False, device="cpu")
-        shutil.copy(gpu, ASSETS / "bot_head_gpu.tflite")
+        shutil.copy(gpu, ASSETS / tflite_name)
 
         # The same weights at the GPU size through ONNX Runtime, as the reference.
         ref_dir = Path(tmp) / "ref"
@@ -103,14 +108,14 @@ def main():
                                                        simplify=True, dynamic=False, device="cpu")
         frames = sorted(glob.glob(args.frames))[::50][:8]
         if frames:
-            worst = check(ASSETS / "bot_head_gpu.tflite", ref, frames)
+            worst = check(ASSETS / tflite_name, ref, frames)
             print(f"TFLite vs ONNX Runtime on {len(frames)} frames: boxes differ by at most {worst:.3f} px")
             if worst > 1.0:
                 raise SystemExit("the TFLite model disagrees with ONNX Runtime; not safe to ship")
         else:
             print(f"no frames in {args.frames}: skipped the TFLite check")
 
-    for name in ("bot_head.onnx", "bot_head_gpu.tflite"):
+    for name in (onnx_name, tflite_name):
         print(f"wrote {ASSETS / name} ({(ASSETS / name).stat().st_size / 1e6:.1f} MB)")
 
 

@@ -20,6 +20,7 @@ class OrtDetector(
     context: Context,
     nnapi: Boolean,
     label: String? = null,
+    model: String = FAST,
 ) : Detector() {
     private val env = OrtEnvironment.getEnvironment()
     private val session: OrtSession
@@ -31,7 +32,7 @@ class OrtDetector(
     private var out = FloatArray(0)
 
     init {
-        val model = context.assets.open("bot_head.onnx").use { it.readBytes() }
+        val bytes = context.assets.open("$model.onnx").use { it.readBytes() }
         val opts = OrtSession.SessionOptions().apply {
             // 4 threads, not 6: the S24 FE's Exynos 2400e has 6 fast cores (1 X4 + 5 A720), but
             // The game's own game and render threads need some of them. Taking 6 would make the game
@@ -40,7 +41,7 @@ class OrtDetector(
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             if (nnapi) addNnapi(EnumSet.of(NNAPIFlags.CPU_DISABLED))
         }
-        session = env.createSession(model, opts)
+        session = env.createSession(bytes, opts)
         inputName = session.inputNames.first()
         val s = (session.inputInfo.getValue(inputName).info as TensorInfo).shape  // 1, 3, H, W
         input = InputSpec(w = s[3].toInt(), h = s[2].toInt(), channelsFirst = true)

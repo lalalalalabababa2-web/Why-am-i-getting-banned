@@ -33,8 +33,8 @@ import org.tensorflow.lite.gpu.GpuDelegateFactory
  * phone's GPU isn't supported or the model won't run on it, the CPU takes over and [backend]
  * says so.
  */
-class GpuDetector(private val context: Context) : Detector() {
-    private val model: MappedByteBuffer = mapAsset(context, "bot_head_gpu.tflite")
+class GpuDetector(private val context: Context, private val name: String = FAST) : Detector() {
+    private val model: MappedByteBuffer = mapAsset(context, "${name}_gpu.tflite")
     private val own: InputSpec
     override val input: InputSpec get() = fallback?.input ?: own
 
@@ -91,7 +91,7 @@ class GpuDetector(private val context: Context) : Detector() {
         if (fallback != null) return
         release()
         failure = (why.message ?: why.javaClass.simpleName).take(80)
-        fallback = OrtDetector(context, nnapi = false, label = "CPU (GPU failed)")
+        fallback = OrtDetector(context, nnapi = false, label = "CPU (GPU failed)", model = name)
     }
 
     private fun open() {
@@ -200,7 +200,7 @@ class GpuDetector(private val context: Context) : Detector() {
             b.get(chunk, 0, len)
             crc.update(chunk, 0, len)
         }
-        "bot_head_gpu_%08x".format(crc.value)
+        "${name}_gpu_%08x".format(crc.value)
     }
 
     override fun close() {

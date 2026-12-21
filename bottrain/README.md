@@ -6,7 +6,7 @@ APK and the app has no internet permission.
 
 | | |
 |---|---|
-| Model | YOLO11n from `../tracker`, full 32-bit precision (not compressed): `bot_head_gpu.tflite` (800×352) for the GPU, `bot_head.onnx` (640×288) for the CPU and AI chip, in `app/src/main/assets/` |
+| Models | Two, picked on the main screen, both from `../tracker` in full 32-bit precision (not compressed), each as `<name>_gpu.tflite` (800×352) for the GPU and `<name>.onnx` (640×288) for the CPU and AI chip, in `app/src/main/assets/`. **Fast**: `bot_head`, YOLO11n. **Accurate**: `bot_head_s`, YOLO11s, about 3× the work per frame; on the v3 check set it scored mAP50 0.324 against the Fast model's 0.251, and found 46% of enemies against 38% |
 | Inference | GPU: LiteRT 1.4.2 GPU delegate, full precision (the default). CPU: ONNX Runtime 1.32.0, 4 threads. AI chip: NNAPI through ONNX Runtime |
 | Platform | Android 11+ (API 30), arm64-v8a |
 | Language | Kotlin, no AndroidX |
@@ -28,6 +28,9 @@ APK and the app has no internet permission.
      the AI starts, the status line counts the seconds and names the step; the GPU's first start
      after an install builds its programs and can take up to a minute. If the GPU ever takes the
      whole app down while starting, the app picks the CPU next time and says so.
+   - **AI model**: **Fast** (default) or **Accurate** (finds about 20% more enemies, with
+     about 3× the work per frame, so fewer AI frames a second; the follower keeps boxes on
+     enemies in between). The status line names the one running.
    - How sure it must be before it draws a box (30% by default).
 4. **Start tracker** and pick **Entire screen** when Android asks what to share, then open
    the game for bot play.

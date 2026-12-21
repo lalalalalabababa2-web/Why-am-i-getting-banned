@@ -120,6 +120,32 @@ class MainActivity : Activity() {
             }
         })
 
+        col.addView(TextView(this).apply {
+            textSize = 14f
+            text = "AI model:"
+        })
+        val models = listOf(
+            "fast" to "Fast: smaller AI, more frames a second",
+            "accurate" to "Accurate: bigger AI, finds about 20% more enemies, about 3x the work per frame",
+        )
+        val chosenModel = prefs.getString("model", "fast")
+        col.addView(RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+            for ((key, label) in models) {
+                val b = RadioButton(this@MainActivity).apply {
+                    id = View.generateViewId()
+                    text = label
+                    tag = key
+                }
+                addView(b)
+                if (key == chosenModel) check(b.id)
+            }
+            setOnCheckedChangeListener { group, id ->
+                val key = group.findViewById<RadioButton>(id)?.tag as? String ?: return@setOnCheckedChangeListener
+                prefs.edit().putString("model", key).apply()
+            }
+        })
+
         val confLabel = TextView(this).apply { textSize = 14f }
         fun setConfLabel(v: Int) {
             confLabel.text = "How sure before drawing a box: $v%  (lower finds more, but more false boxes)"

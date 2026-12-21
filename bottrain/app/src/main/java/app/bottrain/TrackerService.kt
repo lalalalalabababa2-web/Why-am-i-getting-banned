@@ -106,6 +106,7 @@ class TrackerService : Service() {
     private var capH = 0
     private var gen = 0  // main thread: ImageReaders made so far
 
+    private var accurate = false  // the bigger, slower model
     private var minConf = 0.3f
     private var showBodies = false
     private var zoom = true
@@ -201,6 +202,7 @@ class TrackerService : Service() {
         showBodies = prefs.getBoolean("bodies", false)
         zoom = prefs.getBoolean("zoom", true)
         backend = prefs.getString("backend", "gpu") ?: "gpu"
+        accurate = prefs.getString("model", "fast") == "accurate"
         val record = prefs.getBoolean("record", false)
 
         val dm = getSystemService(DisplayManager::class.java)
@@ -214,7 +216,7 @@ class TrackerService : Service() {
         captureHandler = Handler(capture.looper)
 
         val det = try {
-            Detector.create(this, backend)
+            Detector.create(this, backend, if (accurate) Detector.ACCURATE else Detector.FAST)
         } catch (e: Throwable) {
             Log.e(TAG, "model failed to load", e)
             Toast.makeText(this, "Model failed to load: ${e.message}", Toast.LENGTH_LONG).show()
@@ -624,7 +626,8 @@ class TrackerService : Service() {
         modelMs = ema(modelMs, (t1 - t0) / 1e6f)
         postMs = ema(postMs, (System.nanoTime() - t1) / 1e6f)
         val screenFps = overlay?.drawRate()?.roundToInt() ?: 0
-        val status = "Bot Train  screen $screenFps fps  AI ${fps.roundToInt()}/s (${det.backend})" +
+        val status = "Bot Train  screen $screenFps fps  AI ${fps.roundToInt()}/s " +
+            "(${if (accurate) "Accurate" else "Fast"}, ${det.backend})" +
             "  prep ${prepMs.roundToInt()} ms  model ${modelMs.roundToInt()} ms" +
             "  post ${postMs.roundToInt()} ms  cam ${camMs.roundToInt()} ms" +
             "  follow ${"%.1f".format(followMs)} ms" +

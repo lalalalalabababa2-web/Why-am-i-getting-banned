@@ -69,14 +69,19 @@ abstract class Detector : AutoCloseable {
         private val BY_CONF_DESC = Comparator<Det> { a, b -> b.conf.compareTo(a.conf) }
 
         /** [choice] is "gpu", "nnapi" or "cpu" (the "backend" setting). */
-        fun create(context: Context, choice: String): Detector = when (choice) {
-            "gpu" -> GpuDetector(context)
-            "nnapi" -> runCatching { OrtDetector(context, nnapi = true) }.getOrElse {
+        /** [choice]: "gpu", "nnapi" or "cpu". [model]: the models' file name, "bot_head" (Fast,
+         *  YOLO11 nano) or "bot_head_s" (Accurate, YOLO11 small: about 3x the work per frame). */
+        fun create(context: Context, choice: String, model: String = FAST): Detector = when (choice) {
+            "gpu" -> GpuDetector(context, model)
+            "nnapi" -> runCatching { OrtDetector(context, nnapi = true, model = model) }.getOrElse {
                 Log.w(TAG, "NNAPI unavailable, using the CPU", it)
-                OrtDetector(context, nnapi = false, label = "CPU (AI chip failed)")
+                OrtDetector(context, nnapi = false, label = "CPU (AI chip failed)", model = model)
             }
-            else -> OrtDetector(context, nnapi = false)
+            else -> OrtDetector(context, nnapi = false, model = model)
         }
+
+        const val FAST = "bot_head"
+        const val ACCURATE = "bot_head_s"
 
         /** The model's output [out] (boxes in input pixels) for an input made with [lb]: the
          *  candidates scoring at least [minConf], in frame coordinates, after per-class NMS. */
