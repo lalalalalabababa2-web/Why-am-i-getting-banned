@@ -2,17 +2,22 @@
 
     python export_android.py                                   # weights/bot_head.pt
     python export_android.py --weights runs/bot_head_v3/checkpoints/latest.pt
-    python export_android.py --weights weights/bot_head_s.pt --name bot_head_s   # "Accurate" model
+    python export_android.py --weights weights/bot_head_s.pt --name bot_head_s \
+        --cpu-size 288x640 --gpu-size 352x800                     # "Accurate" model
 
 Writes two models into ../bottrain/app/src/main/assets/ (named after --name; bot_head is the
 app's "Fast" model, bot_head_s its "Accurate" one):
 
-- bot_head.onnx, input 1x3x288x640, output 1x6x3780, boxes in input pixels: for the app's CPU
-  and AI chip (NNAPI) backends, through ONNX Runtime. 640x288 is wide like a phone screen
-  (20:9), so the whole input is game, not gray padding.
-- bot_head_gpu.tflite, input 1x3x352x800, output 1x6x5775, boxes as fractions of the input:
-  for the GPU backend, through LiteRT. A phone GPU runs this much faster than the CPU, so it gets
-  a larger input and sees far-away enemies in more detail.
+- bot_head.onnx, input 1x3x224x512, boxes in input pixels: for the app's CPU and AI chip
+  (NNAPI) backends, through ONNX Runtime. Wide like a phone screen, so the whole input is game,
+  not gray padding.
+- bot_head_gpu.tflite, input 1x3x256x576, boxes as fractions of the input: for the GPU backend,
+  through LiteRT.
+
+The sizes match the scale the Fast model was trained at (480): on the validation matches it
+scores mAP50 0.30-0.32 there and 0.25 at the old 352x800, which shows players half again as big
+as it learned them, plus more small false boxes. The smaller input is also about twice as fast.
+Far-away enemies get the app's zoom pass. The app reads each model's size from the file.
 
 Nothing is quantized: an 8-bit model was faster but found fewer enemies, so both stay in floats.
 After exporting, the TFLite model is checked against ONNX Runtime at the same size on a few
@@ -32,8 +37,8 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE.parent / "bottrain" / "app" / "src" / "main" / "assets"
-CPU_SIZE = (288, 640)  # height, width
-GPU_SIZE = (352, 800)
+CPU_SIZE = (224, 512)  # height, width
+GPU_SIZE = (256, 576)
 
 
 def letterbox(path, size):
@@ -83,7 +88,14 @@ def main():
     ap.add_argument("--frames", default=str(HERE / "datasets" / "bot_v2" / "images" / "val" / "*.jpg"),
                     help="frames for the TFLite check")
     ap.add_argument("--name", default="bot_head", help="model file names in the app")
+    ap.add_argument("--cpu-size", default=None, help="HxW of the ONNX model, e.g. 224x512")
+    ap.add_argument("--gpu-size", default=None, help="HxW of the GPU model, e.g. 256x576")
     args = ap.parse_args()
+    global CPU_SIZE, GPU_SIZE
+    if args.cpu_size:
+        CPU_SIZE = tuple(int(v) for v in args.cpu_size.lower().split("x"))
+    if args.gpu_size:
+        GPU_SIZE = tuple(int(v) for v in args.gpu_size.lower().split("x"))
     onnx_name = f"{args.name}.onnx"
     tflite_name = f"{args.name}_gpu.tflite"
 

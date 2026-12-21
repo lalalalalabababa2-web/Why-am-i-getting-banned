@@ -9,7 +9,7 @@ import android.content.Context
 import java.util.EnumSet
 
 /**
- * ONNX Runtime on assets/bot_head.onnx (fp32, 1x3x288x640 RGB in 0..1, boxes in input pixels),
+ * ONNX Runtime on assets/bot_head.onnx (fp32, 1x3x224x512 RGB in 0..1, boxes in input pixels),
  * on the CPU or through NNAPI.
  *
  * NNAPI gets the model in full 32-bit floats (no USE_FP16) and CPU_DISABLED, so only a real

@@ -89,6 +89,9 @@ def main():
                          "model away from what it knew (its score fell for 3 epochs)")
     ap.add_argument("--optimizer", default="SGD",
                     help="SGD keeps --lr0; Ultralytics' 'auto' picks its own rate and ignores --lr0")
+    ap.add_argument("--warmup", type=float, default=0.0,
+                    help="warm-up epochs. Going on from trained weights none is best: the warm-up starts "
+                         "the biases at a rate of 0.1, which knocked the Fast model's confidence off")
     ap.add_argument("--overlay-aug", type=float, default=0.5,
                     help="share of training pictures that get the app's own boxes drawn on them "
                          "(overlay_aug.py): the phone's screen capture sees them, so the model must too")
@@ -122,7 +125,7 @@ def main():
             optimizer=args.optimizer,
             lr0=args.lr0,
             lrf=0.1,          # ends at a tenth of lr0
-            warmup_epochs=1,
+            warmup_epochs=args.warmup,
             patience=args.patience,
             project=str(HERE / "runs"),
             name=args.name,

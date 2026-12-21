@@ -1,0 +1,4 @@
+path: /home/user/Why-am-i-getting-banned/tracker/datasets/bot_val2
+train: /home/user/Why-am-i-getting-banned/tracker/datasets/bot_v3/images/train
+val: images/val
+names: {0: enemy_body, 1: enemy_head}

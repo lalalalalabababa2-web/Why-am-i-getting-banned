@@ -6,7 +6,7 @@ APK and the app has no internet permission.
 
 | | |
 |---|---|
-| Models | Two, picked on the main screen, both from `../tracker` in full 32-bit precision (not compressed), each as `<name>_gpu.tflite` (800×352) for the GPU and `<name>.onnx` (640×288) for the CPU and AI chip, in `app/src/main/assets/`. **Fast**: `bot_head`, YOLO11n. **Accurate**: `bot_head_s`, YOLO11s, about 3× the work per frame; on the v3 check set it scored mAP50 0.349 against the Fast model's 0.251 (mAP50-95 0.220 against 0.141), and found 48% of enemies against 38% with fewer false boxes (precision 0.380 against 0.285) |
+| Models | Two, picked on the main screen, both from `../tracker` in full 32-bit precision (not compressed), each as `<name>_gpu.tflite` (576×256) for the GPU and `<name>.onnx` (512×224) for the CPU and AI chip, in `app/src/main/assets/`. **Fast**: `bot_head`, YOLO11n. **Accurate**: `bot_head_s`, YOLO11s, about 3× the work per frame; on the v3 check set it scored mAP50 0.349 against the Fast model's 0.251 (mAP50-95 0.220 against 0.141), and found 48% of enemies against 38% with fewer false boxes (precision 0.380 against 0.285) |
 | Inference | GPU: LiteRT 1.4.2 GPU delegate, full precision (the default). CPU: ONNX Runtime 1.32.0, 4 threads. AI chip: NNAPI through ONNX Runtime |
 | Platform | Android 11+ (API 30), arm64-v8a |
 | Language | Kotlin, no AndroidX |
@@ -62,7 +62,7 @@ boxed. Teammates still get boxed: to the model they are players like any other.
 - `TrackerService` mirrors the screen into a 1280-px-wide capture (MediaProjection). Two threads
   share the work. The capture thread takes every frame, measures the camera turn on it, and,
   shortly before the model wants its next frame, letterboxes the newest one to the model's size
-  (800×352 on the GPU, 640×288 otherwise) into one of three slots. The model thread, which owns
+  (576×256 on the GPU, 512×224 otherwise) into one of three slots. The model thread, which owns
   the GPU, takes the newest prepared frame, runs the model, decodes it and filters it with
   per-class NMS, so the CPU's part never holds up the GPU. Older frames are dropped, never
   queued. Every third model frame, with zoom on, looks only at one half of the screen's middle

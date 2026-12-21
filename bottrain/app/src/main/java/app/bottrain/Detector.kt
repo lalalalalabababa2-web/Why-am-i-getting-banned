@@ -45,10 +45,14 @@ class Letterbox(val region: Rect, spec: InputSpec) {
 /**
  * Finds enemies with the detection model, full 32-bit floats, on one of three backends:
  *
- * - "gpu": LiteRT with its GPU delegate, on assets/bot_head_gpu.tflite (800x352 input: the GPU
- *   is fast enough for more detail). See [GpuDetector].
+ * - "gpu": LiteRT with its GPU delegate, on assets/bot_head_gpu.tflite (576x256 input). See
+ *   [GpuDetector].
  * - "nnapi": ONNX Runtime handing the model to Android's NNAPI, which runs it on the phone's AI
- *   chip where the chip's driver supports it, on assets/bot_head.onnx (640x288). See [OrtDetector].
+ *   chip where the chip's driver supports it, on assets/bot_head.onnx (512x224). See [OrtDetector].
+ *
+ * Input sizes are read from the model files. They match the scale the models score best at
+ * (players about as big as in training): bigger inputs showed players larger than the model
+ * learned them and gave more small false boxes. Far-away enemies get the zoom pass.
  * - "cpu": ONNX Runtime on the CPU, same model.
  *
  * Every backend falls back to the CPU if it can't load, and [backend] says what really runs.

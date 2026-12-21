@@ -15,9 +15,9 @@ import org.tensorflow.lite.gpu.GpuDelegate
 import org.tensorflow.lite.gpu.GpuDelegateFactory
 
 /**
- * LiteRT with its GPU delegate, on assets/bot_head_gpu.tflite: fp32, input 1x3x352x800 RGB in
- * 0..1 (channels first, as exported from PyTorch; channels-last models work too), output 1x6x5775
- * with boxes as fractions of the input size.
+ * LiteRT with its GPU delegate, on assets/bot_head_gpu.tflite: fp32, input 1x3x256x576 RGB in
+ * 0..1 (channels first, as exported from PyTorch; channels-last models work too; the size is read
+ * from the file), output 1x6xN with boxes as fractions of the input size.
  *
  * - Full precision: precision loss is not allowed, so the GPU computes in 32-bit floats and gives
  *   the same boxes as the CPU (checked against ONNX Runtime: identical outputs).
@@ -145,7 +145,7 @@ class GpuDetector(private val context: Context, private val name: String = FAST)
         rewind(cpuBuf)
         val cpuOut = FloatArray(n).also { cpuBuf.asFloatBuffer().get(it) }
         val m = n / 6
-        val boxTol = if (normalized) 0.002f else 0.002f * own.w  // under 2 px at 800 wide
+        val boxTol = if (normalized) 0.002f else 0.002f * own.w  // about a pixel at 576 wide
         var worstBox = 0f
         var worstScore = 0f
         for (i in 0 until n) {
