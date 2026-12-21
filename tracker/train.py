@@ -7,7 +7,7 @@
 
 Writes a checkpoint every --ckpt-every training images to runs/<name>/checkpoints/
 (img_000512.pt, img_001024.pt, ... and latest.pt), plus Ultralytics' own best.pt and
-last.pt at each epoch end. The best one is copied to weights/bot_head.pt at the end.
+last.pt at each epoch end. The best one is copied to weights/<name>.pt at the end.
 Any checkpoint loads like normal weights: python track.py --weights <checkpoint>.
 """
 
@@ -119,8 +119,10 @@ def main():
 
     best = HERE / "runs" / args.name / "weights" / "best.pt"
     (HERE / "weights").mkdir(exist_ok=True)
-    shutil.copy(best, HERE / "weights" / "bot_head.pt")
-    print(f"saved {HERE / 'weights' / 'bot_head.pt'}")
+    # Named after the run, so training another model never overwrites the app's Fast weights.
+    out = HERE / "weights" / f"{args.name}.pt"
+    shutil.copy(best, out)
+    print(f"saved {out}")
 
 
 if __name__ == "__main__":
