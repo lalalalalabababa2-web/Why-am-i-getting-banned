@@ -33,9 +33,21 @@ class Sound {
   burst(type, f, Q, vol, dur, pan, f2) { if (!this.on) return; const C = this.ctx, t = C.currentTime, s = C.createBufferSource(); s.buffer = this.nb; const l = C.createBiquadFilter(); l.type = type; l.frequency.setValueAtTime(f, t); if (f2) l.frequency.exponentialRampToValueAtTime(f2, t + dur); l.Q.value = Q; const g = C.createGain(); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + .004); g.gain.exponentialRampToValueAtTime(.0004, t + dur); s.connect(l).connect(g); let e = g; if (pan && C.createStereoPanner) { e = C.createStereoPanner(); e.pan.value = clamp(pan, -1, 1); g.connect(e); } e.connect(this.bus); s.start(t, Math.random() * 2, dur + .05); }
   thud(f, vol, dur) { if (!this.on) return; const C = this.ctx, t = C.currentTime, o = C.createOscillator(), g = C.createGain(); o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(f * .45, t + dur); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.0005, t + dur); o.connect(g).connect(this.bus); o.start(t); o.stop(t + dur); }
   event(e) {
-    const [k, a, b] = e; if (k === 'up') { this.thud(150, .28, .07); this.burst('bandpass', 1900, 2, .16, .05); if (Math.random() < .5) this.pop(); } else if (k === 'down') { this.thud(170, .2, .06); if (Math.random() < .7) this.pop(); }
+    this.crash(e); const [k, a, b] = e; if (k === 'up') { this.thud(150, .28, .07); this.burst('bandpass', 1900, 2, .16, .05); if (Math.random() < .5) this.pop(); } else if (k === 'down') { this.thud(170, .2, .06); if (Math.random() < .7) this.pop(); }
     else if (k === 'splash') { const v = clamp(b / 32, .15, 1); this.burst('lowpass', 1500, .4, .55 * v, .42, a * .7, 380); this.burst('highpass', 2400, .4, .3 * v, .5, a * .7); }
     else if (k === 'hit') { const v = clamp(a / 7, .08, 1); this.thud(88, .95 * v, .22); this.burst('lowpass', 900, .6, .8 * v, .16); if (a > 3) this.burst('bandpass', 2700, 1, .4 * v, .45); }
+  }
+  crash(e) {
+    const [k, a, b] = e, R = Math.random, later = (t, f) => setTimeout(f, t);
+    if (k === 'crunch') { const v = clamp(a / 9, .12, 1); this.thud(46, 1.1 * v, .5); this.burst('lowpass', 420, .8, 1.1 * v, .5, 0, 120); for (let i = 0; i < 3 + v * 7; i++) later(i * 22 + R() * 60, () => { this.burst('bandpass', 500 + R() * 2600, 5 + R() * 9, .5 * v, .10 + R() * .22, (R() - .5)); if (R() < .4) this.thud(110 + R() * 160, .35 * v, .12); }); }
+    else if (k === 'glass') { this.burst('highpass', 3800, .6, .5, .20); for (let i = 0; i < 16; i++) later(20 + i * 26 + R() * 70, () => this.burst('bandpass', 3800 + R() * 5200, 16, .30 * (1 - i / 20), .09, (R() - .5) * 1.4)); }
+    else if (k === 'snap') { this.burst('highpass', 1500, .7, .9, .07); this.thud(140, .9, .10); for (let i = 0; i < 7; i++) later(R() * 420, () => { this.burst('bandpass', 900 + R() * 1800, 3, .45, .05); }); later(500, () => this.burst('bandpass', 1300, .5, .22, 1.3, 0, 500)); }
+    else if (k === 'thud') { const v = clamp(a * b / 1600, .05, .9); this.thud(38, v, .4); this.burst('lowpass', 700, .5, v * .7, .4, 0, 200); }
+    else if (k === 'part') { this.burst('bandpass', 1900, 7, .4, .3, 0, 700); this.thud(190, .4, .12); }
+    else if (k === 'burst') { this.burst('lowpass', 2600, .5, 1, .18, 0, 200); this.thud(70, .8, .2); }
+    else if (k === 'post') { this.thud(150, .7, .09); this.burst('bandpass', 1400, 2, .5, .08); }
+    else if (k === 'spark' && R() < .3) this.burst('bandpass', 2600 + R() * 2200, 6, .10, .09);
+    else if (k === 'dead') { this.thud(60, .8, .5); this.burst('highpass', 5200, .7, .22, 2.4, 0, 2500); }
   }
   pop() { for (let i = 0; i < 1 + Math.random() * 3; i++) setTimeout(() => { this.burst('lowpass', 1300, .8, .34, .055); this.thud(120, .22, .05); }, i * 55 + Math.random() * 40); }
   update(dt, st) { // st: rpm gas boost speed omega rain water(ev) slip grit wet jolt

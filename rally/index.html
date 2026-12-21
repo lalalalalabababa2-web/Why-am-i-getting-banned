@@ -38,7 +38,7 @@ h1{font-size:clamp(40px,11vh,64px);line-height:.95;font-weight:700;margin:0;lett
 #note em{font-style:normal;color:#e5e9e7;opacity:.8;font-size:20px;display:flex;align-items:center;gap:3px;margin-left:6px}#note em svg{width:28px;height:28px}
 .ic{position:absolute;top:calc(var(--t) - 6px);width:46px;height:46px;border-radius:50%;background:rgba(8,12,13,.42);display:grid;place-items:center;padding:0}
 .ic svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2.4}
-#ps{right:var(--rt)}#rst{right:calc(var(--rt) + 56px)}
+#ps{right:var(--rt)}#rst{right:calc(var(--rt) + 56px)}#cam{right:calc(var(--rt) + 112px)}#flash.sm{font-size:22px}#cred{font-size:11px;opacity:.6}
 #steer{position:absolute;left:calc(var(--l) + 92px);top:calc(100% - var(--b) - 52px);width:148px;height:52px;margin:-26px 0 0 -74px;border-radius:26px;background:rgba(8,12,13,.28);border:1.5px solid rgba(255,255,255,.26);opacity:.55}
 #steer.on{opacity:.9}#knob{position:absolute;left:50%;top:50%;width:44px;height:44px;margin:-22px;border-radius:50%;background:rgba(255,255,255,.62)}
 .ped{position:absolute;bottom:var(--b);border-radius:12px;border:1.5px solid rgba(255,255,255,.30);background:rgba(8,12,13,.30);display:flex;align-items:flex-end;justify-content:center;padding-bottom:9px;font-size:15px;font-weight:600;pointer-events:auto;touch-action:none}
@@ -58,6 +58,7 @@ h1{font-size:clamp(40px,11vh,64px);line-height:.95;font-weight:700;margin:0;lett
 <div id="hud" hidden>
   <div id="time">0:00.00</div><div id="pr"><div id="prog"></div></div><div id="note"></div>
   <button class="ic" id="rst" aria-label="Put the car back on the road, costs 5 seconds"><svg viewBox="0 0 24 24"><path d="M5 12a7 7 0 1 0 2.2-5.1M7.6 3v4.4H12"/></svg></button>
+  <button class="ic" id="cam" aria-label="Change camera"><svg viewBox="0 0 24 24"><path d="M4 8h3l1.6-2.2h6.8L17 8h3v10H4zM12 16a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4z"/></svg></button>
   <button class="ic" id="ps" aria-label="Pause"><svg viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg></button>
   <div id="steer"><div id="knob"></div></div>
   <div class="ped" id="hand" data-ped="hand">Hand</div><div class="ped" id="brake" data-ped="brake">Brake</div><div class="ped" id="gas" data-ped="gas">Gas</div>
@@ -67,15 +68,17 @@ h1{font-size:clamp(40px,11vh,64px);line-height:.95;font-weight:700;margin:0;lett
   <h1>Blackwater</h1><p>3.4 km of wet forest road, against the clock.</p>
   <div class="seg" role="group" aria-label="Weather"><button data-wx="drizzle">Drizzle</button><button data-wx="rain">Rain</button><button data-wx="storm">Storm</button><button data-wx="fog">Fog</button></div>
   <div class="row"><button class="main" id="go">Start stage</button><button class="alt" id="tilt" hidden>Tilt steering</button></div>
-  <p id="best"></p><p id="turn">Turn the phone sideways for the full view.</p>
+  <p id="best"></p><p id="cred">Car body based on "Generic Group B Hatchback" by Daniel Zhabotinsky, CC BY 4.0</p><p id="turn">Turn the phone sideways for the full view.</p>
 </section>
 <section class="sheet" id="pause" hidden><h1>Paused</h1><div class="row"><button class="main" id="res">Keep driving</button><button class="alt" id="retry">Restart stage</button><button class="alt" id="tomenu">Change weather</button></div></section>
 <section class="sheet" id="done" hidden><p>Stage time</p><div id="dt"></div><p id="dn"></p><p id="ds"></p><div class="row"><button class="main" id="again">Run it again</button><button class="alt" id="tomenu2">Change weather</button></div></section>
 <section class="sheet" id="load"><p id="lt">Warming up the car</p><div><i id="bar"></i></div></section>
 <script src="lib/three.min.js"></script>
 <script src="js/track.js"></script>
+<script src="js/crash.js"></script>
 <script src="js/physics.js"></script>
 <script src="js/render.js"></script>
+<script src="js/outside.js"></script>
 <script src="js/audio.js"></script>
 <script src="js/main.js"></script>
 </body>

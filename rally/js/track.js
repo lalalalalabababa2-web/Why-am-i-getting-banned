@@ -121,7 +121,8 @@ function plants(T, r) {
     }
   }
   T.trees = trees; T.low = low; T.TREES = TREES; T.LOW = LOW;
-  T.solid = solid.map(o => ({ x: o.x, z: o.z, s: o.s, r: o.rock ? o.w * .30 : .2 + o.h * .008 })).sort((a, b) => a.s - b.s);
+  // trunk radius from height, and the push at bumper height that breaks green wood (about 35 MPa, a little more when sudden)
+  T.solid = solid.map(o => { const r = o.rock ? o.w * .30 : o.h * (.0062 + .0075 * ((o.tint * 7.13) % 1)); return { x: o.x, z: o.z, y: o.y, s: o.s, h: o.h, r, rock: o.rock, rh: o.h * .8, Fb: 35e6 * .785 * r * r * r / .55 * 1.3, t: o }; }).sort((a, b) => a.s - b.s);
 }
 
 function notes(T) {

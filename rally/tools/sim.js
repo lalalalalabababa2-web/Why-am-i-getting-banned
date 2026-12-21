@@ -1,4 +1,4 @@
-const R=__dirname+'/../js/';require(R+'track.js');require(R+'physics.js');
+const R=__dirname+'/../js/';require(R+'track.js');require(R+'crash.js');require(R+'physics.js');
 const T=Track.build(3,3900);
 for(const pace of[.8,1,1.15]){const c=new Car(T);let t=0,hits=0,off=0,maxv=0,maxslip=0,roll=0,air=0,dmax=0,gs=0;const t0=Date.now();
 while(c.s<T.finish&&t<400){c.update(1/60,bot(c,pace));t+=1/60;for(const e of c.events){if(e[0]=='hit')hits++;if(e[0]=='up'||e[0]=='down')gs++}c.events.length=0;maxv=Math.max(maxv,c.speed);roll=Math.max(roll,Math.acos(Math.min(1,c.U[1])));air=Math.max(air,c.air);dmax=Math.max(dmax,Math.abs(c.d));if(!isFinite(c.p[0]))break;}
