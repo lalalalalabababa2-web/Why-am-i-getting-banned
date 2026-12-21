@@ -10,7 +10,10 @@ Make a private Kaggle dataset holding three files:
 
     cd datasets && find bot_v3/images/train bot_v3/images/val bot_val2/images/val -name '*.jpg' > l.txt
     find bot_v3/labels/train bot_v3/labels/val bot_val2/labels/val -name '*.txt' >> l.txt
-    tar -cf bot_data.bin -T l.txt
+    tar --hard-dereference -cf bot_data.bin -T l.txt
+
+(--hard-dereference: the two check sets share files as links, and unpacked on Kaggle those came
+out empty, so v3's rounds were picked on the 435 pictures that did load.)
 
 Then run this file as a Kaggle script with a GPU and internet on, and that dataset added. It writes
 runs/fast/weights/best.pt (the round that scored best on the 1,260-frame check set, data_val2.yaml)
