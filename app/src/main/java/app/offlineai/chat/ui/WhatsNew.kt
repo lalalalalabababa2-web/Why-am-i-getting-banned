@@ -7,9 +7,15 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 28
+    const val VERSION = 29
 
     private val ITEMS = listOf(
+        "Share to Nyx" to "In any app, Share and pick Nyx: text, a link, photos, videos, sound or any file open in a " +
+            "new chat, ready for your question. Nothing is sent until you send it.",
+        "Ask Nyx about picked words" to "Pick some words in another app and choose Ask Nyx in the menu over them " +
+            "(under ⋮ on some phones): they open in a new chat.",
+        "Cleaner settings" to "Each setting shows what it is set to on the right, with a line of help under it. Tap " +
+            "one to see all of its help and choose from a sheet.",
         "A new start screen" to "A new chat greets you for the time of day, with four ideas to try as cards (a new few " +
             "for each chat) and round buttons for Talk, Character, Picture and Tools.",
         "Models from a Hugging Face page" to "Models, Download from Hugging Face or a link: paste a model's page " +

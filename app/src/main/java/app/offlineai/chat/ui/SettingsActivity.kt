@@ -713,8 +713,12 @@ class SettingsActivity : AppCompatActivity() {
     private fun section(title: String) {
         content.addView(sectionTitle(title))
         group = card().apply {
-            setPadding(0, dp(6), 0, dp(6))
+            setPadding(0, dp(4), 0, dp(4))
             clipToOutline = true
+            // a thin line between the settings, starting where their names do
+            showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+            dividerDrawable = android.graphics.drawable.InsetDrawable(
+                android.graphics.drawable.GradientDrawable().apply { setColor(Palette.border); setSize(1, 1) }, dp(20), 0, 0, 0)
         }
         content.addView(group)
     }
@@ -818,18 +822,56 @@ class SettingsActivity : AppCompatActivity() {
         group.addView(r, lp(MATCH, WRAP))
     }
 
+    /**
+     * A setting with a value: its name on the left, what it is set to on the right, and a short
+     * line of help under them (two lines at most here; the whole of it where it is changed).
+     */
+    private fun valueRow(title: String, value: String, help: String?, onClick: () -> Unit) {
+        val r = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(13), dp(14), dp(13))
+            background = ripple(null, 0f)
+            setOnClickListener { onClick() }
+        }
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        top.addView(text(title, 15f), lp(0, WRAP, 1f))
+        top.addView(text(value, 15f, Palette.text2).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = Gravity.END
+            maxWidth = (resources.displayMetrics.widthPixels * 0.42f).toInt()
+        }, lp(WRAP, WRAP).apply { marginStart = dp(12) })
+        top.addView(text("\u203A", 20f, Palette.text3), lp(WRAP, WRAP).apply { marginStart = dp(8) })
+        r.addView(top, lp(MATCH, WRAP))
+        if (!help.isNullOrBlank()) {
+            r.addView(text(help, 13f, Palette.text2).apply {
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(0, dp(3), dp(20), 0)
+            }, lp(MATCH, WRAP))
+        }
+        r.contentDescription = "$title, $value"
+        group.addView(r, lp(MATCH, WRAP))
+    }
+
     private fun choice(title: String, help: String?, options: List<String>, current: Int, onPick: (Int) -> Unit) {
         val idx = current.coerceIn(0, options.size - 1)
-        row(title, options[idx] + (help?.let { "\n$it" } ?: "")) {
-            AlertDialog.Builder(this)
-                .setTitle(title)
-                .setSingleChoiceItems(options.toTypedArray(), idx) { d, which ->
-                    d.dismiss()
-                    onPick(which)
+        valueRow(title, options[idx], help) {
+            val sheet = Sheet(this, title)
+            if (!help.isNullOrBlank()) {
+                sheet.view(text(help, 14f, Palette.text2).apply { setPadding(0, 0, 0, dp(8)) })
+                sheet.divider()
+            }
+            options.forEachIndexed { i, o ->
+                sheet.item(o, checked = i == idx) {
+                    onPick(i)
                     if (!isFinishing) rebuild()
                 }
-                .setNegativeButton("Cancel", null)
-                .show()
+            }
+            sheet.show()
         }
     }
 
@@ -859,7 +901,7 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun number(title: String, value: Float, help: String, onSave: (Float) -> Unit) {
         val shown = if (value == value.toInt().toFloat()) value.toInt().toString() else String.format(Locale.US, "%.2f", value)
-        row(title, "$shown\n$help") {
+        valueRow(title, shown, help) {
             editText(title, shown, multiLine = false, numeric = true) { t ->
                 t.trim().toFloatOrNull()?.let { onSave(it) }
                 rebuild()

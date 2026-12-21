@@ -31,7 +31,7 @@ import java.util.UUID
 object MediaImport {
     const val SAMPLE_RATE = 16_000
 
-    fun displayName(context: Context, uri: Uri): String = try {
+    fun displayName(context: Context, uri: Uri): String = if (uri.scheme == "file") uri.lastPathSegment.orEmpty() else try {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0) ?: "" else ""
         } ?: ""

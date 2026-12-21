@@ -13,6 +13,8 @@ import java.security.MessageDigest
 object Disguise {
     private const val APP = "app.offlineai.chat.Launcher"
     private const val GAME = "app.offlineai.chat.GameLauncher"
+    /** Sharing to the app from others (and Ask Nyx over picked words): it would give the app away. */
+    private const val SHARE = "app.offlineai.chat.ui.ShareActivity"
 
     private fun hash(code: String): String {
         val d = MessageDigest.getInstance("SHA-256").digest(("nyx:" + code.trim().lowercase()).toByteArray())
@@ -45,7 +47,7 @@ object Disguise {
             // never touched yet: it is as the manifest has it (the app on, the game off); changing
             // that to the same thing would only make launchers redo their icons
             val isOn = now == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
-                (now == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && name == APP)
+                (now == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && name != GAME)
             if (isOn != on) pm.setComponentEnabledSetting(c, state, PackageManager.DONT_KILL_APP)
         }
         // the new entry first, so the app never has no entry at all
@@ -56,6 +58,7 @@ object Disguise {
             set(APP, true)
             set(GAME, false)
         }
+        set(SHARE, !hidden)
     }
 
     /** Raised when the game's icon or name changes, so the launcher is made to show the new ones. */

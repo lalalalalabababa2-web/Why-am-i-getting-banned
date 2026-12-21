@@ -261,8 +261,15 @@ class ScreenshotTest {
                 shot("13b-hf-picker")
                 back()
             }
-            ActivityScenario.launch(SettingsActivity::class.java).use {
+            ActivityScenario.launch(SettingsActivity::class.java).use { sc ->
                 shot("14-settings")
+                // a choice, opened: all of its help and the options in a sheet
+                sc.view { it.contentDescription?.toString()?.startsWith("Context size") == true }?.let {
+                    tap(it)
+                    settle(900)
+                    shot("14b-settings-choice")
+                    back()
+                }
                 swipeUp()
                 shot("15-settings-2")
                 swipeUp()

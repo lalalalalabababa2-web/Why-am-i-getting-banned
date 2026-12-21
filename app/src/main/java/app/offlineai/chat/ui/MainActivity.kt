@@ -535,6 +535,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
     /** The app's shortcuts (long-press its icon): a new chat, or a new chat to talk in. */
     private fun handleShortcut(intent: Intent?) {
         val action = intent?.action
+        if (action == ACTION_SHARED) return openShared(intent)
         if (action != ACTION_TALK && action != ACTION_NEW_CHAT) return
         app.chat.newChat()
         input.setText("")
@@ -544,6 +545,33 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
             app.engine.loaded == null && app.engine.isLoading -> talkWhenLoaded = true
             else -> startTalk()
         }
+    }
+
+    /**
+     * Something shared from another app (see ShareActivity): a new chat with the words in the
+     * message box and the files attached, waiting for a question. Nothing is sent.
+     */
+    private fun openShared(intent: Intent) {
+        val words = intent.getStringExtra(EXTRA_SHARED_TEXT).orEmpty()
+        val files = intent.getStringArrayListExtra(EXTRA_SHARED_FILES).orEmpty()
+        val kinds = intent.getStringArrayListExtra(EXTRA_SHARED_KINDS).orEmpty()
+        // handled once: coming back to this screen later must not open it again
+        setIntent(Intent(this, MainActivity::class.java))
+        app.chat.newChat()
+        input.setText("")
+        if (words.length > SHARED_WORDS_IN_BOX) {
+            // a long text goes in as a file the model reads, not into the message box
+            val f = java.io.File(ShareActivity.newDir(this), "Shared text.txt")
+            runCatching { f.writeText(words) }.onSuccess { importMedia("file", listOf(Uri.fromFile(f))) }
+        } else if (words.isNotEmpty()) {
+            input.setText(if (words.contains('\n') || words.length >= 80) "$words\n\n" else "$words ")
+            input.setSelection(input.text.length)
+            input.requestFocus()
+        }
+        files.indices.filter { it < kinds.size }
+            .groupBy({ kinds[it] }, { Uri.fromFile(java.io.File(files[it])) })
+            .forEach { (kind, uris) -> importMedia(kind, uris) }
+        refreshAll()
     }
 
     // While a reply is on its way the header is redrawn every second: the time left keeps moving,
@@ -1520,6 +1548,12 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         /** The app's shortcuts (res/xml/shortcuts.xml). */
         const val ACTION_TALK = "app.offlineai.chat.action.TALK"
         const val ACTION_NEW_CHAT = "app.offlineai.chat.action.NEW_CHAT"
+        const val ACTION_SHARED = "app.offlineai.chat.action.SHARED"
+        const val EXTRA_SHARED_TEXT = "shared_text"
+        const val EXTRA_SHARED_FILES = "shared_files"
+        const val EXTRA_SHARED_KINDS = "shared_kinds"
+        /** Shared words longer than this are attached as a text file. */
+        const val SHARED_WORDS_IN_BOX = 6000
 
         private val STARTERS = listOf(
             Starter(R.drawable.ic_think, "Explain", "how a rainbow forms, simply", "Explain how a rainbow forms, simply"),

@@ -59,6 +59,9 @@ browser when Android asks. New builds install over old ones and keep models and 
   x4plus (a 67 MB helper downloaded once, 128 px tiles, under 0.5 GB of memory; 512 px took 9.7
   minutes on four ARM cores in CI, so the app shows its progress and time left), or used as the
   photo for the next one.
+- **Share to Nyx, Ask Nyx, cleaner settings**: share text, links, photos, videos, sound or any file from
+  another app to Nyx, or pick words anywhere and choose Ask Nyx; they open in a new chat, ready for a question.
+  Settings show each value on the right with a short line of help, and choices open in a sheet.
 - **Start screen, Hugging Face pages, more files**: a new chat greets you for the time of day, with
   four starter cards (picked per chat from twelve) and round Talk, Character, Picture and Tools
   buttons. Models, *Download from Hugging Face or a link*, takes a model's page and lists the files
