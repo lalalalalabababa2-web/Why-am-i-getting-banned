@@ -17,6 +17,11 @@ class Track(val id: Int, val cls: Int, val box: RectF, var conf: Float, var play
     var vy = 0f  // turns are measured apart, see [Tracker.update])
     internal var lastX = 0f  // box center before this frame's prediction
     internal var lastY = 0f
+    internal var followed = false  // a follower still sees this enemy (see [Tracker.update])
+    internal var firstX = 0f       // where it was first seen on screen, and the camera then
+    internal var firstY = 0f
+    internal var firstCamX = 0f
+    internal var firstCamY = 0f
 
     fun copy() = Track(id, cls, RectF(box), conf, player).also {
         it.hits = hits; it.misses = misses; it.vx = vx; it.vy = vy
@@ -40,10 +45,21 @@ class Track(val id: Int, val cls: Int, val box: RectF, var conf: Float, var play
  *   once, on the first frame, if the AI is sure of it, or if a head and a body were found
  *   together (two parts agreeing), so an enemy stepping out from behind a wall gets a box on the
  *   first AI frame that sees them, not the second.
+ * - A lost enemy's box is only kept up while their follower still sees them. Otherwise, during a
+ *   quick turn, it would stay drawn on the wall where they were.
+ * - HUD buttons: something the AI boxes that stays put on screen while the camera turns is part of
+ *   the HUD (a real enemy slides across the screen when you turn, unless you aim at them, which
+ *   keeps them in the middle). Its spot is remembered and boxes there are dropped, so the sprint
+ *   button or the medkit stops getting a box. Only away from the middle of the screen.
  */
 class Tracker {
     private val tracks = ArrayList<Track>()
     private var nextId = 1
+    private var camX = 0f  // the camera's total turn, in capture pixels the picture slid
+    private var camY = 0f
+    private class Spot(val box: RectF, var seenAt: Long)
+    private val hud = ArrayList<Spot>()
+    private var updates = 0L
 
     /**
      * [camDx], [camDy]: how far the picture slid since the last model frame (capture pixels).
@@ -52,16 +68,28 @@ class Tracker {
      * for with the body's number.
      */
     fun update(
-        dets: List<Det>,
+        allDets: List<Det>,
         camDx: Float = 0f,
         camDy: Float = 0f,
         followed: ((Int, PointF) -> Boolean)? = null,
+        w: Int = 0,
+        h: Int = 0,
     ): List<Track> {
+        updates++
+        camX += camDx
+        camY += camDy
+        hud.removeAll { updates - it.seenAt > HUD_FORGET }
+        val dets = if (hud.isEmpty()) allDets else allDets.filter { d ->
+            val spot = hud.firstOrNull { iou(it.box, d.box) >= HUD_IOU }
+            spot?.seenAt = updates
+            spot == null
+        }
         for (t in tracks) {  // where each enemy should be now
             t.lastX = t.box.centerX()
             t.lastY = t.box.centerY()
             val id = if (t.cls == Detector.HEAD) bodyOf(t)?.id ?: t.id else t.id
-            if (followed != null && followed(id, moved)) t.box.offset(moved.x, moved.y)
+            t.followed = followed != null && followed(id, moved)
+            if (t.followed) t.box.offset(moved.x, moved.y)
             else t.box.offset(t.vx + camDx, t.vy + camDy)
         }
 
@@ -94,16 +122,44 @@ class Tracker {
             t.vy *= COAST_DECAY
         }
         tracks.removeAll { it.misses > MAX_MISSES }
+        if (w > 0 && h > 0) tracks.removeAll { it.misses == 0 && isHud(it, w, h) }
         for (d in dets) if (d !in usedD) {
             val id = nextId++
-            tracks.add(Track(id, d.cls, RectF(d.box), d.conf))
+            tracks.add(Track(id, d.cls, RectF(d.box), d.conf).apply {
+                firstX = box.centerX(); firstY = box.centerY(); firstCamX = camX; firstCamY = camY
+            })
         }
 
         linkHeadsToBodies()
-        return tracks.filter { it.misses <= SHOW_COAST && (it.hits >= 2 || firstSure(it)) }
+        val fast = hypot(camDx, camDy)
+        return tracks.filter {
+            val coastOk = it.misses == 0 || (it.misses <= SHOW_COAST && (it.followed || fast < max(8f, 0.3f * it.box.width())))
+            coastOk && (it.hits >= 2 || firstSure(it))
+        }
     }
 
-    fun clear() = tracks.clear()
+    fun clear() {
+        tracks.clear()
+        hud.clear()
+    }
+
+    /**
+     * A track that stayed put on screen while the camera turned at least [HUD_TURN] pixels is a
+     * HUD button: its spot is remembered (true: drop it). Never in the middle of the screen, where
+     * the enemy you aim at stays while you turn after them.
+     */
+    private fun isHud(t: Track, w: Int, h: Int): Boolean {
+        if (t.hits < 3) return false
+        val cx = t.box.centerX() / w
+        val cy = t.box.centerY() / h
+        if (cx in 0.3f..0.7f && cy in 0.12f..0.72f) return false
+        val turned = hypot(camX - t.firstCamX, camY - t.firstCamY)
+        if (turned < HUD_TURN) return false
+        val moved = hypot(t.box.centerX() - t.firstX, t.box.centerY() - t.firstY)
+        if (moved > 0.25f * turned + 6f) return false
+        hud.add(Spot(RectF(t.box), updates))
+        return true
+    }
 
     private val moved = PointF()
 
@@ -175,5 +231,8 @@ class Tracker {
         const val COAST_DECAY = 0.7f
         const val FIRST_SURE = 0.55f    // shown on the first frame alone
         const val FIRST_PAIRED = 0.4f   // shown on the first frame when head and body agree
+        const val HUD_TURN = 60f        // camera turn (capture pixels) that tells HUD from the world
+        const val HUD_IOU = 0.5f        // a box this much on a HUD spot is dropped
+        const val HUD_FORGET = 20L * 60 * 3  // model frames (about 3 minutes) a spot lasts unseen
     }
 }

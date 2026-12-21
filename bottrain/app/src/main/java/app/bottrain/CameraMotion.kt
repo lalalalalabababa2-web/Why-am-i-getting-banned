@@ -14,11 +14,18 @@ import kotlin.math.min
  * 50-70 ms. The overlay moves each box by this measured slide in between, so a box stays on its
  * enemy while you look around instead of trailing behind and snapping forward (the shake).
  *
- * How: three patches of the upper-middle screen (above your character, clear of most of the HUD)
- * are each boiled down to two brightness profiles, one value per pixel column and one per row. The
- * shift that best lines up this frame's profiles with the last frame's is the slide. The middle of
- * the three patches' answers is used, so a running enemy in one patch can't fool it; flat patches
- * (sky, fog) and scene changes give no answer, and then the slide counts as zero.
+ * How: the upper-middle screen (above your character, clear of most of the HUD) is boiled down to
+ * brightness profiles, one value per pixel column and one per row. Each of three side-by-side
+ * patches of this frame's column profile is looked for in the last frame's whole profile; the
+ * middle of the three answers is the sideways slide, so a running enemy in one patch can't fool
+ * it. The up-down slide is measured the same way on the rows, over the columns both frames show.
+ * Flat patches (sky, fog) and scene changes give no answer, and then the slide counts as zero.
+ *
+ * Fast swipes: the search reaches a quarter of the measured width either way (about 220 pixels
+ * of a 1280-wide capture) from no slide, and as far again around the slide the last frames'
+ * speed predicts, up to 530 pixels a frame sideways. Before, each patch only searched itself, a
+ * quarter of its own width (74 pixels): a quick flick slid further than that between two frames,
+ * the slide counted as zero, and the boxes stayed behind on the walls.
  *
  * HUD buttons don't move when the camera turns and would pull the answer toward zero. So it learns
  * which spots never change while the picture moves (your HUD, wherever you put its buttons) and
@@ -57,23 +64,20 @@ class CameraMotion {
     private var haveActivity = false
     private var sinceMask = 0
     private var sampled = FloatArray(0)
-    private var cols = Array(PATCHES) { FloatArray(0) }
-    private var rows = Array(PATCHES) { FloatArray(0) }
-    private var prevCols = Array(PATCHES) { FloatArray(0) }
-    private var prevRows = Array(PATCHES) { FloatArray(0) }
-    private val colOk = BooleanArray(PATCHES)
-    private val rowOk = BooleanArray(PATCHES)
-    private val prevColOk = BooleanArray(PATCHES)
-    private val prevRowOk = BooleanArray(PATCHES)
+    private var curCols = FloatArray(0)   // column profiles of this frame and the last
+    private var prevCols = FloatArray(0)
+    private var curRows = FloatArray(0)
+    private var prevRows = FloatArray(0)
     private var havePrev = false
+    private var lastTime = 0L
+    private var vx = 0f   // last measured slide speed, grid steps per ms
+    private var vy = 0f
     private var costs = FloatArray(0)
     private var quality = 1f
-    private val dx = FloatArray(PATCHES)
-    private val qx = FloatArray(PATCHES)
-    private val dy = FloatArray(PATCHES)
-    private val qy = FloatArray(PATCHES)
-    private val pick = FloatArray(PATCHES)
-    private val pickQ = FloatArray(PATCHES)
+    private val dx = FloatArray(PATCHES + 1)  // the patches' answers, then the whole stretch's
+    private val qx = FloatArray(PATCHES + 1)
+    private val dy = FloatArray(PATCHES + 1)
+    private val qy = FloatArray(PATCHES + 1)
 
     /** Forget all motion, e.g. after the screen rotated. */
     fun reset() {
@@ -89,6 +93,8 @@ class CameraMotion {
         if (resetAsked) {
             resetAsked = false
             havePrev = false
+            vx = 0f
+            vy = 0f
             cumX = 0f
             cumY = 0f
             synchronized(lock) { count = 0; head = 0 }
@@ -98,37 +104,26 @@ class CameraMotion {
             havePrev = false
         }
         sample(buf, rowStride)
-        var remask = false
         if (havePrev) {
             learnStill()
             if (haveActivity && ++sinceMask >= MASK_EVERY) {
                 sinceMask = 0
                 updateMask()
-                remask = true
             }
         }
-        profiles(gray, cols, rows, colOk, rowOk)
-        // Both frames must leave out the same spots to compare: redo the last one's profiles.
-        if (remask) profiles(prevGray, prevCols, prevRows, prevColOk, prevRowOk)
 
         var sx = 0f
         var sy = 0f
         if (havePrev) {
-            for (p in 0 until PATCHES) {
-                dx[p] = match(prevCols[p], cols[p], prevColOk[p] && colOk[p])
-                qx[p] = quality
-                dy[p] = match(prevRows[p], rows[p], prevRowOk[p] && rowOk[p])
-                qy[p] = quality
-            }
-            sx = combine(dx, qx) * GRID
-            sy = combine(dy, qy) * GRID
+            val dt = (timeMs - lastTime).coerceIn(1L, 100L).toFloat()
+            val mx = measureX(vx * dt)
+            val my = if (mx.isNaN()) Float.NaN else measureY(Math.round(mx), vy * dt)
+            if (mx.isNaN()) vx *= 0.5f else { sx = mx * GRID; vx = mx / dt }
+            if (my.isNaN()) vy *= 0.5f else { sy = my * GRID; vy = my / dt }
         }
-        var t = prevCols; prevCols = cols; cols = t
-        t = prevRows; prevRows = rows; rows = t
         val g = prevGray; prevGray = gray; gray = g
-        colOk.copyInto(prevColOk)
-        rowOk.copyInto(prevRowOk)
         havePrev = true
+        lastTime = timeMs
 
         cumX += sx
         cumY += sy
@@ -144,23 +139,25 @@ class CameraMotion {
     /** Total slide (capture pixels) at the newest frame captured at or before [timeMs]. */
     fun shiftAt(timeMs: Long, out: PointF) {
         synchronized(lock) {
-            if (count == 0) { out.set(0f, 0f); return }
+            if (count == 0) { out.x = 0f; out.y = 0f; return }
             var i = (head - 1 + RING) % RING
             var n = 1
             while (times[i] > timeMs && n < count) {
                 i = (i - 1 + RING) % RING
                 n++
             }
-            out.set(xs[i], ys[i])  // older than all kept frames: the oldest is the best guess
+            out.x = xs[i]  // older than all kept frames: the oldest is the best guess
+            out.y = ys[i]
         }
     }
 
     /** Total slide at the newest measured frame. */
     fun latest(out: PointF) {
         synchronized(lock) {
-            if (count == 0) { out.set(0f, 0f); return }
+            if (count == 0) { out.x = 0f; out.y = 0f; return }
             val i = (head - 1 + RING) % RING
-            out.set(xs[i], ys[i])
+            out.x = xs[i]
+            out.y = ys[i]
         }
     }
 
@@ -180,11 +177,13 @@ class CameraMotion {
         haveActivity = false
         sinceMask = 0
         sampled = FloatArray((gw * gh + SAMPLE_EVERY - 1) / SAMPLE_EVERY)
-        cols = Array(PATCHES) { FloatArray(bw) }
-        rows = Array(PATCHES) { FloatArray(gh) }
-        prevCols = Array(PATCHES) { FloatArray(bw) }
-        prevRows = Array(PATCHES) { FloatArray(gh) }
-        costs = FloatArray(2 * max(maxShift(bw), maxShift(gh)) + 1)
+        curCols = FloatArray(gw)
+        prevCols = FloatArray(gw)
+        curRows = FloatArray(gh)
+        prevRows = FloatArray(gh)
+        costs = FloatArray(2 * gw + 3)
+        vx = 0f
+        vy = 0f
     }
 
     private fun sample(buf: ByteBuffer, rowStride: Int) {
@@ -234,100 +233,160 @@ class CameraMotion {
         for (i in activity.indices) keep[i] = activity[i] >= still
     }
 
-    /** Column and row profiles of each patch of [g]; left-out spots count as the patch's average. */
-    private fun profiles(
-        g: IntArray, cols: Array<FloatArray>, rows: Array<FloatArray>, colOk: BooleanArray, rowOk: BooleanArray,
-    ) {
-        for (p in 0 until PATCHES) {
-            val c = cols[p]
-            val r = rows[p]
-            val gx0 = p * bw
-            var sum = 0L
-            var cnt = 0
-            for (gy in 0 until gh) {
-                val base = gy * gw + gx0
-                for (j in 0 until bw) if (keep[base + j]) { sum += g[base + j]; cnt++ }
-            }
-            val fill = if (cnt > 0) sum.toFloat() / cnt else 0f
-            c.fill(0f)
-            for (gy in 0 until gh) {
-                var rowSum = 0f
-                val base = gy * gw + gx0
-                for (j in 0 until bw) {
-                    val v = if (keep[base + j]) g[base + j].toFloat() else fill
-                    c[j] += v
-                    rowSum += v
-                }
-                r[gy] = rowSum
-            }
-            colOk[p] = flatten(c, gh)
-            rowOk[p] = flatten(r, bw)
-        }
+    /** Mean brightness of the kept spots of [g]: left-out spots count as this. */
+    private fun fillOf(g: IntArray): Float {
+        var sum = 0L
+        var cnt = 0
+        for (k in g.indices) if (keep[k]) { sum += g[k]; cnt++ }
+        return if (cnt > 0) sum.toFloat() / cnt else 0f
     }
 
-    /** Turns sums of [n] samples into mean-free averages; false if the patch is too flat to use. */
-    private fun flatten(a: FloatArray, n: Int): Boolean {
-        var mean = 0f
-        for (v in a) mean += v
-        mean /= a.size
-        var dev = 0f
-        val inv = 1f / n
-        for (i in a.indices) {
-            a[i] = (a[i] - mean) * inv
-            dev += abs(a[i])
+    /** Average of each grid column of [g] (all rows) into [out]. */
+    private fun columns(g: IntArray, out: FloatArray) {
+        val fill = fillOf(g)
+        out.fill(0f)
+        for (gy in 0 until gh) {
+            val base = gy * gw
+            for (x in 0 until gw) out[x] += if (keep[base + x]) g[base + x].toFloat() else fill
         }
-        return dev / a.size >= MIN_CONTRAST
+        val inv = 1f / gh
+        for (x in 0 until gw) out[x] *= inv
+    }
+
+    /** Average of each grid row of [g] over columns [x0] until [x1] into [out]. */
+    private fun rowsOf(g: IntArray, x0: Int, x1: Int, out: FloatArray) {
+        val fill = fillOf(g)
+        val inv = 1f / (x1 - x0)
+        for (gy in 0 until gh) {
+            val base = gy * gw
+            var sum = 0f
+            for (x in x0 until x1) sum += if (keep[base + x]) g[base + x].toFloat() else fill
+            out[gy] = sum * inv
+        }
     }
 
     /**
-     * Shift in grid steps that best maps [prev] onto [cur] (cur[i] = prev[i - s]), refined between
-     * steps. Leaves in [quality] the best mismatch over the average one: small means sure.
+     * The sideways slide in grid steps (NaN: no answer). Each patch of this frame's columns is
+     * looked for in the whole of the last frame's, around no slide and around [predicted].
      */
-    private fun match(prev: FloatArray, cur: FloatArray, usable: Boolean): Float {
+    private fun measureX(predicted: Float): Float {
+        columns(gray, curCols)
+        columns(prevGray, prevCols)
+        val m = gw / 4
+        val limit = (gw * 0.6f).toInt()
+        val p = Math.round(predicted)
+        val s0 = max(-limit, min(-m, p - m))
+        val s1 = min(limit, max(m, p + m))
+        for (k in 0 until PATCHES) {
+            dx[k] = match(prevCols, curCols, k * bw, (k + 1) * bw, s0, s1, (bw * 0.6f).toInt())
+            qx[k] = quality
+        }
+        dx[PATCHES] = match(prevCols, curCols, 0, gw, s0, s1, (gw * 0.35f).toInt())
+        qx[PATCHES] = quality
+        return combine(dx, qx)
+    }
+
+    /**
+     * The up-down slide in grid steps (NaN: no answer), on the columns both frames show once
+     * slid sideways by [sx] steps, cut into three strips. Searched around no slide and [predicted].
+     */
+    private fun measureY(sx: Int, predicted: Float): Float {
+        val a = max(0, sx)
+        val b = min(gw, gw + sx)
+        val len = (b - a) / PATCHES
+        if (len < 8) return Float.NaN
+        val m = gh / 4
+        val limit = gh / 2
+        val p = Math.round(predicted)
+        val s0 = max(-limit, min(-m, p - m))
+        val s1 = min(limit, max(m, p + m))
+        for (k in 0 until PATCHES) {
+            val c0 = a + k * len
+            rowsOf(gray, c0, c0 + len, curRows)
+            rowsOf(prevGray, c0 - sx, c0 + len - sx, prevRows)
+            dy[k] = match(prevRows, curRows, 0, gh, s0, s1, (gh * 0.5f).toInt())
+            qy[k] = quality
+        }
+        rowsOf(gray, a, b, curRows)
+        rowsOf(prevGray, a - sx, b - sx, prevRows)
+        dy[PATCHES] = match(prevRows, curRows, 0, gh, s0, s1, (gh * 0.5f).toInt())
+        qy[PATCHES] = quality
+        return combine(dy, qy)
+    }
+
+    /**
+     * Shift s in [s0]..[s1] that best maps the last frame's profile [prev] onto [cur]'s stretch
+     * [i0] until [i1] (cur[i] = prev[i - s]), refined between steps; NaN if the stretch is flat,
+     * the best fit is at the edge of the search (it moved further) or no shift overlaps enough.
+     * Each compared stretch has its own average taken off, so a brightness change doesn't count.
+     * Leaves in [quality] the best mismatch over the average one: small means sure.
+     */
+    private fun match(prev: FloatArray, cur: FloatArray, i0: Int, i1: Int, s0: Int, s1: Int, minOverlap: Int): Float {
         quality = 1f
-        if (!usable) return 0f
-        val n = cur.size
-        val m = maxShift(n)
+        var mean = 0f
+        for (i in i0 until i1) mean += cur[i]
+        mean /= (i1 - i0)
+        var dev = 0f
+        for (i in i0 until i1) dev += abs(cur[i] - mean)
+        if (dev / (i1 - i0) < MIN_CONTRAST) return Float.NaN
         var best = Float.MAX_VALUE
-        var bestS = 0
+        var bestS = Int.MIN_VALUE
         var sum = 0f
-        for (s in -m..m) {
-            val i0 = max(0, s)
-            val i1 = min(n, n + s)
+        var counted = 0
+        for (s in s0..s1) {
+            val a = max(i0, s)              // prev[i - s] needs 0 <= i - s < prev.size
+            val b = min(i1, prev.size + s)
+            if (b - a < minOverlap) { costs[s - s0] = Float.NaN; continue }
+            var mc = 0f
+            var mp = 0f
+            for (i in a until b) { mc += cur[i]; mp += prev[i - s] }
+            val off = (mc - mp) / (b - a)
             var c = 0f
-            for (i in i0 until i1) c += abs(cur[i] - prev[i - s])
-            c /= (i1 - i0)
-            costs[s + m] = c
+            for (i in a until b) c += abs(cur[i] - prev[i - s] - off)
+            c /= (b - a)
+            costs[s - s0] = c
             sum += c
+            counted++
             if (c < best) { best = c; bestS = s }
         }
-        if (bestS == -m || bestS == m) return 0f  // moved further than we search: no answer
-        val mean = sum / (2 * m + 1)
-        if (mean <= 0f) return 0f
-        quality = best / mean
-        val a = costs[bestS + m - 1]
-        val c = costs[bestS + m + 1]
-        val den = a - 2 * best + c
-        val sub = if (den > 1e-6f) (0.5f * (a - c) / den).coerceIn(-0.5f, 0.5f) else 0f
+        if (bestS == Int.MIN_VALUE || counted < 3) return Float.NaN
+        val left = if (bestS > s0) costs[bestS - 1 - s0] else Float.NaN
+        val right = if (bestS < s1) costs[bestS + 1 - s0] else Float.NaN
+        if (left.isNaN() || right.isNaN()) return Float.NaN  // at the edge: moved further than searched
+        val avg = sum / counted
+        if (avg <= 0f) return Float.NaN
+        quality = best / avg
+        val den = left - 2 * best + right
+        val sub = if (den > 1e-6f) (0.5f * (left - right) / den).coerceIn(-0.5f, 0.5f) else 0f
         return bestS + sub
     }
 
-    /** The patches' agreed shift: the middle of three, the mean of two that agree, else zero. */
+    /**
+     * The agreed shift of the three patches and the whole stretch (last in [d]): the middle of
+     * the largest group of sure answers within [AGREE] of each other, if two or more agree; a
+     * lone answer only if it is very clear. A fast flick pushes one edge patch out of view, and a
+     * running enemy can pull one patch off, so it takes two that agree, not all.
+     */
     private fun combine(d: FloatArray, q: FloatArray): Float {
-        var n = 0
-        for (p in 0 until PATCHES) if (q[p] < GOOD) { pick[n] = d[p]; pickQ[n] = q[p]; n++ }
-        return when (n) {
-            3 -> {
-                val a = pick[0]; val b = pick[1]; val c = pick[2]
-                max(min(a, b), min(max(a, b), c))
+        var bestN = 0
+        var bestMid = Float.NaN
+        for (i in d.indices) {
+            if (d[i].isNaN() || q[i] >= GOOD) continue
+            var n = 0
+            var sum = 0f
+            for (j in d.indices) {
+                if (d[j].isNaN() || q[j] >= GOOD || abs(d[j] - d[i]) > AGREE) continue
+                n++
+                sum += d[j]
             }
-            2 -> if (abs(pick[0] - pick[1]) <= AGREE) (pick[0] + pick[1]) / 2f else 0f
-            1 -> if (pickQ[0] < SURE) pick[0] else 0f
-            else -> 0f
+            if (n > bestN) { bestN = n; bestMid = sum / n }
         }
+        if (bestN >= 2) return bestMid
+        var lone = Float.NaN
+        var loneQ = SURE
+        for (i in d.indices) if (!d[i].isNaN() && q[i] < loneQ) { lone = d[i]; loneQ = q[i] }
+        return lone
     }
-
-    private fun maxShift(n: Int) = n / 4
 
     private companion object {
         const val RING = 128         // about 1-2 s of frames

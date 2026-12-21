@@ -89,33 +89,45 @@ def main():
                          "model away from what it knew (its score fell for 3 epochs)")
     ap.add_argument("--optimizer", default="SGD",
                     help="SGD keeps --lr0; Ultralytics' 'auto' picks its own rate and ignores --lr0")
+    ap.add_argument("--overlay-aug", type=float, default=0.5,
+                    help="share of training pictures that get the app's own boxes drawn on them "
+                         "(overlay_aug.py): the phone's screen capture sees them, so the model must too")
+    ap.add_argument("--resume", action="store_true",
+                    help="go on with runs/<name> from its last finished epoch (after a crash or restart)")
     args = ap.parse_args()
 
     data = Path(args.data)
     if not data.exists():
         raise SystemExit(f"{data} is missing: run autolabel_v3.py (or autolabel.py, get_data.py)")
 
-    model = YOLO(args.model)
+    import overlay_aug
+    overlay_aug.install(args.overlay_aug)
+
+    last = HERE / "runs" / args.name / "weights" / "last.pt"
+    model = YOLO(str(last) if args.resume else args.model)
     model.add_callback("on_train_epoch_start", reset_batches)
     model.add_callback("on_train_batch_end", count_batches)
     model.add_callback("on_train_batch_end", checkpoint_every(args.ckpt_every))
-    model.train(
-        data=str(data),
-        epochs=args.epochs,
-        imgsz=args.imgsz,
-        batch=args.batch,
-        device=args.device or pick_device(),
-        cache=False if args.cache == "none" else args.cache,
-        close_mosaic=5,   # last epochs on plain frames, closer to what it sees live
-        optimizer=args.optimizer,
-        lr0=args.lr0,
-        lrf=0.1,          # ends at a tenth of lr0
-        warmup_epochs=1,
-        patience=args.patience,
-        project=str(HERE / "runs"),
-        name=args.name,
-        exist_ok=True,
-    )
+    if args.resume:
+        model.train(resume=True)
+    else:
+        model.train(
+            data=str(data),
+            epochs=args.epochs,
+            imgsz=args.imgsz,
+            batch=args.batch,
+            device=args.device or pick_device(),
+            cache=False if args.cache == "none" else args.cache,
+            close_mosaic=5,   # last epochs on plain frames, closer to what it sees live
+            optimizer=args.optimizer,
+            lr0=args.lr0,
+            lrf=0.1,          # ends at a tenth of lr0
+            warmup_epochs=1,
+            patience=args.patience,
+            project=str(HERE / "runs"),
+            name=args.name,
+            exist_ok=True,
+        )
 
     best = HERE / "runs" / args.name / "weights" / "best.pt"
     (HERE / "weights").mkdir(exist_ok=True)

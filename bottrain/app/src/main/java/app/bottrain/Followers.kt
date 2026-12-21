@@ -197,9 +197,40 @@ class Followers(private val camera: CameraMotion) {
             this.h = h
         }
 
+        /**
+         * The screen capture includes this app's own overlay, so the window around an enemy holds
+         * the box drawn on them. Left in, a follower partly learns that box, which moves with the
+         * follower itself: it holds the follower back when the enemy runs and keeps it on an
+         * empty wall after they're gone. A pixel in the boxes' red or green is read from a few
+         * pixels beside it instead, off the drawn line.
+         */
         override fun gray(x: Int, y: Int): Float {
-            val v = buf.getInt(y * rowStride + x * pixelStride)
+            var v = buf.getInt(y * rowStride + x * pixelStride)
+            if (drawn(v)) {
+                for (k in STEP_X.indices) {
+                    val xx = (x + STEP_X[k]).coerceIn(0, w - 1)
+                    val yy = (y + STEP_Y[k]).coerceIn(0, h - 1)
+                    val u = buf.getInt(yy * rowStride + xx * pixelStride)
+                    if (!drawn(u)) { v = u; break }
+                }
+            }
             return 0.299f * (v and 0xff) + 0.587f * (v shr 8 and 0xff) + 0.114f * (v shr 16 and 0xff)
+        }
+
+        /** BoxPainter's red (255, 40, 40) or green (60, 220, 60), also half blended at the edges. */
+        private fun drawn(v: Int): Boolean {
+            val r = v and 0xff
+            val g = v shr 8 and 0xff
+            val b = v shr 16 and 0xff
+            val red = r >= 170 && r - g >= 110 && r - b >= 110 && kotlin.math.abs(g - b) <= 24
+            val green = g >= 150 && g - r >= 90 && g - b >= 90 && kotlin.math.abs(r - b) <= 24
+            return red || green
+        }
+
+        private companion object {
+            // Diagonal steps clear a line of either direction (lines are 2 to 4 capture pixels).
+            val STEP_X = intArrayOf(5, -5, 5, -5, 9, -9)
+            val STEP_Y = intArrayOf(5, 5, -5, -5, 9, -9)
         }
     }
 

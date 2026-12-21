@@ -607,9 +607,9 @@ class TrackerService : Service() {
         prevCapturedAt = capturedAt
         // Each enemy is looked for where its follower saw it go since the last AI frame; an
         // enemy without one, where the camera turn and its speed put it.
-        val tracks = tracker.update(SelfFilter.keep(dets, w, h), camDx, camDy) { id, out ->
+        val tracks = tracker.update(SelfFilter.keep(dets, w, h), camDx, camDy, { id, out ->
             prevAt != 0L && followers.moved(id, prevAt, capturedAt, out)
-        }
+        }, w, h)
         followers.anchor(anchors(tracks), capturedAt)
         recorder?.drawFrame(bmp, w, h, tracks, showBodies)
 
