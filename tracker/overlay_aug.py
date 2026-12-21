@@ -7,16 +7,23 @@ head boxes with a dot, green body boxes, dashed red head-guess circles, colored 
 the yellow status line, around real enemies (shifted, as when they lag) and on empty spots.
 Labels are not changed: a drawn box is never an enemy by itself.
 
+It also pastes the game's run and crouch buttons (button_shapes.png, averaged from training
+matches), at any place, size, color and strength. They are drawn as little people and were the
+Fast model's most common mistake.
+
     import overlay_aug; overlay_aug.install(p=0.5)   # before model.train()
 """
 
 import random
+from pathlib import Path
 
 import cv2
 import numpy as np
 from ultralytics.data import augment
 from ultralytics.utils.ops import xywh2xyxy
 
+_shapes = cv2.imread(str(Path(__file__).with_name("button_shapes.png")), 0)
+BUTTONS = [m.astype(np.float32) / 255 for m in np.hsplit(_shapes, 2)]
 RED = (40, 40, 255)  # BGR, as the training pipeline uses
 GREEN = (60, 220, 60)
 CHIPS = [(53, 57, 229), (229, 136, 30), (71, 160, 67), (0, 124, 245), (170, 36, 142),
@@ -78,6 +85,32 @@ def _head(img, x1, y1, x2, y2, t):
     _chip(img, x1, y1, t)
 
 
+def buttons(labels):
+    """One to three run/crouch buttons, never over most of a player."""
+    img = labels["img"]
+    h, w = img.shape[:2]
+    boxes = _boxes(labels)
+    for _ in range(random.choice((1, 1, 2, 3))):
+        s = int(random.uniform(0.05, 0.24) * h)  # the whole button; the figure is 2/3 of it
+        x, y = random.randint(0, w - s - 1), random.randint(0, h - s - 1)
+        if any(min(x + s, x2) - max(x, x1) > 0.5 * (x2 - x1) and min(y + s, y2) - max(y, y1) > 0.3 * (y2 - y1)
+               for _, x1, y1, x2, y2 in boxes):
+            continue
+        shape = random.choice(BUTTONS)
+        if random.random() < 0.2:
+            shape = shape[:, ::-1]
+        fig = cv2.resize(shape, (s, s), interpolation=cv2.INTER_AREA)[..., None] * random.uniform(0.3, 1)
+        disc = np.zeros((s, s), np.float32)
+        cv2.circle(disc, (s // 2, s // 2), max(1, s // 2 - 1), 1.0, -1, cv2.LINE_AA)
+        disc = disc[..., None] * random.choice((0, random.uniform(0.1, 0.6)))
+        g = random.randint(170, 255)
+        color = random.choice(((g, g, g), (g, g, g), (int(g * 0.5), int(g * 0.88), g)))  # white or yellow
+        roi = img[y:y + s, x:x + s].astype(np.float32)
+        roi = roi * (1 - disc) + random.randint(10, 70) * disc
+        img[y:y + s, x:x + s] = (roi * (1 - fig) + np.array(color, np.float32) * fig).astype(np.uint8)
+    return labels
+
+
 def draw(labels):
     img = labels["img"]
     h, w = img.shape[:2]
@@ -120,6 +153,8 @@ def install(p=0.5):
         labels = original(self, labels)
         if p > 0 and random.random() < p:
             labels = draw(labels)
+        if p > 0 and random.random() < 0.5:
+            labels = buttons(labels)
         return labels
 
     augment.Albumentations.__call__ = call
