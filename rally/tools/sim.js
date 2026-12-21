@@ -1,6 +1,6 @@
 const R=__dirname+'/../js/';require(R+'track.js');require(R+'physics.js');
-const T=Track.build(3,3600);
+const T=Track.build(3,3900);
 for(const pace of[.8,1,1.15]){const c=new Car(T);let t=0,hits=0,off=0,maxv=0,maxslip=0,roll=0,air=0,dmax=0,gs=0;const t0=Date.now();
-while(c.s<T.length-150&&t<400){c.update(1/60,bot(c,pace));t+=1/60;for(const e of c.events){if(e[0]=='hit')hits++;if(e[0]=='up'||e[0]=='down')gs++}c.events.length=0;maxv=Math.max(maxv,c.speed);roll=Math.max(roll,Math.acos(Math.min(1,c.U[1])));air=Math.max(air,c.air);dmax=Math.max(dmax,Math.abs(c.d));if(!isFinite(c.p[0]))break;}
+while(c.s<T.finish&&t<400){c.update(1/60,bot(c,pace));t+=1/60;for(const e of c.events){if(e[0]=='hit')hits++;if(e[0]=='up'||e[0]=='down')gs++}c.events.length=0;maxv=Math.max(maxv,c.speed);roll=Math.max(roll,Math.acos(Math.min(1,c.U[1])));air=Math.max(air,c.air);dmax=Math.max(dmax,Math.abs(c.d));if(!isFinite(c.p[0]))break;}
 console.log('pace',pace,'t',t.toFixed(1),'s',c.s.toFixed(0),'hits',hits,'maxkmh',(maxv*3.6).toFixed(0),'tilt',(roll*57).toFixed(0),'air',air.toFixed(2),'dmax',dmax.toFixed(1),'shifts',gs,'ms/frame',((Date.now()-t0)/(t*60)).toFixed(3));}
 {const c=new Car(T);let t=0;const I={steer:0,gas:0,brake:0,hand:0,hold:1};for(;t<2;t+=1/60)c.update(1/60,I);console.log('rest h',(c.p[1]-T.height(c.p[0],c.p[2],c.s,c.d)).toFixed(3),'load',c.w.map(w=>w.load|0).join());I.hold=0;I.gas=1;t=0;while(c.speed<27.8&&t<15){const b=bot(c,3);I.steer=b.steer;c.update(1/60,I);t+=1/60}console.log('0-100',t.toFixed(1));I.gas=0;I.brake=1;const s=c.s;t=0;while(c.speed>1&&t<15){I.steer=bot(c,3).steer;c.update(1/60,I);t+=1/60}console.log('100-0',(c.s-s).toFixed(0)+'m')}

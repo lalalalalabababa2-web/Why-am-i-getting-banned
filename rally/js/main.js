@@ -20,7 +20,7 @@ async function boot() {
   const bar = $('bar'); let n = 0; const total = 21, tick = () => { bar.style.width = (++n / total * 100) + '%'; };
   view = window.view = new View($('c')); snd = window.snd = new Sound();
   await view.load(asset, tick); await new Promise(r => setTimeout(r, 20));
-  T = window.T = Track.build(3, 3600); view.buildWorld(T); view.buildCockpit(); size(); addEventListener('resize', size); setWx(S.wx, true);
+  T = window.T = Track.build(3, 3900); view.buildWorld(T); view.buildCockpit(); size(); addEventListener('resize', size); setWx(S.wx, true);
   car = window.car = new Car(T); car.place(180); S.mode = 'menu'; show('menu'); best(); last = performance.now(); requestAnimationFrame(loop);
 }
 function size() { const w = innerWidth, h = innerHeight, dpr = Math.min(devicePixelRatio || 1, 2, Math.sqrt(1.75e6 / (w * h))); view.resize(w, h, dpr); document.body.classList.toggle('tall', h > w); }
@@ -38,7 +38,7 @@ function finish() {
   S.mode = 'finish'; S.ended = 0; snd.shut(); snd.say('finish'); const t = S.clock + S.pen, k = 'best.' + S.wx, b = store.get(k, null), nb = !b || t < b; if (nb) store.set(k, t);
   $('dt').textContent = fmt(t); $('dn').textContent = nb ? (b ? `New best, ${(b - t).toFixed(2)} s faster` : 'First time on the board') : `${(t - b).toFixed(2)} s off your best`; $('ds').textContent = `Top speed ${Math.round(S.top * 3.6)} km/h, ${S.hits} ${S.hits === 1 ? 'hit' : 'hits'}${S.pen ? `, ${S.pen} s of penalties` : ''}`;
 }
-function reset() { if (S.mode !== 'run') return; car.place(clamp(car.s - 4, 8, T.length - 200)); view.first = 2; S.pen += 5; S.stuck = 0; snd.shut(); snd.say('off'); flash('+5 s'); let i = T.notes.findIndex(n => n.end > car.s); S.note = i < 0 ? T.notes.length : i; S.said = S.note - 1; }
+function reset() { if (S.mode !== 'run') return; car.place(clamp(car.s - 4, 8, T.finish - 40)); view.first = 2; S.pen += 5; S.stuck = 0; snd.shut(); snd.say('off'); flash('+5 s'); let i = T.notes.findIndex(n => n.end > car.s); S.note = i < 0 ? T.notes.length : i; S.said = S.note - 1; }
 function flash(t) { const f = $('flash'); f.textContent = t; f.classList.remove('go'); void f.offsetWidth; f.classList.add('go'); }
 
 // pace notes: the arrow bends as much as the road does
@@ -72,10 +72,10 @@ function loop(now) {
 }
 function tickFrame(dt) {
   S.time += dt; let I = inp;
-  if (S.mode === 'menu') { I = bot(car, .62); if (car.s > T.length - 260) { car.place(180); view.first = 2; } }
+  if (S.mode === 'menu') { I = bot(car, .62); if (car.s > T.finish) { car.place(180); view.first = 2; } }
   else if (S.mode === 'count') { controls(dt); S.count -= dt; inp.hold = 1; const c = Math.ceil(S.count); if (c !== S.step && c <= 3) { S.step = c; if (c > 0) { flash(c); snd.shut(); snd.say('c' + c); } } if (S.count <= 0) { S.mode = 'run'; inp.hold = 0; flash('Go'); snd.shut(); snd.say('go'); } }
-  else if (S.mode === 'run') { controls(dt); S.clock += dt; codriver(); if (car.s >= T.length - 150) finish(); const lost = car.U[1] < .45 || Math.abs(car.d) > 32; S.stuck = lost ? S.stuck + dt : 0; if (S.stuck > 1.6) reset(); }
-  else if (S.mode === 'finish') { I = bot(car, .7); I.gas = 0; I.brake = clamp((car.speed - 6) * .08, 0, .8); S.ended += dt; if (S.ended > 2.4 && $('done').hidden) { show('done'); } if (car.s > T.length - 40) I.brake = 1; }
+  else if (S.mode === 'run') { controls(dt); S.clock += dt; codriver(); if (car.s >= T.finish) finish(); const lost = car.U[1] < .45 || Math.abs(car.d) > 32; S.stuck = lost ? S.stuck + dt : 0; if (S.stuck > 1.6) reset(); }
+  else if (S.mode === 'finish') { I = bot(car, .7); I.gas = 0; I.brake = clamp((car.speed - 6) * .05, 0, .42); S.ended += dt; if (S.ended > 2.4 && $('done').hidden) { show('done'); } if (car.s > T.finish + 160) I.brake = 1; }
   apply(S.target, Math.min(1, dt * 1.2)); car.update(dt, I);
   for (const e of car.events) { snd.event(e); if (e[0] === 'hit' && e[1] > 1.5) { S.hits = (S.hits || 0) + 1; if (e[1] > 5 && S.mode === 'run' && Math.random() < .6) snd.say('easy'); if (navigator.vibrate) try { navigator.vibrate(Math.min(80, e[1] * 10)); } catch (_) {} head.v.x += (Math.random() - .5) * e[1] * .06; head.rv.z += (Math.random() - .5) * e[1] * .16; } } car.events.length = 0; S.top = Math.max(S.top || 0, car.speed);
   // head on a neck: lags the car, then settles
@@ -87,10 +87,10 @@ function tickFrame(dt) {
   const p = car.p, R = car.R, U = car.U, B = car.B; mount.set(R[0], U[0], B[0], p[0], R[1], U[1], B[1], p[1], R[2], U[2], B[2], p[2], 0, 0, 0, 1).multiply(OFF);
   H.wheel += (clamp(car.steer * 3.9, -1.9, 1.9) - H.wheel) * Math.min(1, dt * 14);
   const rain = view.u.uRain.value, ev = view.water(dt, rain, car.speed, rain > .05);
-  const g = car.gear < 0 ? 'R' : S.mode === 'count' ? 'N' : car.gear; view.display({ rpm: car.rpm, gear: g, kmh: Math.round(car.speed * 3.6), temp: 86 + Math.round(Math.min(6, S.clock / 20)), prog: car.s / T.length });
+  const g = car.gear < 0 ? 'R' : S.mode === 'count' ? 'N' : car.gear; view.display({ rpm: car.rpm, gear: g, kmh: Math.round(car.speed * 3.6), temp: 86 + Math.round(Math.min(6, S.clock / 20)), prog: car.s / T.finish });
   const slip = car.w.reduce((a, w) => a + w.slip, 0) / 4, grit = car.w.reduce((a, w) => a + (w.load > 0 && (w.surf === 'gravel' || w.surf === 'grass') ? .25 : 0), 0);
   snd.update(dt, { rpm: car.rpm, gas: I.gas, boost: car.boost, speed: car.speed, omega: car.speed / WR, rain, water: ev, slip, grit, wet: 1, jolt: Math.abs(gy), cut: car.shiftT > 0 || car.lim });
-  if (S.mode === 'run' || S.mode === 'count') { $('time').textContent = fmt(S.clock + S.pen); $('prog').style.transform = `scaleX(${clamp(car.s / (T.length - 150), 0, 1)})`; }
+  if (S.mode === 'run' || S.mode === 'count') { $('time').textContent = fmt(S.clock + S.pen); $('prog').style.transform = `scaleX(${clamp(car.s / T.finish, 0, 1)})`; }
   view.frame(dt, { time: S.time, mount, head: hm, vel: car.v, s: car.s, wheel: H.wheel, exp: S.exp });
 }
 window.G = { S, inp, tickFrame, begin, reset, finish, setWx, show };

@@ -58,7 +58,7 @@ function tryBuild(seed, length) {
     B[i] = -clamp(kap[i] * 1.7, -.065, .065);          // banked into the bend
   }
   for (let i = 0; i < N; i += 6) for (let j = i + 60; j < N; j += 6) if (Math.hypot(X[i] - X[j], Z[i] - Z[j]) < 75) return null;
-  const T = { seed, N, DS, HW, length: N * DS, X, Y, Z, H, B, kap, corners, TAB, NN };
+  const T = { seed, N, DS, HW, length: N * DS, finish: N * DS - 450, X, Y, Z, H, B, kap, corners, TAB, NN };
 
   T.at = (s, o) => { const f = clamp(s / DS, 0, N - 1.001), i = f | 0, a = f - i; o.x = X[i] + (X[i + 1] - X[i]) * a; o.y = Y[i] + (Y[i + 1] - Y[i]) * a; o.z = Z[i] + (Z[i + 1] - Z[i]) * a; o.h = H[i] + (H[i + 1] - H[i]) * a; return o; };
   // nearest point on the road. q.i is the search hint and is kept between calls.
@@ -125,7 +125,7 @@ function plants(T, r) {
 }
 
 function notes(T) {
-  const C = T.corners, out = [];
+  const C = T.corners.filter(c => c.s < T.finish - 20), out = [];
   C.forEach((c, i) => {
     const n = C[i + 1], v = [(c.dir < 0 ? 'l' : 'r') + c.sev], gap = n ? n.s - c.s - c.len : 999;
     if (c.len > 75) v.push('long'); if (c.tighten) v.push('tight'); else if (c.sev <= 3 && i % 3 === 0) v.push('nocut');
