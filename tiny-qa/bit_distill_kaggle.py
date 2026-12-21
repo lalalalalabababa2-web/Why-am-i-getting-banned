@@ -44,7 +44,8 @@ e.g. bit4b/rl1; the run waits for it), DEST/budget_h.txt (the GPU hours left thi
 looped student's block, or "off"). Later rounds: IN/dest.txt names the round's DEST (round 1: bit4b/distill), and
 DEST/n.txt (answers per prompt: a raised N keeps the answers and scores copied in from a round before and adds the
 rest), DEST/arms.txt ("plain,loop"), DEST/steps.txt (steps per student, past one pass if need be; 0 = one pass) and
-DEST/init_<arm>.txt (a LoRA in the work repo to start that student from). Replaced versions of DEST's files are
+DEST/init_<arm>.txt (a LoRA in the work repo to start that student from), DEST/keep_stop.txt ("0": no loss at the
+token where Bit stopped, so the teacher can't stretch its answers). Replaced versions of DEST's files are
 permanently deleted from the repo after each upload: the private storage quota counts every version.
 Env: BUDGET_H (11.3), WORK (/kaggle/working), BIG (/tmp/distill: the large downloads), DEST (IN/dest.txt),
 NO_UPLOAD=1, LLAMA_REF (master), DISTILL_BASE (used when there is no base.txt), DISTILL_N (2 answers per prompt),
@@ -226,6 +227,7 @@ BUDGET = float(setting("budget_h.txt", BUDGET))
 N = int(setting("n.txt", N))                       # raised in a later round: only the new answers are sampled and scored
 RUN = setting("arms.txt", "plain,loop").split(",")  # which students this round trains
 STEPS = int(setting("steps.txt", "0"))             # steps per student (0: one pass over the answers)
+KEEP_STOP = setting("keep_stop.txt", "1")          # "0": no loss where Bit stopped (see load_scored)
 VISION = int(E("DISTILL_VISION") or setting("vision.txt", "0"))   # picture prompts the teacher answers (IN/vision.jsonl)
 BASE = setting("base.txt", E("DISTILL_BASE", "smoke" if SMOKE else ""))
 LOOP = E("DISTILL_LOOP", "1-2x2" if SMOKE else "16-19x2")      # DEST/loop.txt, read when the looped student starts
@@ -310,8 +312,10 @@ def build():
     if not (os.path.exists(f"{out}/llama-server") and os.path.exists(f"{out}/llama-teacher-score")):
         env = dict(os.environ, PATH="/usr/local/cuda/bin:" + os.environ.get("PATH", ""))
         sh(["cmake", "-S", src, "-B", f"{src}/build", "-DGGML_CUDA=" + ("ON" if CUDA else "OFF"),
-            "-DCMAKE_CUDA_ARCHITECTURES=75", "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF",
-            "-DLLAMA_OPENSSL=OFF", "-DGGML_NATIVE=OFF",
+            # the GPU's own architecture: 75 on Kaggle's T4s, 80 on an A100
+            "-DCMAKE_CUDA_ARCHITECTURES=" + ("%d%d" % torch.cuda.get_device_capability(0) if CUDA else "75"),
+            "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_OPENSSL=OFF", "-DLLAMA_CURL=OFF",
+            "-DGGML_NATIVE=OFF",
             # Kaggle's CUDA 13 image has no libcuda stub, so CMake can't find CUDA::cuda_driver; without VMM ggml
             # doesn't need it
             "-DGGML_CUDA_NO_VMM=ON", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"],
@@ -613,6 +617,8 @@ def load_scored():
             w[max(0, j - 1)] = 0                        # the layouts differ around "</think>": see the top
             if j + 1 < m:
                 w[j + 1] = 0
+        if KEEP_STOP == "0" and r["ids"][-1] == END:
+            w[-1] = 0     # Bit's own stop: the teacher always wants more there, which doubled answer lengths
         ex.append({"kind": r["kind"], "p": P[r["i"]], "a": r["ids"], "lp": rec[:, 0].copy(), "w": w,
                    "think": ROWS[r["i"]].get("think", False),
                    "tid": rec[:, 1:1 + k].copy().view(np.int32), "tlp": rec[:, 1 + k:].copy()})
