@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Blackwater wet stage</title>
+<meta name="claude:search" content="Onboard rally driving game for phones. You drive a rally car down a soaked forest road from inside the cockpit, with rain on the windscreen, a working wiper, gloved hands on the wheel, a co-driver reading pace notes and a stage clock. Photorealistic first-person racing simulator with touch controls and four kinds of weather.">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0a0d0e">
+<style>
+:root{color-scheme:dark;--ink:#eef1ee;--dim:#a9b3b1;--y:#f0b310;--r:#d8382b;--l:max(18px,env(safe-area-inset-left));--rt:max(18px,env(safe-area-inset-right));--b:max(16px,env(safe-area-inset-bottom));--t:max(12px,env(safe-area-inset-top))}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#0a0d0e;color:var(--ink);overflow:hidden;overscroll-behavior:none;touch-action:none;user-select:none;-webkit-user-select:none;font:500 16px/1.35 "Barlow Condensed","Roboto Condensed","sans-serif-condensed","Arial Narrow",sans-serif}
+[hidden]{display:none!important}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block}
+button{font:inherit;color:inherit;background:none;border:0;min-height:44px;cursor:pointer;touch-action:manipulation}
+button:focus-visible{outline:3px solid var(--y);outline-offset:2px}
+.sheet{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:flex-end;align-items:flex-start;gap:12px;padding:var(--t) var(--rt) calc(var(--b) + 6px) var(--l);background:linear-gradient(90deg,rgba(6,9,10,.86) 0,rgba(6,9,10,.62) 34%,rgba(6,9,10,0) 66%)}
+h1{font-size:clamp(40px,11vh,64px);line-height:.95;font-weight:700;margin:0;letter-spacing:-.01em}
+.sheet p{margin:0;color:var(--dim);font-size:17px}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.seg{display:flex;background:rgba(255,255,255,.10);border-radius:4px}
+.seg button{padding:0 16px;border-radius:4px;color:var(--dim);font-size:17px}
+.seg button[aria-pressed=true]{background:var(--ink);color:#0c1011;font-weight:700}
+.main{background:var(--y);color:#161002;font-weight:700;font-size:22px;padding:0 30px;min-height:54px;border-radius:4px}
+.main:active{filter:brightness(.85)}
+.alt{background:rgba(255,255,255,.12);padding:0 20px;font-size:18px;min-height:54px;border-radius:4px}
+.alt[aria-pressed=true]{background:var(--ink);color:#0c1011}
+#load{background:#0a0d0e;justify-content:center;align-items:center;text-align:center}
+#load div{width:min(280px,60vw);height:3px;background:#222a2b}#bar{display:block;height:100%;width:0;background:var(--y);transition:width .2s}
+#dt{font-size:clamp(56px,18vh,96px);line-height:.9;font-weight:700;font-variant-numeric:tabular-nums}
+#hud{position:fixed;inset:0;pointer-events:none;text-shadow:0 1px 3px rgba(0,0,0,.7)}
+#hud button{pointer-events:auto}
+#time{position:absolute;left:var(--l);top:var(--t);font-size:30px;line-height:1;font-weight:700;font-variant-numeric:tabular-nums}
+#pr{position:absolute;left:var(--l);top:calc(var(--t) + 38px);width:112px;height:3px;background:rgba(255,255,255,.28)}#prog{height:100%;background:var(--y);transform-origin:0 0;transform:scaleX(0)}
+#note{position:absolute;left:50%;top:var(--t);transform:translateX(-50%);display:flex;align-items:center;gap:8px;white-space:nowrap}
+#note svg{width:54px;height:54px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.7))}#note b{font-size:52px;line-height:1}#note.hot{color:#ff6a52}
+#note span{font-size:20px;min-width:52px;font-variant-numeric:tabular-nums}#note i{font-style:normal;font-size:19px;color:var(--y)}
+#note em{font-style:normal;color:#e5e9e7;opacity:.8;font-size:20px;display:flex;align-items:center;gap:3px;margin-left:6px}#note em svg{width:28px;height:28px}
+.ic{position:absolute;top:calc(var(--t) - 6px);width:46px;height:46px;border-radius:50%;background:rgba(8,12,13,.42);display:grid;place-items:center;padding:0}
+.ic svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2.4}
+#ps{right:var(--rt)}#rst{right:calc(var(--rt) + 56px)}
+#steer{position:absolute;left:calc(var(--l) + 92px);top:calc(100% - var(--b) - 52px);width:148px;height:52px;margin:-26px 0 0 -74px;border-radius:26px;background:rgba(8,12,13,.28);border:1.5px solid rgba(255,255,255,.26);opacity:.55}
+#steer.on{opacity:.9}#knob{position:absolute;left:50%;top:50%;width:44px;height:44px;margin:-22px;border-radius:50%;background:rgba(255,255,255,.62)}
+.ped{position:absolute;bottom:var(--b);border-radius:12px;border:1.5px solid rgba(255,255,255,.30);background:rgba(8,12,13,.30);display:flex;align-items:flex-end;justify-content:center;padding-bottom:9px;font-size:15px;font-weight:600;pointer-events:auto;touch-action:none}
+.ped.on{background:rgba(255,255,255,.34);border-color:#fff}
+#gas{right:var(--rt);width:76px;height:min(150px,40vh)}#brake{right:calc(var(--rt) + 90px);width:92px;height:min(104px,28vh)}#hand{right:calc(var(--rt) + 196px);width:66px;height:min(66px,18vh)}
+#flash{position:absolute;left:50%;top:38%;transform:translate(-50%,-50%);font-size:104px;line-height:1;font-weight:700;opacity:0}#flash.go{animation:f .95s ease-out}
+@keyframes f{0%{opacity:0;transform:translate(-50%,-50%) scale(1.35)}14%{opacity:1;transform:translate(-50%,-50%) scale(1)}70%{opacity:1}100%{opacity:0}}
+#turn{display:none}
+.tall #turn{display:block;color:var(--y)}.tall .sheet{background:linear-gradient(0deg,rgba(6,9,10,.92),rgba(6,9,10,.55) 55%,rgba(6,9,10,0) 80%)}.tall #load{background:#0a0d0e}
+.tall #note{top:calc(var(--t) + 58px)}.tall #hand{right:var(--rt);bottom:calc(var(--b) + min(150px,40vh) + 12px)}
+@media(max-height:330px){.sheet{gap:8px}#dt{font-size:48px}.main,.alt{min-height:46px}}
+@media(prefers-reduced-motion:reduce){#flash.go{animation-timing-function:step-end}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud" hidden>
+  <div id="time">0:00.00</div><div id="pr"><div id="prog"></div></div><div id="note"></div>
+  <button class="ic" id="rst" aria-label="Put the car back on the road, costs 5 seconds"><svg viewBox="0 0 24 24"><path d="M5 12a7 7 0 1 0 2.2-5.1M7.6 3v4.4H12"/></svg></button>
+  <button class="ic" id="ps" aria-label="Pause"><svg viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg></button>
+  <div id="steer"><div id="knob"></div></div>
+  <div class="ped" id="hand" data-ped="hand">Hand</div><div class="ped" id="brake" data-ped="brake">Brake</div><div class="ped" id="gas" data-ped="gas">Gas</div>
+  <div id="flash" aria-live="polite"></div>
+</div>
+<section class="sheet" id="menu" hidden>
+  <h1>Blackwater</h1><p>3.4 km of wet forest road, against the clock.</p>
+  <div class="seg" role="group" aria-label="Weather"><button data-wx="drizzle">Drizzle</button><button data-wx="rain">Rain</button><button data-wx="storm">Storm</button><button data-wx="fog">Fog</button></div>
+  <div class="row"><button class="main" id="go">Start stage</button><button class="alt" id="tilt" hidden>Tilt steering</button></div>
+  <p id="best"></p><p id="turn">Turn the phone sideways for the full view.</p>
+</section>
+<section class="sheet" id="pause" hidden><h1>Paused</h1><div class="row"><button class="main" id="res">Keep driving</button><button class="alt" id="retry">Restart stage</button><button class="alt" id="tomenu">Change weather</button></div></section>
+<section class="sheet" id="done" hidden><p>Stage time</p><div id="dt"></div><p id="dn"></p><p id="ds"></p><div class="row"><button class="main" id="again">Run it again</button><button class="alt" id="tomenu2">Change weather</button></div></section>
+<section class="sheet" id="load"><p id="lt">Warming up the car</p><div><i id="bar"></i></div></section>
+<script src="lib/three.min.js"></script>
+<script src="js/track.js"></script>
+<script src="js/physics.js"></script>
+<script src="js/render.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>
