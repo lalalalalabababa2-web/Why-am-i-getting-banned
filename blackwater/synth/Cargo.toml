@@ -1,0 +1,11 @@
+[package]
+name = "synth"
+version = "3.0.0"
+edition = "2021"
+[lib]
+crate-type = ["cdylib", "rlib"]
+[profile.release]
+opt-level = 3
+lto = "fat"
+panic = "abort"
+[workspace]

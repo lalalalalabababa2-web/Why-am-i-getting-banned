@@ -27,10 +27,15 @@ vec3 envbrdf(vec3 f0,float r,float nv){ vec4 c=r*vec4(-1.,-.0275,-.572,.022)+vec
 struct Mat{ vec3 a; float r; float m; vec3 n; float ao; float tr; float coat; };
 // two headlamps with a dipped cut-off, plus what brake lamps throw on the ground
 vec3 lamps(vec3 p,vec3 n,vec3 v,Mat s){ vec3 o=vec3(0.); if(lp.w>0.) for(int i=0;i<2;i++){ vec3 q=lp.xyz+lr.xyz*lr.w*(i==0?-1.:1.); vec3 l=p-q; float d=length(l); l/=d; float x=dot(l,lr.xyz), z=dot(l,ld.xyz); if(z<.2) continue; vec3 up=cross(lr.xyz,ld.xyz); float y=dot(l,up)/z; x/=z; float b=exp(-x*x*3.2)*smoothstep(.075,-.02,y-.03*x)*exp(-max(-y,0.)*3.6)+.05*exp(-x*x*1.2-y*y*6.); b+=1.7*exp(-x*x*24.-(y+.035)*(y+.035)*420.); float at=lp.w*b/(1.+d*d*.012)*smoothstep(.2,1.4,d); float nl=max(dot(n,-l),0.); vec3 h=normalize(v-l); o+=vec3(1.,.93,.80)*at*(nl*s.a*(1.-s.m)+max(dot(n,h),0.)*ggx(max(dot(n,h),0.),max(s.r*s.r,.02))*.05*nl); }
-  if(ld.w>0.){ vec3 q=lp.xyz-ld.xyz*carr.z*1.98; vec3 l=q-p; float d=dot(l,l); l/=sqrt(d); o+=vec3(1.,.05,.02)*ld.w*max(dot(n,l),0.)*max(dot(-l,-ld.xyz)*.5+.5,0.)*.9/(1.+d*1.6)*s.a; } return o; }
-vec3 lit(vec3 p,vec3 v,Mat s,float sh){ float nv=max(dot(s.n,v),1e-3); vec3 l=sun.xyz; float nl=dot(s.n,l); vec3 h=normalize(l+v); float nh=max(dot(s.n,h),0.),vh=max(dot(v,h),0.); vec3 f0=mix(vec3(.04),s.a,s.m); vec3 F=f0+(1.-f0)*pow(1.-vh,5.); float a=max(s.r*s.r,.003); vec3 dif=s.a*(1.-s.m); vec3 d=max(nl,0.)*(dif/PI*(1.-F)+F*min(ggx(nh,a)*smithv(max(nl,0.),nv,a),60.));
+  if(ld.w>0.){ vec3 q=lp.xyz-ld.xyz*carr.z*1.98; vec3 l=q-p; float d=dot(l,l); l/=sqrt(d); o+=vec3(1.,.05,.02)*ld.w*max(dot(n,l),0.)*max(dot(-l,-ld.xyz)*.5+.5,0.)*.42*smoothstep(.02,.9,d)/(1.+d*1.6)*s.a; } return o; }
+#ifdef FRAG
+float nvar(vec3 n){ vec3 a=dFdx(n),b=dFdy(n); return min(.6*(dot(a,a)+dot(b,b)),.12); }
+#else
+float nvar(vec3 n){ return 0.; }
+#endif
+vec3 lit(vec3 p,vec3 v,Mat s,float sh){ float nv=max(dot(s.n,v),1e-3); vec3 l=sun.xyz; float nl=dot(s.n,l); vec3 h=normalize(l+v); float nh=max(dot(s.n,h),0.),vh=max(dot(v,h),0.); vec3 f0=mix(vec3(.04),s.a,s.m); vec3 F=f0+(1.-f0)*pow(1.-vh,5.); float va=nvar(s.n); float a=sqrt(max(s.r*s.r*s.r*s.r,1e-5)+va); vec3 dif=s.a*(1.-s.m); vec3 d=max(nl,0.)*(dif/PI*(1.-F)+F*min(ggx(nh,a)*smithv(max(nl,0.),nv,a),60.));
   if(s.tr>0.) d+=s.tr*dif/PI*(sat(-nl*.7+.3)*.9+1.6*pow(max(dot(-v,l),0.),5.)); vec3 c=d*sunc.rgb*PI*sh; vec3 ir=textureLod(tI,s.n,0.).rgb; if(s.tr>0.) ir=mix(ir,textureLod(tI,-s.n,0.).rgb,.35); c+=dif*ir*s.ao+dif*amb.rgb*s.ao; vec3 r=reflect(-v,s.n); float so=sat(pow(nv+s.ao,exp2(-16.*s.r-1.))-1.+s.ao); c+=envl(r,s.r)*envbrdf(f0,s.r,nv)*so;
-  if(s.coat>0.){ float fc=.04+.96*pow(1.-nv,5.); c=c*(1.-fc*s.coat)+s.coat*(envl(r,.02)*fc*so+max(nl,0.)*sunc.rgb*PI*sh*min(ggx(nh,.004)*smithv(max(nl,0.),nv,.004),900.)*(.04+.96*pow(1.-vh,5.))); } return c+lamps(p,s.n,v,s)*PI; }
+  if(s.coat>0.){ float fc=.04+.96*pow(1.-nv,5.); c=c*(1.-fc*s.coat)+s.coat*(envl(r,.02)*fc*so+max(nl,0.)*sunc.rgb*PI*sh*min(ggx(nh,sqrt(1.6e-5+va))*smithv(max(nl,0.),nv,sqrt(1.6e-5+va)),900.)*(.04+.96*pow(1.-vh,5.))); } return c+lamps(p,s.n,v,s)*PI; }
 #ifdef FRAG
 vec3 bump(vec3 n,vec3 p,float h){ vec3 a=dFdx(p),b=dFdy(p); vec3 x=cross(b,n),y=cross(n,a); float d=dot(a,x); vec3 g=sign(d)*(dFdx(h)*x+dFdy(h)*y); return normalize(max(abs(d),1e-9)*n-g); }
 #endif
