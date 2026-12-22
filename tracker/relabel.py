@@ -7,8 +7,9 @@ training labels came from the same teacher, so they taught the model to ignore r
 Four opinions on every frame decide together: the teacher at 960 px (the old labels), the teacher
 again at 1280 px, the Fast model and the Accurate model. A player needs one sure teacher or two
 opinions that agree. Whatever sits at the same spot of the screen through a match is a button or
-the player's own character, and is dropped. A frame with a box they can't settle is left out. label_review.json holds about 500
-boxes settled by eye (yes, no, skip), which win over the vote.
+the player's own character, and is dropped. A frame with a box they can't settle is left out. label_review.json holds about 4,300
+boxes settled by eye (yes, no, skip), which win over the vote: the old labels and the models
+trained on them agree on the same mistakes, so the vote alone lets those through.
 
     python relabel.py --teacher T.jsonl --fast F.jsonl --accurate A.jsonl   -> labels_clean/*.txt
 

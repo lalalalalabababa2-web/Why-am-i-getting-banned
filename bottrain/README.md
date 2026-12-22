@@ -6,7 +6,7 @@ APK and the app has no internet permission.
 
 | | |
 |---|---|
-| Models | Two, picked on the main screen, both from `../tracker` in full 32-bit precision (not compressed), each as `<name>_gpu.tflite` (576×256) for the GPU and `<name>.onnx` (512×224) for the CPU and AI chip, in `app/src/main/assets/`. **Fast**: `bot_head`, YOLO11n, v3 (`../tracker/weights/bot_head_v3.pt`). **Accurate**: `bot_head_s`, YOLO11s, about 3× the work per frame. On the 1,260-frame check set at 480 px, Fast v3 scores mAP50 0.455 (precision 0.546, found 50%) and Accurate 0.478 (precision 0.495, found 52%): Accurate finds a few more enemies, Fast draws fewer boxes on things that aren't enemies |
+| Models | Two, picked on the main screen, both from `../tracker` in full 32-bit precision (not compressed), each as `<name>_gpu.tflite` (576×256) for the GPU and `<name>.onnx` (512×224) for the CPU and AI chip, in `app/src/main/assets/`. **Fast**: `bot_head`, YOLO11n, v4 (`../tracker/weights/bot_head_v4.pt`). **Accurate**: `bot_head_s`, YOLO11s, about 3× the work per frame. On the corrected check set at 480 px, Fast v4 scores mAP50 0.76 (348 of 401 bodies found, 27 wrong boxes) and Accurate 0.68 (323 found, 79 wrong). Accurate was trained on the older, less clean labels, so Fast is now the better pick |
 | Inference | GPU: LiteRT 1.4.2 GPU delegate, full precision (the default). CPU: ONNX Runtime 1.32.0, 4 threads. AI chip: NNAPI through ONNX Runtime |
 | Platform | Android 11+ (API 30), arm64-v8a |
 | Language | Kotlin, no AndroidX |
