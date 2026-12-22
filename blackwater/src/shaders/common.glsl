@@ -27,7 +27,7 @@ vec3 envbrdf(vec3 f0,float r,float nv){ vec4 c=r*vec4(-1.,-.0275,-.572,.022)+vec
 struct Mat{ vec3 a; float r; float m; vec3 n; float ao; float tr; float coat; };
 // two headlamps with a dipped cut-off, plus what brake lamps throw on the ground
 vec3 lamps(vec3 p,vec3 n,vec3 v,Mat s){ vec3 o=vec3(0.); if(lp.w>0.) for(int i=0;i<2;i++){ vec3 q=lp.xyz+lr.xyz*lr.w*(i==0?-1.:1.); vec3 l=p-q; float d=length(l); l/=d; float x=dot(l,lr.xyz), z=dot(l,ld.xyz); if(z<.2) continue; vec3 up=cross(lr.xyz,ld.xyz); float y=dot(l,up)/z; x/=z; float b=exp(-x*x*3.2)*smoothstep(.075,-.02,y-.03*x)*exp(-max(-y,0.)*3.6)+.05*exp(-x*x*1.2-y*y*6.); b+=1.7*exp(-x*x*24.-(y+.035)*(y+.035)*420.); float at=lp.w*b/(1.+d*d*.012)*smoothstep(.2,1.4,d); float nl=max(dot(n,-l),0.); vec3 h=normalize(v-l); o+=vec3(1.,.93,.80)*at*(nl*s.a*(1.-s.m)+max(dot(n,h),0.)*ggx(max(dot(n,h),0.),max(s.r*s.r,.02))*.05*nl); }
-  if(ld.w>0.){ vec3 q=lp.xyz-ld.xyz*carr.z*1.98; vec3 l=q-p; float d=dot(l,l); l/=sqrt(d); o+=vec3(1.,.05,.02)*ld.w*max(dot(n,l),0.)*max(dot(-l,-ld.xyz)*.5+.5,0.)*.42*smoothstep(.02,.9,d)/(1.+d*1.6)*s.a; } return o; }
+  if(ld.w>0.){ vec3 q=lp.xyz-ld.xyz*carr.z*1.98; vec3 l=q-p; float d=dot(l,l); l/=sqrt(d); o+=vec3(1.,.05,.02)*ld.w*max(dot(n,l),0.)*max(dot(-l,-ld.xyz)*.5+.5,0.)*.17*smoothstep(.02,.9,d)/(1.+d*1.6)*s.a; } return o; }
 #ifdef FRAG
 float nvar(vec3 n){ vec3 a=dFdx(n),b=dFdy(n); return min(.6*(dot(a,a)+dot(b,b)),.12); }
 #else

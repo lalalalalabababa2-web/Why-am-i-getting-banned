@@ -27,7 +27,7 @@ fn look(d: Vec3, up: Vec3) -> Mat3 { let b = -d.normalize(); let r = up.cross(b)
     /// a finger turns the view: x and y in radians, z zooms. In the other cameras it looks around from there and comes back by itself.
     pub fn drag(&mut self, x: f32, y: f32, z: f32) { if self.ph != Ph::Menu && self.camk != 4 { let k = &mut self.lk; k[0] += x; k[1] += y; k[2] = (k[2] * z).clamp(0.5, 2.6); match self.camk { 2 => { k[0] = k[0].clamp(-2.5, 2.5); k[1] = k[1].clamp(-0.7, 0.7); k[2] = k[2].min(1.15); } 1 => { k[1] = k[1].clamp(-0.5, 0.7); k[2] = k[2].min(1.15); } 3 => { k[0] = k[0].clamp(-1.2, 1.2); k[1] = k[1].clamp(-0.6, 0.6); } _ => k[1] = k[1].clamp(-0.30, 1.15) } if k[0] > 3.1416 { k[0] -= 6.2832; } if k[0] < -3.1416 { k[0] += 6.2832; } self.lkt = 0.0; return; } self.orb[0] += x; self.orb[1] = (self.orb[1] + y).clamp(-0.05, 1.2); self.orb[2] = (self.orb[2] * z).clamp(3.4, 22.0); }
     /// a finger is resting on the view
-    pub fn hold(&mut self, on: bool) { self.held = on; self.lkt = 0.0; }
+    pub fn hold(&mut self, on: bool) { self.held = on; if on || self.lkt < 50.0 { self.lkt = 0.0; } }
     pub fn recentre(&mut self) { self.lkt = 60.0; self.lk[2] = 1.0; }
     pub fn slowmo(&mut self, k: f32) { self.slow = k; }
     pub fn driver(&mut self, on: bool) { self.bot = on; }

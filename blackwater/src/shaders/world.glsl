@@ -67,12 +67,12 @@ void main(){ float wood=step(.5,vL.g); vec4 t=texture(tT,vec3(vU,mix(uK.x,uK.y,w
 #ifdef BAKE
   o=vec4(sqrt(a),1.); o1=vec4(n*.5+.5,vL.r*mix(.5,1.,1.-wood)); if(al<.5) discard; return;
 #else
-  vec3 W=vP+cam.xyz; int env=int(misc.x+.5); if(wood<.5){ if(env==3){ float q=vL.b+.35*(texture(tN,vO.xz/9.+vL.b).b-.5); vec3 au=q<.35?vec3(1.9,1.05,.20):q<.62?vec3(2.1,.62,.14):q<.80?vec3(1.7,.34,.10):vec3(1.1,1.0,.45); a=dot(a,vec3(.45,.5,.2))*au; } else { float g=dot(a,vec3(.35,.55,.1)); a=mix(a,g*(env==2?vec3(.62,1.02,.62):vec3(.66,1.12,.36)),env==1?0.:.72); a*=mix(vec3(.80,.92,.76),vec3(1.12,1.04,.86),vL.b); } a*=uM.y; } else { float h=dot(t.rgb,vec3(.33)); n=bump(n,vP,h*uM.z*smoothstep(30.,4.,length(vP))); a*=mix(.8,1.1,vL.b); }
+  vec3 W=vP+cam.xyz; int env=int(misc.x+.5); if(wood<.5){ if(env==3){ float q=vL.b+.35*(texture(tN,vO.xz/9.+vL.b).b-.5); vec3 au=q<.35?vec3(1.9,1.05,.20):q<.62?vec3(2.1,.62,.14):q<.80?vec3(1.7,.34,.10):vec3(1.1,1.0,.45); a=dot(a,vec3(.45,.5,.2))*au; } else { float g=dot(a,vec3(.35,.55,.1)); a=mix(a,g*(env==2?vec3(.62,1.02,.62):vec3(.66,1.12,.36)),env==1?0.:.72); a*=mix(vec3(.80,.92,.76),vec3(1.12,1.04,.86),vL.b); } a*=uM.y; } else { float h=dot(t.rgb,vec3(.33)); vec2 ux=dFdx(vU),uy=dFdy(vU); float ly=mix(uK.x,uK.y,wood); float hx=dot(texture(tT,vec3(vU+ux,ly)).rgb,vec3(.33))-h,hy=dot(texture(tT,vec3(vU+uy,ly)).rgb,vec3(.33))-h; vec3 px=dFdx(vP),py=dFdy(vP),r1=cross(py,n),r2=cross(n,px); float dt=dot(px,r1); n=normalize(abs(dt)*n-sign(dt)*uM.z*smoothstep(30.,4.,length(vP))*(hx*r1+hy*r2)); a*=mix(.8,1.1,vL.b); }
   Mat m; m.a=a; m.r=wood>.5?.85:.52; m.m=0.; m.n=n; m.ao=mix(.25,1.,vL.r); m.tr=wood>.5?0.:.75; m.coat=0.; float w=wet.x; m.a*=mix(1.,wood>.5?.55:.85,w); m.r=mix(m.r,wood>.5?.42:.26,w*.8);
   if(uK.z<.5&&(env==0||env==3)){ float mo=smoothstep(.45,.75,n.y*.7+texture(tN,W.xz/2.3).b*.6); m.a=mix(m.a,vec3(.045,.065,.018)*(.6+t.g),mo*.75); }
   float sn=max(snowk(n,W),env==2?smoothstep(wood>.5?.35:.10,.75,n.y+.5*(texture(tN,(vO.xz+vO.y)/2.1).b-.5)):0.); m.a=mix(m.a,vec3(.78,.82,.88),sn*(wood>.5?.95:.85)); m.r=mix(m.r,.8,sn); m.tr*=1.-sn*.7;
   if(uK.z<.5) m.ao*=smoothstep(-.1,.5,vO.y)*.5+.5;
-  float sh=shade(vP,wood>.5?n:vec3(0.)); o=vec4(fogit(lit(vP,normalize(-vP),m,sh),vP),al); 
+  float sh=shade(vP,wood>.5?normalize(vN):vec3(0.)); o=vec4(fogit(lit(vP,normalize(-vP),m,sh),vP),al); 
 #endif
 #else
   o=vec4(1.);

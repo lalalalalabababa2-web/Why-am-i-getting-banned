@@ -19,6 +19,8 @@ cargo test --release -- --nocapture         # physics on the desktop: walls, tre
 
 - `ground.rs`: one height field for everything. Four nested grids follow the car (0.18 m cells up close). The renderer draws the same triangles the tyres and the body collide with, so nothing floats or sinks. Ruts, skid marks and puddle beds are written into it.
 - `sim.rs`: the car is a net of masses and beams stepped 2,000 times a second. Suspension arms, springs, steering rods, hinges and latches are beams too. Beams bend for good, then break. The collision hull is shrink-wrapped onto the visible body and moves with every dent.
+- Heat: brakes, tyres, coolant and exhaust have temperatures. Hot brakes fade, a split radiator boils over, unburnt fuel goes off in a hot tailpipe, a badly crushed engine bay can catch fire.
+- `tools/rig.py` gives the car models their moving parts: steering wheel, wipers, instrument panel, mirrors, exhaust tips. It has already been run on the files in `web/assets`.
 - `rods.rs`: trees and posts are bending rods. Thin ones whip, break and come down on the car, thick ones stop it.
 - `water.rs`: puddles are a shallow-water simulation that rain fills and wheels push around.
 - `fx.rs`: glass, paint, stones, mud, leaves, snow and sparks bounce, slide and settle on the bodywork.

@@ -34,7 +34,8 @@ uniform sampler2D tC; uniform vec4 uK; in vec2 vU; layout(location=0) out vec4 o
 //@up.f
 uniform sampler2D tC; uniform vec4 uK; in vec2 vU; layout(location=0) out vec4 o; void main(){ vec3 c=vec3(0.); for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) c+=textureLod(tC,vU+vec2(x,y)*uK.xy,0.).rgb*float((2-abs(x))*(2-abs(y))); o=vec4(c/16.,uK.z); }
 //@expo.f
-uniform sampler2D tC,tO; uniform vec4 uK; in vec2 vU; layout(location=0) out vec4 o; void main(){ float s=0.,w=0.; for(int y=0;y<6;y++) for(int x=0;x<8;x++){ vec2 u=(vec2(x,y)+.5)/vec2(8.,6.); float l=dot(textureLod(tC,u,0.).rgb,vec3(.2126,.7152,.0722)); float k=exp(-dot(u-vec2(.5,.45),u-vec2(.5,.45))*4.); s+=log2(max(l,1e-4))*k; w+=k; } float L=s/w; float p=texelFetch(tO,ivec2(0),0).r; float e=uK.x>.99?L:mix(p,L,uK.x*(L>p?1.6:.8)); if(!(e>-20.&&e<20.)) e=L; o=vec4(e,0.,0.,1.); }
+uniform sampler2D tC,tO; uniform vec4 uK; in vec2 vU; layout(location=0) out vec4 o; void main(){ float s=0.,w=0.; for(int y=0;y<6;y++) for(int x=0;x<8;x++){ vec2 u=(vec2(x,y)+.5)/vec2(8.,6.); float l=dot(textureLod(tC,u,0.).rgb,vec3(.2126,.7152,.0722)); float k=exp(-dot(u-vec2(.5,.45),u-vec2(.5,.45))*4.); if(uK.y>.5) k=max(k*.04,exp(-dot((u-vec2(.55,.60))*vec2(1.,2.),(u-vec2(.55,.60))*vec2(1.,2.))*16.)); // from the seat: look at the road, not at the dark cabin
+ s+=log2(max(l,1e-4))*k; w+=k; } float L=s/w; float p=texelFetch(tO,ivec2(0),0).r; float e=uK.x>.99?L:mix(p,L,uK.x*(L>p?1.6:.8)); if(!(e>-20.&&e<20.)) e=L; o=vec4(e,0.,0.,1.); }
 //@final.f
 uniform sampler2D tC,tD,tG,tB,tX; uniform vec4 uK,uQ; in vec2 vU; layout(location=0) out vec4 o;
 vec3 pos(vec2 u,float z){ vec4 q=IVP*vec4(u*2.-1.,z*2.-1.,1.); return q.xyz/q.w; }
