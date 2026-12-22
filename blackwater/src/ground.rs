@@ -11,14 +11,15 @@ const RG: usize = 240; const RC: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
-pub enum Surf { Tar, Gravel, Dirt, Grass, Sand, Snow, Ice, Rock, Concrete }
+pub enum Surf { Tar, Gravel, Dirt, Grass, Sand, Snow, Ice, Rock, Concrete, Pack }
 /// grip dry, grip wet, slip at peak, falloff, rolling drag, how far a tyre digs in (m), how loose it is
 pub struct SurfP { pub dry: f32, pub wet: f32, pub peak: f32, pub fall: f32, pub roll: f32, pub soft: f32, pub loose: f32 }
 impl Surf { pub fn p(self) -> SurfP { let (dry, wet, peak, fall, roll, soft, loose) = match self {
     Surf::Tar => (1.08, 0.80, 0.105, 1.0, 0.012, 0.0, 0.0), Surf::Concrete => (1.02, 0.76, 0.105, 1.0, 0.012, 0.0, 0.0),
     Surf::Gravel => (0.74, 0.68, 0.17, 0.5, 0.030, 0.012, 0.9), Surf::Dirt => (0.80, 0.52, 0.16, 0.6, 0.038, 0.045, 0.7),
     Surf::Grass => (0.68, 0.46, 0.15, 0.7, 0.045, 0.030, 0.4), Surf::Sand => (0.60, 0.62, 0.24, 0.2, 0.095, 0.070, 1.0),
-    Surf::Snow => (0.58, 0.50, 0.20, 0.3, 0.045, 0.060, 0.8), Surf::Ice => (0.30, 0.18, 0.10, 0.8, 0.010, 0.0, 0.1), Surf::Rock => (0.90, 0.68, 0.11, 0.9, 0.018, 0.0, 0.1) };
+    // packed snow on the road carries a car; loose snow beside it swallows the wheels
+    Surf::Pack => (0.58, 0.52, 0.17, 0.4, 0.022, 0.014, 0.6), Surf::Snow => (0.56, 0.48, 0.20, 0.3, 0.045, 0.060, 0.8), Surf::Ice => (0.32, 0.22, 0.10, 0.8, 0.010, 0.0, 0.1), Surf::Rock => (0.90, 0.68, 0.11, 0.9, 0.018, 0.0, 0.1) };
     SurfP { dry, wet, peak, fall, roll, soft, loose } } }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -163,7 +164,7 @@ impl Ground {
     /// surface under a point, from the same weights that are painted
     pub fn surf(&self, x: f32, z: f32) -> Surf {
         let c = &self.clip[0]; let i = Clip::ix((x / c.cell).round() as i32, (z / c.cell).round() as i32); let w = c.c[i]; let n = c.a[i]; let ny = (1.0 - n[2] * n[2] - n[3] * n[3]).max(0.0).sqrt();
-        if w[1] > 127 { return match self.env { Env::Forest => Surf::Tar, Env::Arena => Surf::Tar, Env::Desert | Env::Autumn => Surf::Gravel, Env::Alpine => if w[0] > 238 { Surf::Ice } else { Surf::Snow } }; }
+        if w[1] > 127 { return match self.env { Env::Forest => Surf::Tar, Env::Arena => Surf::Tar, Env::Desert | Env::Autumn => Surf::Gravel, Env::Alpine => if w[0] > 238 && ny > 0.9990 { Surf::Ice } else { Surf::Pack } }; }
         if w[2] > 127 { return if self.env == Env::Alpine { Surf::Snow } else { Surf::Gravel }; }
         match self.env { Env::Desert => if ny < 0.80 { Surf::Rock } else if w[0] > 127 { Surf::Dirt } else { Surf::Sand }, Env::Alpine => if ny < 0.74 { Surf::Rock } else { Surf::Snow }, Env::Arena => if x.abs() < 75.0 && z.abs() < 75.0 { Surf::Concrete } else { Surf::Grass }, _ => if ny < 0.74 { Surf::Rock } else if w[0] > 127 { Surf::Dirt } else { Surf::Grass } }
     }

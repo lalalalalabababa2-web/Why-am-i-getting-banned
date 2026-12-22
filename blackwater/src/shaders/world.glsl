@@ -21,7 +21,8 @@ void main(){ vec3 W=vP+cam.xyz; vec3 n0=normalize(vN); vec3 v=normalize(-vP); fl
     else { al*=mix(1.,.86,tr*(env==2?.35:.5)); float cr=smoothstep(.55,.15,ad)*(env==3?1.:0.); al=mix(al,al*vec3(.55,.72,.35),cr*.6*smoothstep(.4,.6,mid)); } }
   if(vB.z<0.) { al*=1.-.72*sat(-vB.z)*(.6+.4*ht); rg=mix(rg,.55,sat(-vB.z)*.6); }
   if(rut>0.&&env!=2) al*=1.-.35*sat(rut);
-  if(env==2){ al=mix(al,vec3(.70,.74,.80),.25*(1.-rock)); al*=1.-.10*sat(rut); }
+  float ice=0.;
+  if(env==2){ al=mix(al,vec3(.70,.74,.80),.25*(1.-rock)); al*=1.-.10*sat(rut);  ice=smoothstep(.88,.95,vK.r+(fine-.5)*.06)*smoothstep(.9984,.9992,n0.y)*road; al=mix(al,vec3(.20,.29,.36)*(.7+.6*mid),ice*.75); rg=mix(rg,.07,ice); }
   float ao=1.; float porous=mix(.52,.80,float(env==2)); float wt=wet.x*mix(1.,.55,float(env==2)); float sn=env==2?0.:snowk(n0,W)*(1.-road*.35*smoothstep(.2,.9,exp(-pow((ad-.92)/.35,2.)))); 
   float film=0.; if(wt>.02){ float low=1.-ht; float bowl=texture(tN,W.xz/7.7+.13).b; film=smoothstep(1.05,1.40,low*.42+bowl*.75+wt*.62-.25*ad/hw*road+.10*road)*smoothstep(.93,.985,n0.y)*(1.-rock); film*=road>.5||env!=2?1.:.0; film*=env==0||env==3?mix(.22,1.,road):1.; al*=mix(1.,porous,wt); rg=mix(rg,rg*.52+.06,wt*.85); al*=mix(1.,.72,film); rg=mix(rg,.045,film); n=normalize(mix(n,n0,film*.93)); if(wet.y>.01&&dist<34.){ vec2 k=ripple(W.xz,wet.y)*smoothstep(34.,14.,dist); n=normalize(n+vec3(k.x,0.,k.y)*(.05+.30*film)); } }
   if(sn>0.){ float s=smoothstep(.25,.6,sn+(ht-.5)*.35+(fine-.5)*.3); al=mix(al,vec3(.80,.84,.90)*(1.-.3*sat(rut)),s); rg=mix(rg,.75,s); n=normalize(mix(n,n0,s*.6)); }
