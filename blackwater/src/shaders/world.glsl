@@ -100,8 +100,8 @@ void main(){ float k=smoothstep(.25,.75,vU.w); vec4 a=mix(texture(tI1,vec3(vU.xz
 #endif
 }
 //@grass.v
-precision highp sampler2DArray; uniform sampler2DArray tA,tB,tK; uniform vec4 uC; uniform vec4 uH,uW; out vec3 vP,vN; out vec4 vA;
-void main(){ int id=gl_InstanceID; int n=int(uC.z); vec2 g=floor((cam.xz+uW.xy*uW.z*.6)/uC.x)+vec2(id%n,id/n)-floor(uC.z*.5); vec2 e0=(g+.5)*uC.x-cam.xz; if(dot(e0,uW.xy)<-1.2||dot(e0,e0)>uW.z*uW.z*1.05){ gl_Position=vec4(2.,2.,2.,1.); vA=vec4(0.); vP=vN=vec3(0.); return; } vec3 r=h32(g+uC.w*17.); vec2 w=(g+r.xy)*uC.x; int l=int(uC.y); for(int q=0;q<3;q++){ vec2 e=w/cl[l].z-cl[l].xy; if(l<3&&(min(e.x,e.y)<3.||max(e.x,e.y)>250.)) l++; } float cs=cl[l].z; vec2 q=w/cs; ivec2 i=ivec2(floor(q)); vec2 f=q-vec2(i);
+precision highp sampler2DArray; uniform sampler2DArray tA,tB,tK; uniform vec4 uC; uniform vec4 uH,uW; uniform ivec4 uB; out vec3 vP,vN; out vec4 vA;
+void main(){ int id=gl_InstanceID; int n=int(uC.z); vec2 g=floor((cam.xz+uW.xy*uW.z*.6)/uC.x)+vec2(uB.x+id%uB.z,uB.y+id/uB.z)-floor(uC.z*.5); vec2 e0=(g+.5)*uC.x-cam.xz; if(dot(e0,uW.xy)<-1.2||dot(e0,e0)>uW.z*uW.z*1.05){ gl_Position=vec4(2.,2.,2.,1.); vA=vec4(0.); vP=vN=vec3(0.); return; } vec3 r=h32(g+uC.w*17.); vec2 w=(g+r.xy)*uC.x; int l=int(uC.y); for(int q=0;q<3;q++){ vec2 e=w/cl[l].z-cl[l].xy; if(l<3&&(min(e.x,e.y)<3.||max(e.x,e.y)>250.)) l++; } float cs=cl[l].z; vec2 q=w/cs; ivec2 i=ivec2(floor(q)); vec2 f=q-vec2(i);
   #define A(x,y) texelFetch(tA,ivec3((i+ivec2(x,y))&255,l),0)
   vec4 b=texelFetch(tB,ivec3(ivec2(round(q))&255,l),0), k=texelFetch(tK,ivec3(ivec2(round(q))&255,l),0); vec4 a00=A(0,0); float h=f.x+f.y<1.?a00.x+(A(1,0).x-a00.x)*f.x+(A(0,1).x-a00.x)*f.y:A(1,1).x+(A(0,1).x-A(1,1).x)*(1.-f.x)+(A(1,0).x-A(1,1).x)*(1.-f.y);
   vec3 c=vec3(w.x,h,w.y)-cam.xyz; float ds=length(c.xz); float R=uW.z; float patchy=textureLod(tN,w/31.,0.).b*.65+textureLod(tN,w/7.,0.).b*.35; float den=uH.w; int env=int(misc.x+.5); float ok=step(k.g,.35+r.z*.2)*step(k.b,.55+.5*r.x)*step(1.-den,r.z*.6+patchy*.7)*step(.72,sqrt(1.-a00.z*a00.z-a00.w*a00.w))*step(b.w,h-.01); if(env==4&&max(abs(w.x),abs(w.y))<76.) ok=0.;

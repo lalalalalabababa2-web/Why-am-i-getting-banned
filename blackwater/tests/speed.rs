@@ -1,0 +1,6 @@
+use blackwater::{ground::*, mesh::*, sim::*, things::*}; use glam::*;
+fn shapes(n: usize) -> Vec<Shape> { (0..n).map(|_| Shape { h: 14.0, trunk: vec![[0.0, 0.17], [0.3, 0.13], [1.0, 0.02]], crown: vec![[0.0, 0.0], [0.15, 0.4], [0.35, 2.2], [1.0, 0.2]], star: vec![0.8; SU * SV], cy: 0.5, rmax: 0.8 }).collect() }
+/// what one second of driving costs
+#[test] fn speed() { for k in 0..4 { let b = std::fs::read(format!("web/assets/car_{}.bin", SPECS[k].name)).unwrap(); let m = CarMesh::read(&b); let mut c = Car::new(&m, SPECS[k]); let mut g = Ground::new(Env::Forest, 11); let mut t = Things::new(&g, shapes(8), 11); let (p, h) = g.at(8.0, 0.0); g.recenter(p.x, p.z); c.place(&g, p, h); let mut el = 0.0; let mut x = 0.0; let mut rc = 0.0;
+    while x < 20.0 { let q = c.wpos(c.pos); let t1 = std::time::Instant::now(); g.recenter(q.x, q.z); rc += t1.elapsed().as_secs_f64(); let i = bot(&c, &g, 0.75); let t0 = std::time::Instant::now(); c.update(1.0 / 60.0, i, &g, &mut t, &|_, _| 0.0); el += t0.elapsed().as_secs_f64(); x += 1.0 / 60.0; }
+    println!("{}: nodes {} beams {} hull {} | {:.2} ms per 60th of a second, ground {:.2} ms, went {:.0} m, dmg {:.4}", SPECS[k].name, c.p.len(), c.beams.len(), c.hull.len(), el / 1200.0 * 1e3, rc / 1200.0 * 1e3, g.project(c.wpos(c.pos).x, c.wpos(c.pos).z).map_or(0.0, |r| r.s), c.damage); } }

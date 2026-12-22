@@ -3,6 +3,15 @@ use glam::{vec3a, Vec3A};
 pub struct Part { pub name: String, pub pos: Vec<[f32; 3]>, pub nk: Vec<[i8; 4]>, pub uv: Vec<[f32; 2]>, pub ao: Vec<[u8; 4]>, pub col: Vec<[u8; 4]>, pub idx: Vec<u32> }
 pub struct CarMesh { pub parts: Vec<Part>, pub wheels: [[f32; 3]; 4], pub r: f32, pub layers: usize }
 fn nums(s: &str) -> Vec<f32> { s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e')).filter_map(|t| t.parse().ok()).collect() }
+/// what moves on each car, measured when the parts were built (tools/rig.py): exhaust tips and the part they hang on, steering wheel
+/// middle and axis, windscreen frame (origin y z, direction up the glass y z), its bulge, wiper pivots, height and reach, driver's eyes
+pub struct Rig { pub tip_on: &'static str, pub tips: &'static [[f32; 3]], pub sw: [f32; 3], pub sn: [f32; 3], pub wo: [f32; 4], pub wk: [f32; 4], pub wp: [f32; 4], pub eye: [f32; 3] }
+pub static RIGS: [Rig; 4] = [
+    Rig { tip_on: "bumper_R", tips: &[[-0.065, 0.33, 2.19], [0.055, 0.33, 2.19]], sw: [-0.349, 1.02, -0.45], sn: [0.0, 0.30, 0.954], wo: [1.0724, -0.8079, 0.6156, 0.7881], wk: [0.007, -0.1382, 0.0456, -0.0729], wp: [-0.52, 0.02, 0.035, 0.50], eye: [-0.35, 1.30, 0.06] },
+    Rig { tip_on: "body", tips: &[[-0.405, 0.265, 2.436]], sw: [-0.340, 0.838, -0.275], sn: [0.0, 0.47, 0.883], wo: [0.9699, -0.7835, 0.5539, 0.8326], wk: [0.0097, -0.1503, -0.0063, -0.0020], wp: [-0.52, 0.06, 0.035, 0.44], eye: [-0.35, 1.12, 0.06] },
+    Rig { tip_on: "body", tips: &[[-0.52, 0.235, 2.30]], sw: [-0.338, 0.800, -0.422], sn: [0.0, 0.42, 0.907], wo: [0.9111, -0.7699, 0.4900, 0.8717], wk: [0.0074, -0.2114, 0.0503, -0.0767], wp: [-0.50, 0.06, 0.035, 0.46], eye: [-0.33, 1.08, 0.02] },
+    Rig { tip_on: "body", tips: &[[-0.52, 0.235, 2.20], [0.52, 0.235, 2.20]], sw: [-0.339, 0.915, -0.595], sn: [0.0, 0.34, 0.940], wo: [0.9738, -1.1198, 0.4056, 0.9140], wk: [-0.0008, -0.1392, 0.1134, -0.1315], wp: [-0.52, 0.04, 0.035, 0.54], eye: [-0.35, 1.16, -0.10] }];
+pub fn rig(name: &str) -> &'static Rig { &RIGS[["hatch", "sedan", "pickup", "coupe"].iter().position(|n| *n == name).unwrap_or(0)] }
 impl CarMesh {
     pub fn read(b: &[u8]) -> Self {
         let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize; let h = std::str::from_utf8(&b[4..4 + n]).unwrap(); let mut o = 4 + n;

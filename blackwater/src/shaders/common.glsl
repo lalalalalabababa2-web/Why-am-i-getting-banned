@@ -1,5 +1,5 @@
 precision highp float; precision highp int; precision highp sampler2D; precision highp sampler2DArray; precision highp samplerCube; precision highp sampler2DArrayShadow;
-layout(std140) uniform F{ mat4 VP; mat4 IVP; mat4 PVP; mat4 SM[3]; mat4 CI; vec4 cam,sun,sunc,fog,wet,wind,lp,ld,lr,res,cl[4],misc,carr,amb; };
+layout(std140) uniform F{ mat4 VP; mat4 IVP; mat4 PVP; mat4 SM[3]; mat4 CI; vec4 cam,sun,sunc,fog,wet,wind,lp,ld,lr,res,cl[4],misc,carr,amb,fl; };
 uniform samplerCube tE,tI; uniform sampler2DArrayShadow tS; uniform sampler2D tN,tP,tP2;
 #define PI 3.14159265
 #define sat(x) clamp(x,0.,1.)
@@ -33,9 +33,9 @@ float nvar(vec3 n){ vec3 a=dFdx(n),b=dFdy(n); return min(.6*(dot(a,a)+dot(b,b)),
 #else
 float nvar(vec3 n){ return 0.; }
 #endif
-vec3 lit(vec3 p,vec3 v,Mat s,float sh){ float nv=max(dot(s.n,v),1e-3); vec3 l=sun.xyz; float nl=dot(s.n,l); vec3 h=normalize(l+v); float nh=max(dot(s.n,h),0.),vh=max(dot(v,h),0.); vec3 f0=mix(vec3(.04),s.a,s.m); vec3 F=f0+(1.-f0)*pow(1.-vh,5.); float va=nvar(s.n); float a=sqrt(max(s.r*s.r*s.r*s.r,1e-5)+va); vec3 dif=s.a*(1.-s.m); vec3 d=max(nl,0.)*(dif/PI*(1.-F)+F*min(ggx(nh,a)*smithv(max(nl,0.),nv,a),60.));
-  if(s.tr>0.) d+=s.tr*dif/PI*(sat(-nl*.7+.3)*.9+1.6*pow(max(dot(-v,l),0.),5.)); vec3 c=d*sunc.rgb*PI*sh; vec3 ir=textureLod(tI,s.n,0.).rgb; if(s.tr>0.) ir=mix(ir,textureLod(tI,-s.n,0.).rgb,.35); c+=dif*ir*s.ao+dif*amb.rgb*s.ao; vec3 r=reflect(-v,s.n); float so=sat(pow(nv+s.ao,exp2(-16.*s.r-1.))-1.+s.ao); c+=envl(r,s.r)*envbrdf(f0,s.r,nv)*so;
-  if(s.coat>0.){ float fc=.04+.96*pow(1.-nv,5.); c=c*(1.-fc*s.coat)+s.coat*(envl(r,.02)*fc*so+max(nl,0.)*sunc.rgb*PI*sh*min(ggx(nh,sqrt(1.6e-5+va))*smithv(max(nl,0.),nv,sqrt(1.6e-5+va)),900.)*(.04+.96*pow(1.-vh,5.))); } return c+lamps(p,s.n,v,s)*PI; }
+vec3 lit(vec3 p,vec3 v,Mat s,float sh){ float nv=max(dot(s.n,v),1e-3); vec3 l=sun.xyz; float nl=dot(s.n,l); vec3 h=normalize(l+v); float nh=max(dot(s.n,h),0.),vh=max(dot(v,h),0.); vec3 f0=mix(vec3(.04),s.a,s.m); vec3 F=f0+(1.-f0)*pow(1.-vh,5.); float va=nvar(s.n); float a=sqrt(max(s.r*s.r*s.r*s.r,1e-5)+va); vec3 dif=s.a*(1.-s.m); float leafy=s.tr>0.?.22:1.; vec3 d=max(nl,0.)*(dif/PI*(1.-F)+F*leafy*min(ggx(nh,a)*smithv(max(nl,0.),nv,a),60.));
+  if(s.tr>0.) { float mx=max(dif.r,max(dif.g,dif.b))+1e-4; d+=s.tr*dif*mix(vec3(1.),dif/mx,.8)/PI*(sat(-nl*.7+.3)*.75+.55*pow(max(dot(-v,l),0.),5.)); } vec3 c=d*sunc.rgb*PI*sh; vec3 ir=textureLod(tI,s.n,0.).rgb; if(s.tr>0.) ir=mix(ir,textureLod(tI,-s.n,0.).rgb,.35); c+=dif*ir*s.ao+dif*amb.rgb*s.ao; vec3 r=reflect(-v,s.n); float so=sat(pow(nv+s.ao,exp2(-16.*s.r-1.))-1.+s.ao); c+=envl(r,s.r)*envbrdf(f0,s.r,nv)*so*(s.tr>0.?.35:1.);
+  if(s.coat>0.){ float fc=.04+.96*pow(1.-nv,5.); c=c*(1.-fc*s.coat)+s.coat*(envl(r,.02)*fc*so+max(nl,0.)*sunc.rgb*PI*sh*min(ggx(nh,sqrt(1.6e-5+va))*smithv(max(nl,0.),nv,sqrt(1.6e-5+va)),900.)*(.04+.96*pow(1.-vh,5.))); } if(fl.w>0.){ vec3 q=fl.xyz-p; float d=dot(q,q); q/=sqrt(d); float k=fl.w/(.12+d); c+=vec3(1.,.40,.10)*k*(dif*(max(dot(s.n,q),0.)*.85+.10)/PI+.05*min(ggx(max(dot(s.n,normalize(q+v)),0.),max(s.r*s.r,.03)),20.)*max(dot(s.n,q),0.)*(1.-s.tr)); } return c+lamps(p,s.n,v,s)*PI; }
 #ifdef FRAG
 vec3 bump(vec3 n,vec3 p,float h){ vec3 a=dFdx(p),b=dFdy(p); vec3 x=cross(b,n),y=cross(n,a); float d=dot(a,x); vec3 g=sign(d)*(dFdx(h)*x+dFdy(h)*y); return normalize(max(abs(d),1e-9)*n-g); }
 #endif

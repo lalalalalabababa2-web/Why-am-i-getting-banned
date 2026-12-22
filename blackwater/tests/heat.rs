@@ -1,0 +1,8 @@
+//! engine, brakes, tyres and exhaust have to run at believable temperatures, and pop only when there is a reason to
+use blackwater::{ground::*, mesh::*, sim::*, things::*};
+#[test] fn heat() { let js: Vec<_> = ["hatch", "sedan", "pickup", "coupe"].into_iter().enumerate().map(|(i, n)| std::thread::spawn(move || {
+    let m = CarMesh::read(&std::fs::read(format!("web/assets/car_{n}.bin")).unwrap()); let mut g = Ground::new(Env::Arena, 11); let mut th = Things { v: vec![], shapes: vec![], tile: Default::default() }; let mut c = Car::new(&m, SPECS[i]); g.recenter(0.0, 0.0); c.place(&g, glam::vec3(0.0, 0.0, 60.0), 0.0); let (mut bangs, mut held) = (0, 0); let mut out = String::new(); let mut peak = [0.0f32; 4];
+    for k in 0..(26 * 60) { let t = k as f32 / 60.0; let q = c.wpos(c.pos); g.recenter(q.x, q.z); let ph = t % 6.5; let gas = if ph < 4.0 { 1.0 } else { 0.0 }; let brake = if ph > 4.8 && ph < 6.3 && c.gear > 0 { 1.0 } else { 0.0 }; c.update(1.0 / 60.0, Input { steer: if t > 7.0 { 0.55 } else { 0.0 }, gas, brake, hand: 0.0, hold: false }, &g, &mut th, &|_, _| 0.0); for e in c.ev.drain(..) { if let Ev::Bang(_) = e { bangs += 1; if gas > 0.5 { held += 1; } } } peak[0] = peak[0].max(c.heat.disc[0]); peak[1] = peak[1].max(c.heat.tyre[0]); peak[2] = peak[2].max(c.heat.pipe); peak[3] = peak[3].max(c.heat.water); }
+    out += &format!("{n}: bangs {bangs} ({held} on power), peaks disc {:.0} tyre {:.0} pipe {:.0} water {:.0}, now {:.0} km/h dmg {:.3}", peak[0], peak[1], peak[2], peak[3], c.speed * 3.6, c.damage);
+
+    out })).collect(); for j in js { println!("{}", j.join().unwrap()); } }
