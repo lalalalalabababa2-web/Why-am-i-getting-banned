@@ -7,9 +7,13 @@ import android.app.Activity
  * none of it is new). Raise [VERSION] whenever [ITEMS] changes.
  */
 object WhatsNew {
-    const val VERSION = 29
+    const val VERSION = 30
 
     private val ITEMS = listOf(
+        "A home screen widget" to "Hold an empty spot on the home screen, Widgets, Nyx: Ask Nyx opens a new chat, the " +
+            "microphone a chat to talk in, and the picture button Pictures. It goes away while Nyx is hidden as a game.",
+        "Take a photo" to "In a chat, + then Camera takes a photo with the phone's camera and adds it to your message.",
+        "Shorter model cards" to "On the Models screen each model's description is three lines; tap it to read the rest.",
         "Share to Nyx" to "In any app, Share and pick Nyx: text, a link, photos, videos, sound or any file open in a " +
             "new chat, ready for your question. Nothing is sent until you send it.",
         "Ask Nyx about picked words" to "Pick some words in another app and choose Ask Nyx in the menu over them " +

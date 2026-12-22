@@ -102,6 +102,14 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
     private val pickSound = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importMedia("audio", listOf(uri))
     }
+    /** A photo taken now with the phone's camera app, saved where this app can read it. */
+    private var cameraFile: java.io.File? = null
+    private val takePhoto = registerForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val f = cameraFile
+        cameraFile = null
+        if (ok && f != null && f.length() > 0) importMedia("image", listOf(Uri.fromFile(f)))
+        else f?.delete()
+    }
     /** Any files: APK, ZIP, PDF, code, documents… (read here on the phone, see FileImport). */
     private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) importMedia("file", uris.take(6))
@@ -175,6 +183,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        savedInstanceState?.getString(STATE_CAMERA)?.let { cameraFile = java.io.File(it) }
         app = App.of(this)
         Palette.apply(this, app.settings)
         look = lookOf()
@@ -668,6 +677,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
             sheet.item("Photo", R.drawable.ic_image, "Up to four pictures") {
                 pickPictures.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }
+            sheet.item("Camera", R.drawable.ic_image, "Take a photo now") { openCamera() }
             sheet.item("Video", R.drawable.ic_video, "Sent as a few frames with their times") {
                 pickVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
             }
@@ -744,6 +754,27 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
                 }
             }
         }
+    }
+
+    private fun openCamera() {
+        val dir = java.io.File(cacheDir, "camera").apply { mkdirs() }
+        val dayAgo = System.currentTimeMillis() - 24L * 3600_000
+        dir.listFiles()?.filter { it.lastModified() < dayAgo }?.forEach { it.delete() }
+        val f = java.io.File(dir, "photo-${System.currentTimeMillis()}.jpg")
+        cameraFile = f
+        val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", f)
+        try {
+            takePhoto.launch(uri)
+        } catch (e: android.content.ActivityNotFoundException) {
+            cameraFile = null
+            toast("This phone has no camera app to take the photo.")
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // the camera app can outlive this screen: the photo is still found when it comes back
+        cameraFile?.let { outState.putString(STATE_CAMERA, it.absolutePath) }
     }
 
     private fun record() {
@@ -1549,6 +1580,7 @@ class MainActivity : AppCompatActivity(), ChatController.Listener, EngineControl
         const val ACTION_TALK = "app.offlineai.chat.action.TALK"
         const val ACTION_NEW_CHAT = "app.offlineai.chat.action.NEW_CHAT"
         const val ACTION_SHARED = "app.offlineai.chat.action.SHARED"
+        private const val STATE_CAMERA = "camera_file"
         const val EXTRA_SHARED_TEXT = "shared_text"
         const val EXTRA_SHARED_FILES = "shared_files"
         const val EXTRA_SHARED_KINDS = "shared_kinds"

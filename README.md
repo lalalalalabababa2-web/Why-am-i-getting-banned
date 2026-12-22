@@ -59,6 +59,9 @@ browser when Android asks. New builds install over old ones and keep models and 
   x4plus (a 67 MB helper downloaded once, 128 px tiles, under 0.5 GB of memory; 512 px took 9.7
   minutes on four ARM cores in CI, so the app shows its progress and time left), or used as the
   photo for the next one.
+- **Widget, camera, shorter model cards**: a home screen widget (Ask Nyx, Talk, Pictures), switched off while
+  hidden as a game; + then Camera in a chat takes a photo and attaches it; model descriptions on the Models screen
+  show three lines and open on a tap.
 - **Share to Nyx, Ask Nyx, cleaner settings**: share text, links, photos, videos, sound or any file from
   another app to Nyx, or pick words anywhere and choose Ask Nyx; they open in a new chat, ready for a question.
   Settings show each value on the right with a short line of help, and choices open in a sheet.

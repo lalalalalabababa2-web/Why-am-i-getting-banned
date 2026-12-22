@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- What the app can hand to another app when sharing: the pictures it made. -->
+<!-- What the app can hand to another app: the pictures it made, and where the camera app saves a photo taken for a chat. -->
 <paths>
     <files-path name="pictures" path="pictures/" />
+    <cache-path name="camera" path="camera/" />
 </paths>

@@ -146,6 +146,19 @@
             </intent-filter>
         </activity>
 
+        <!-- Home screen widget: Ask Nyx, Talk, Pictures. Switched off while hidden as a game. -->
+        <receiver
+            android:name=".ui.AskWidget"
+            android:exported="false"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_ask" />
+        </receiver>
+
         <activity
             android:name=".ui.ModelsActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden"

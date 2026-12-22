@@ -380,7 +380,19 @@ class ModelsActivity : AppCompatActivity(), EngineController.StateListener {
             view.addView(text(tag, 12f, if (catalog?.official == true) Palette.accent else Palette.text3).apply {
                 setPadding(0, dp(2), 0, 0)
             })
-            if (blurb != null) view.addView(text(blurb, 14f, Palette.text2).apply { setPadding(0, dp(8), 0, 0) })
+            if (blurb != null) {
+                // three lines, and the rest a tap away, so the list reads at a glance
+                view.addView(text(blurb, 14f, Palette.text2).apply {
+                    setPadding(0, dp(8), 0, 0)
+                    maxLines = 3
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setOnClickListener {
+                        val open = maxLines == 3
+                        maxLines = if (open) Int.MAX_VALUE else 3
+                        ellipsize = if (open) null else android.text.TextUtils.TruncateAt.END
+                    }
+                })
+            }
             if (abilities.isNotEmpty()) {
                 val chips = FlowLayout(this@ModelsActivity, 6)
                 for (a in abilities) {

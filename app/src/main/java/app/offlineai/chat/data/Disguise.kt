@@ -15,6 +15,8 @@ object Disguise {
     private const val GAME = "app.offlineai.chat.GameLauncher"
     /** Sharing to the app from others (and Ask Nyx over picked words): it would give the app away. */
     private const val SHARE = "app.offlineai.chat.ui.ShareActivity"
+    /** The home screen widget: it would give the app away too. */
+    private const val WIDGET = "app.offlineai.chat.ui.AskWidget"
 
     private fun hash(code: String): String {
         val d = MessageDigest.getInstance("SHA-256").digest(("nyx:" + code.trim().lowercase()).toByteArray())
@@ -59,6 +61,7 @@ object Disguise {
             set(GAME, false)
         }
         set(SHARE, !hidden)
+        set(WIDGET, !hidden)
     }
 
     /** Raised when the game's icon or name changes, so the launcher is made to show the new ones. */

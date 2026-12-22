@@ -4,6 +4,10 @@
     <!-- the name the app goes by while it is hidden as a game -->
     <string name="game_name">Ping Pong Pro</string>
     <string name="ask_app">Ask Nyx</string>
+    <string name="widget_ask">Ask Nyx</string>
+    <string name="widget_talk">Talk</string>
+    <string name="widget_picture">Make a picture</string>
+    <string name="widget_description">Start a chat, talk, or make a picture</string>
     <!-- the app's shortcuts (long-press its icon) -->
     <string name="shortcut_talk">Talk</string>
     <string name="shortcut_talk_long">Talk with your voice</string>

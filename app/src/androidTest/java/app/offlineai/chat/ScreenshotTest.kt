@@ -15,6 +15,7 @@ import app.offlineai.chat.data.HfRepo
 import app.offlineai.chat.data.MyPictures
 import app.offlineai.chat.data.ThemeMode
 import app.offlineai.chat.ui.AboutActivity
+import app.offlineai.chat.ui.AskWidget
 import app.offlineai.chat.ui.ChatsActivity
 import app.offlineai.chat.ui.MainActivity
 import app.offlineai.chat.ui.ModelsActivity
@@ -278,10 +279,21 @@ class ScreenshotTest {
                 shot("17-settings-4")
             }
             ActivityScenario.launch(ChatsActivity::class.java).use { shot("18-chats") }
-            ActivityScenario.launch(AboutActivity::class.java).use {
+            ActivityScenario.launch(AboutActivity::class.java).use { sc ->
                 shot("19-about")
                 swipeUp()
                 shot("20-about-2")
+                // the home screen widget, drawn here over a plain backdrop as a launcher would show it
+                sc.onActivity { a ->
+                    val d = a.resources.displayMetrics.density
+                    val back = android.widget.FrameLayout(a).apply { setBackgroundColor(0xFF4A5A78.toInt()) }
+                    val w = AskWidget.views(a).apply(a, back)
+                    back.addView(w, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (68 * d).toInt(),
+                        android.view.Gravity.CENTER).apply { leftMargin = (16 * d).toInt(); rightMargin = (16 * d).toInt() })
+                    (a.window.decorView as ViewGroup).addView(back, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                }
+                settle(800)
+                shot("19b-widget")
             }
             // one of the user's own models (its file not here yet) and a LoRA, as the menus list them
             onMain {
