@@ -2,7 +2,7 @@
 //! level in real hollows, is pushed aside by wheels and bodywork, sloshes back, fills in rain and dries in sun.
 use crate::ground::*; use glam::Vec3;
 pub const W: usize = 192; const WI: i32 = W as i32; pub const S: f32 = CELL[0];
-pub struct Water { pub ox: i32, pub oz: i32, /* ground, depth, flow x, flow z, foam */ pub g: Vec<f32>, pub d: Vec<f32>, pub u: Vec<f32>, pub w: Vec<f32>, pub foam: Vec<f32>, pub rest: Vec<f32>, pub tex: Vec<[f32; 4]>, acc: f32, init: bool, pub wet: usize }
+pub struct Water { pub ox: i32, pub oz: i32, /* ground, depth, flow x, flow z, foam */ pub g: Vec<f32>, pub d: Vec<f32>, pub u: Vec<f32>, pub w: Vec<f32>, pub foam: Vec<f32>, pub rest: Vec<f32>, pub tex: Vec<[f32; 4]>, acc: f32, pub init: bool, pub wet: usize }
 impl Water {
     pub fn new() -> Self { let z = || vec![0.0f32; W * W]; Water { ox: 0, oz: 0, g: z(), d: z(), u: z(), w: z(), foam: z(), rest: z(), tex: vec![[0.0; 4]; W * W], acc: 0.0, init: false, wet: 0 } }
     fn ix(x: i32, z: i32) -> usize { (z.rem_euclid(WI) * WI + x.rem_euclid(WI)) as usize }

@@ -155,6 +155,7 @@ impl Car {
         self.air = if onroad > 0 || up < 0.3 { 0.0 } else { self.air + DT };
         if onroad > 1 && up > 0.6 && vf.abs() > 3.0 { let yaw = self.omg.dot(self.rm.y_axis); let k = -yaw * 0.9 * (1.0 - 0.7 * inp.hand); let ax = self.rm.y_axis * k; let c = self.pos + self.rm * self.com0; for &i in &self.cab { let i = i as usize; self.f[i] += ax.cross(self.p[i] - c) * self.m[i]; } }
     }
+    pub fn tq_now(&self) -> f32 { (self.tq_t.abs() / 2500.0).min(1.0) }
     fn shift(&mut self, d: i32) { self.gear += d; self.shift_t = if self.spec.ng > 4 { 0.10 } else { 0.24 }; self.ev.push(Ev::Shift(d as i8)); }
     /// once a frame: what the damage means
     fn after(&mut self, t: f32, g: &Ground, th: &mut Things) {

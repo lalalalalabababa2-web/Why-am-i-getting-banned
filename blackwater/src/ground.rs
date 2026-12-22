@@ -146,7 +146,7 @@ impl Ground {
     }
     /// standing water level here (or far below), before any splashing
     pub fn rest_level(&self, x: f32, z: f32) -> f32 {
-        let mut lv = self.lake; if let Some(l) = self.ptile.get(&((x / 16.0).floor() as i32, (z / 16.0).floor() as i32)) { for &i in l { let p = &self.puddles[i as usize]; let (dx, dz) = (x - p.x, z - p.z); let (u, v) = ((dx * p.c + dz * p.s) / p.rx, (dz * p.c - dx * p.s) / p.rz); if u * u + v * v < 1.0 { lv = lv.max(p.rim - (1.0 - self.fill) * p.depth * 1.15 - 0.006); } } } lv
+        let mut lv = self.lake; if let Some(l) = self.ptile.get(&((x / 16.0).floor() as i32, (z / 16.0).floor() as i32)) { for &i in l { let p = &self.puddles[i as usize]; let (dx, dz) = (x - p.x, z - p.z); let (u, v) = ((dx * p.c + dz * p.s) / p.rx, (dz * p.c - dx * p.s) / p.rz); if u * u + v * v < 1.0 { if self.fill > 0.02 { lv = lv.max(p.rim - (1.0 - self.fill) * p.depth * 1.15 - 0.006); } } } } lv
     }
     fn deform_at(&self, ix: i32, iz: i32) -> [f32; 2] { self.deform.get(&(ix >> 6, iz >> 6)).map_or([0.0; 2], |t| t[((iz & 63) * 64 + (ix & 63)) as usize]) }
     fn cell(&self, l: usize, ix: i32, iz: i32) -> ([f32; 4], [f32; 4], [u8; 4]) {
@@ -171,6 +171,8 @@ impl Ground {
             self.clip[l].ox = nx; self.clip[l].oz = nz; self.clip[l].init = true; for r in rects { self.fill_rect(l, r); }
         }
     }
+    /// water stands higher after rain; refill everything that depends on it
+    pub fn set_fill(&mut self, f: f32) -> bool { if (f - self.fill).abs() < 0.03 { return false; } self.fill = f; for c in &mut self.clip { c.init = false; } true }
     pub fn fill_rect(&mut self, l: usize, (x0, z0, w, h): (i32, i32, i32, i32)) {
         for z in z0..z0 + h { for x in x0..x0 + w { let (a, b, c) = self.cell(l, x, z); let i = Clip::ix(x, z); let k = &mut self.clip[l]; k.a[i] = a; k.b[i] = b; k.c[i] = c; } } self.finish(l, (x0 - 1, z0 - 1, w + 2, h + 2));
     }
