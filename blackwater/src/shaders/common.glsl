@@ -9,7 +9,7 @@ float h12(vec2 p){ vec3 q=fract(vec3(p.xyx)*.1031); q+=dot(q,q.yzx+33.33); retur
 vec2 h22(vec2 p){ vec3 q=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973)); q+=dot(q,q.yzx+33.33); return fract((q.xx+q.yz)*q.zy); }
 vec3 h32(vec2 p){ vec3 q=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973)); q+=dot(q,q.yxz+33.33); return fract((q.xxy+q.yzz)*q.zyx); }
 float n2(vec2 p){ return textureLod(tN,p/256.,0.).r; }
-float n3(vec3 x){ vec3 i=floor(x),f=fract(x); f=f*f*(3.-2.*f); vec2 u=(i.xy+vec2(37.,17.)*i.z)+f.xy; vec2 r=textureLod(tN,(u+.5)/256.,0.).gr; return mix(r.x,r.y,f.z); }
+float n3(vec3 x){ vec3 i=floor(x),f=fract(x); f=f*f*(3.-2.*f); vec2 u=(i.xy+vec2(37.,17.)*i.z)+f.xy; vec2 r=textureLod(tN,(u+.5)/256.,0.).rg; return mix(r.x,r.y,f.z); }
 vec2 panouv(vec3 d){ return vec2(atan(d.x,d.z)/(2.*PI)+.5, sqrt(sat((asin(clamp(d.y,-1.,1.))+.035)/(PI*.5+.035)))); }
 vec3 pano(vec3 d,float l){ vec2 u=panouv(d); u.y=clamp(u.y,.004,.996); return mix(textureLod(tP,u,l).rgb,textureLod(tP2,u,l).rgb,misc.y); }
 vec3 envl(vec3 d,float r){ return textureLod(tE,d,r*5.5).rgb; }

@@ -39,7 +39,7 @@ function controls(dt) {
 }
 function tick(dt) {
   S.t += dt; if (S.wx === 8 && (S.wt += dt) > 55) { S.wt = 0; const c = S.map === 1 ? [0, 1, 7, 3, 4, 0] : S.map === 2 ? [0, 1, 6, 5, 6, 1] : [0, 1, 2, 3, 4, 3, 5, 1]; S.ci = ((S.ci ?? 0) + 1) % c.length; G.weather(c[S.ci], false); }
-  if (S.mode === 'run') controls(dt); else { inp.s = inp.g = inp.b = inp.h = 0; } H = G.frame(dt, inp.s, inp.g, inp.b, inp.h); events(dt); snd.frame(H, S.mode !== 'run', S.slow); if (S.mode !== 'run') return;
+  if (S.mode === 'run') controls(dt); else { inp.s = inp.g = inp.b = inp.h = 0; } H = G.frame(dt, inp.s, inp.g, inp.b, inp.h); events(dt); snd.frame(H, S.mode !== 'run', S.slow, inp.g); if (S.mode !== 'run') return;
   S.top = Math.max(S.top, H[0]); const ph = H[7]; $('kmh').textContent = Math.round(H[0]); $('gear').textContent = H[1] < 0 ? 'R' : ph === 1 ? 'N' : H[1]; $('rev').style.transform = `scaleX(${clamp(H[2] / H[3], 0, 1)})`; $('rev').style.background = H[2] > H[3] * .92 ? 'var(--r)' : '';
   if (S.kind === 1) { $('time').textContent = fmt(H[4]); $('prog').style.transform = `scaleX(${clamp(H[5] / H[6], 0, 1)})`; if (ph < 3) pace(H[13], H[5]); if (ph === 2 && S.ph === 1) { flash('Go'); snd.shut(); snd.say('go'); } if (ph === 3 && S.done > 0 && (S.done -= dt) <= 0) { S.mode = 'done'; show('done'); } } S.ph = ph;
   const w = H[25] ? 'Wheel damaged' : H[12] ? 'Engine dead' : H[11] < .6 ? 'Losing power' : ''; if ($('dmg').textContent !== w) $('dmg').textContent = w; const lost = H[0] < 4 && ph !== 1 && ph !== 3 && (H[12] || H[32] < .4 || inp.g > .5); S.idle = lost ? S.idle + dt : 0; if (S.idle > 2.2) { S.idle = -6; flash('Tap the round arrow to repair the car', 1); }

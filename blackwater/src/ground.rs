@@ -18,7 +18,7 @@ impl Surf { pub fn p(self) -> SurfP { let (dry, wet, peak, fall, roll, soft, loo
     Surf::Tar => (1.08, 0.80, 0.105, 1.0, 0.012, 0.0, 0.0), Surf::Concrete => (1.02, 0.76, 0.105, 1.0, 0.012, 0.0, 0.0),
     Surf::Gravel => (0.74, 0.68, 0.17, 0.5, 0.030, 0.012, 0.9), Surf::Dirt => (0.80, 0.52, 0.16, 0.6, 0.038, 0.045, 0.7),
     Surf::Grass => (0.68, 0.46, 0.15, 0.7, 0.045, 0.030, 0.4), Surf::Sand => (0.60, 0.62, 0.24, 0.2, 0.095, 0.070, 1.0),
-    Surf::Snow => (0.52, 0.42, 0.20, 0.3, 0.045, 0.060, 0.8), Surf::Ice => (0.30, 0.18, 0.10, 0.8, 0.010, 0.0, 0.1), Surf::Rock => (0.90, 0.68, 0.11, 0.9, 0.018, 0.0, 0.1) };
+    Surf::Snow => (0.58, 0.50, 0.20, 0.3, 0.045, 0.060, 0.8), Surf::Ice => (0.30, 0.18, 0.10, 0.8, 0.010, 0.0, 0.1), Surf::Rock => (0.90, 0.68, 0.11, 0.9, 0.018, 0.0, 0.1) };
     SurfP { dry, wet, peak, fall, roll, soft, loose } } }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -38,6 +38,8 @@ pub struct Ground {
 }
 pub struct Road { pub s: f32, pub d: f32, pub i: usize, pub y: f32 }
 
+/// closed line that never climbs faster than m per point: dir 1 only lowers the line, -1 only raises it
+fn graded(y: &[f32], m: f32, dir: f32) -> Vec<f32> { let n = y.len(); let mut o: Vec<f32> = y.iter().map(|v| v * dir).collect(); for k in 1..n * 2 { let (i, j) = (k % n, (k - 1) % n); o[i] = o[i].min(o[j] + m); } for k in (0..n * 2 - 1).rev() { let (i, j) = (k % n, (k + 1) % n); o[i] = o[i].min(o[j] + m); } o.iter().map(|v| v * dir).collect() }
 impl Ground {
     pub fn new(env: Env, seed: u32) -> Self {
         let half_w = match env { Env::Forest => 2.9, Env::Desert => 3.8, Env::Alpine => 3.3, Env::Autumn => 3.1, Env::Arena => 5.0 };
@@ -93,13 +95,15 @@ impl Ground {
         for _ in 0..if arena { 40 } else { 220 } { let n = p.len(); let q: Vec<f32> = (0..n).map(|i| { let (a, b, c) = (p[(i + n - 4) % n], p[i], p[(i + 4) % n]); let k = ((b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0)).abs() / 64.0; if k > 1.0 / 15.0 { 0.5 } else { 0.04 } }).collect(); p = (0..n).map(|i| { let (a, c) = (p[(i + n - 1) % n], p[(i + 1) % n]); let w = q[i].max(q[(i + n - 3) % n]).max(q[(i + 3) % n]); (p[i].0 + ((a.0 + c.0) * 0.5 - p[i].0) * w, p[i].1 + ((a.1 + c.1) * 0.5 - p[i].1) * w) }).collect(); }
         p = resample(&p); let n = p.len();
         let mut y: Vec<f32> = p.iter().map(|q| self.base_h(q.0, q.1)).collect(); for _ in 0..420 { let o = y.clone(); for i in 0..n { y[i] = (o[(i + n - 1) % n] + o[i] * 2.0 + o[(i + 1) % n]) * 0.25; } }
-        for _ in 0..60 { for i in 0..n { let j = (i + 1) % n; let d = y[j] - y[i]; let m = 0.115; if d.abs() > m { let e = (d.abs() - m) * 0.5 * d.signum(); y[i] += e; y[j] -= e; } } for i in (0..n).rev() { let j = (i + 1) % n; let d = y[j] - y[i]; let m = 0.115; if d.abs() > m { let e = (d.abs() - m) * 0.5 * d.signum(); y[i] += e; y[j] -= e; } } }
+        // cut and fill: half way between the lowest and the highest line that keep to the steepest allowed gradient
+        let gm = match self.env { Env::Alpine => 0.085, Env::Desert => 0.10, _ => 0.095 }; let (lo, hi) = (graded(&y, gm, 1.0), graded(&y, gm, -1.0)); for i in 0..n { y[i] = (lo[i] + hi[i]) * 0.5; }
         for _ in 0..30 { let o = y.clone(); for i in 0..n { y[i] = (o[(i + n - 1) % n] + o[i] * 2.0 + o[(i + 1) % n]) * 0.25; } }
         if !arena { for i in 0..n { let w = sstep(0.0, 60.0, (i.min(n - i)) as f32); y[i] += w * 0.9 * fbm(i as f32 / 62.0, 0.7, 2, s + 77); } for _ in 0..6 { let o = y.clone(); for i in 0..n { y[i] = (o[(i + n - 1) % n] + o[i] * 2.0 + o[(i + 1) % n]) * 0.25; } } }
         // sags where water gathers across the whole road
         if !arena { let want = match self.env { Env::Forest => 26, Env::Autumn => 24, Env::Desert => 6, _ => 9 }; let mut got: Vec<usize> = vec![]; for _ in 0..want * 8 { if got.len() >= want { break; } let k = (r.f() * n as f32) as usize; let gap = |a: usize| { let d = (a as i32 - k as i32).abs(); d.min(n as i32 - d) }; if gap(0) < 45 || got.iter().any(|&a| gap(a) < 55) { continue; } let sl = (y[(k + 9) % n] - y[(k + n - 9) % n]) / 18.0; if sl.abs() > 0.05 { continue; } let amp = r.r(0.45, 0.65); for o in -26..=26i32 { let j = (k as i32 + o + n as i32) as usize % n; y[j] -= amp * (-(o as f32 / 8.5).powi(2)).exp() + sl * o as f32 * (-(o as f32 / 14.0).powi(2)).exp() * 0.6; } got.push(k); } self.dips = got; }
         // lake or river level: the road stays above it, except where it fords
         if matches!(self.env, Env::Forest | Env::Autumn) { let mut q = y.clone(); q.sort_by(|a, b| a.total_cmp(b)); let lv = q[n / 60]; self.lake = lv; let mi = (0..n).min_by(|&a, &b| y[a].total_cmp(&y[b])).unwrap(); for i in 0..n { let k = ((i + n - mi + n / 2) % n) as f32 - (n / 2) as f32; let t = sstep(26.0, 70.0, k.abs()); let f = y[i].max(lv + 1.1); y[i] = lerp(lv - 0.24, f, t); } }
+        if !arena { y = graded(&y, gm + 0.025, 1.0); for _ in 0..8 { let o = y.clone(); for i in 0..n { y[i] = (o[(i + n - 1) % n] + o[i] * 2.0 + o[(i + 1) % n]) * 0.25; } } }
         self.road = (0..n).map(|i| { let (a, b) = (p[(i + n - 1) % n], p[(i + 1) % n]); [p[i].0, y[i], p[i].1, (b.0 - a.0).atan2(-(b.1 - a.1)), 0.0] }).collect();
         for i in 0..n { let mut d = self.road[(i + 3) % n][3] - self.road[(i + n - 3) % n][3]; while d > 3.1416 { d -= 6.2832; } while d < -3.1416 { d += 6.2832; } self.road[i][4] = d / 6.0; }
         let mut best = vec![1e9f32; RG * RG]; for (i, q) in self.road.iter().enumerate() { let (cx, cz) = ((q[0] + HALF) / RC, (q[2] + HALF) / RC); for b in -7..=7i32 { for a in -7..=7i32 { let (x, z) = (cx as i32 + a, cz as i32 + b); if x < 0 || z < 0 || x >= RG as i32 || z >= RG as i32 { continue; } let k = z as usize * RG + x as usize; let d = (x as f32 + 0.5 - cx).hypot(z as f32 + 0.5 - cz); if d < best[k] { best[k] = d; self.look[k] = i as i32; } } } }

@@ -27,6 +27,6 @@ cargo test --release -- --nocapture         # physics on the desktop: walls, tre
 
 ## Credits
 
-Cars by Daniel Zhabotinsky, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), from [Objaverse](https://huggingface.co/datasets/allenai/objaverse): "Generic Group B Hatchback", "'88 80s midsize sedan", "Derby coupe '78", "'07 coupe". Changed: split into panels, subdivided, simplified, engine bays added (`tools/car.py`). Keep this credit and the one in the menu if you share the game.
+Cars by Daniel Zhabotinsky, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), from [Objaverse](https://huggingface.co/datasets/allenai/objaverse): "Generic Group B Hatchback", "'88 80s midsize sedan", "Derby coupe '78", "'07 coupe". Changed: split into panels, subdivided, simplified, engine bays added (`tools/car.py`), and the coupe wears the hatchback's wheels (`tools/wheelswap.py`). Keep this credit and the one in the menu if you share the game.
 
 Plants, rocks and ground are CC0 scans from [Poly Haven](https://polyhaven.com) (`tools/plant.py`, `tools/crowns.py`, `tools/pack.py`). The co-driver voice is [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0).
