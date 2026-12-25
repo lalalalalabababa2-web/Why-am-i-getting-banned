@@ -51,8 +51,18 @@ instead of v2.1 (results.json calls it "base", or GRPO_REF), GRPO_CLAIMS_THINK=0
 GRPO_BREVITY (0.3 from a GRPO_BASE, else 0): a right answer's reward shrinks by up to that much with its length (all of
 it at the kind's token limit), so of two right answers the shorter one wins; wrong answers stay at 0. Only for the
 kinds in GRPO_BREVITY_KINDS (claims, choice, pushback, facts, grammar, translate): maths and code keep their working.
+
+A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
+  GRPO_MIX kinds "hard" (MATH train, levels 1-4, number answers) and "picture" (GRPO_PICTURES, a file in the work repo
+            built by bit_rl_pictures.py: multiple choice and short answers; its "dev" rows are the picture check)
+  GRPO_FREE "maths:160,code:220,...": for these kinds the length term starts past that many tokens, so a right answer
+            of Bit's usual length keeps full marks and only a longer one loses some
+  GRPO_IDK_ADD=0: no "I don't know." is put into the facts groups (with it, a CPU round came to abstain on nearly
+            everything; 1216 already says it on its own, so its own samples carry the reward)
+  GRPO_DUMP=FILE: write the training tasks to FILE and stop (for the overlap check against the tests)
+Both T4s sample, train (gradients summed on the first) and answer the checks. BIG: the folder for downloads (WORK).
 """
-import faulthandler, json, math, os, random, re, subprocess, sys, tempfile, threading, time, traceback, uuid, zlib
+import base64, faulthandler, io, json, math, os, random, re, subprocess, sys, tempfile, threading, time, traceback, uuid, zlib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -60,6 +70,7 @@ T0 = time.time()
 SMOKE = os.environ.get("SMOKE") == "1"
 B = float(os.environ.get("BUDGET_H", "0.3" if SMOKE else "11.3"))
 WORK = os.environ.get("WORK", "/kaggle/working")
+BIG = os.environ.get("BIG", WORK)
 os.makedirs(WORK, exist_ok=True)
 REPO, DEST = "Jaydonpalmer/bit-2b-liquid-work", os.environ.get("DEST", "rounds/grpo")
 NO_UPLOAD = os.environ.get("NO_UPLOAD") == "1"
@@ -84,6 +95,8 @@ BREVITY_KINDS = set(E("BREVITY_KINDS", "claims,choice,pushback,facts,grammar,tra
 # facts: the reward for "I don't know" (right 1, wrong 0; 0 turns it off). 0.2, not higher: it only pays to abstain
 # where a guess is right less than 1 time in 5, so answers the model does know aren't given up
 ABSTAIN_R = float(E("ABSTAIN", "0.2"))
+IDK_ADD = E("IDK_ADD", "1") == "1"
+FREE = {k: int(v) for k, v in (x.split(":") for x in E("FREE", "").split(",") if x)}
 # prompts per step, by kind (GRPO_MIX="maths:2,code:2,..." to change it). Bit 4B steps 1-274 were maths 2, code 1,
 # apps 2, claims 2, choice 1, facts 1, grammar 1, translate 1. From step 275 no kind weighs less than before (every
 # check should go up, none down), and the ones furthest from where they could be weigh more: code (HumanEval 127 of
@@ -91,18 +104,23 @@ ABSTAIN_R = float(E("ABSTAIN", "0.2"))
 # Bit 2B Liquid session 1 (steps 1-628) was maths 2, code 2, claims 2, choice 1, pushback 1, at lr 2e-5.
 _MIX = E("MIX", "maths:2,code:2,apps:2,claims:2,choice:1,facts:2,grammar:2,translate:1")
 MIX = ({k: int(v) for k, v in (x.split(":") for x in _MIX.split(","))} if not SMOKE else
-       dict.fromkeys(("maths", "code", "apps", "claims", "choice", "pushback", "facts", "grammar", "translate"), 1))
-MAXNEW = {"maths": N(400, 40), "code": N(512, 64), "apps": N(512, 64), "claims": N(160, 24), "choice": N(96, 16),
-          "pushback": N(96, 16), "facts": N(96, 16), "grammar": N(160, 32), "translate": N(96, 24)}
+       dict.fromkeys(("maths", "code", "apps", "claims", "choice", "pushback", "facts", "grammar", "translate") +
+                     (("hard", "picture") if "picture" in _MIX else ()), 1))
+PICS = "picture" in MIX
+MAXNEW = {"maths": N(int(E("MATHS_MAX", "400")), 40), "code": N(512, 64), "apps": N(512, 64), "claims": N(160, 24), "choice": N(96, 16),
+          "pushback": N(96, 16), "facts": N(96, 16), "grammar": N(160, 32), "translate": N(96, 24),
+          "hard": N(512, 40), "picture": N(48, 16)}
 THINK = dict.fromkeys(MAXNEW, False) | {"claims": CLAIMS_THINK}
 
+os.environ.setdefault("USE_HUB_KERNELS", "NO")      # the hub fla kernel breaks on Kaggle's Triton; torch path instead
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")   # less fragmentation on a 15 GB T4
 import torch
+import torch.utils.checkpoint
 import pyarrow.parquet as pq
 from huggingface_hub import HfApi, CommitOperationAdd, hf_hub_download, snapshot_download
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
-from transformers import AutoTokenizer, AutoModelForImageTextToText
+from transformers import AutoProcessor, AutoTokenizer, AutoModelForImageTextToText
 
 api = HfApi(token=TOK)
 F = {k: os.path.join(WORK, v) for k, v in dict(lora="lora_grpo.safetensors", opt="opt.pt", state="state.json",
@@ -143,6 +161,14 @@ def upload(keys, msg):
         log("uploaded", ", ".join(keys))
     except Exception as e:
         log("UPLOAD FAILED (files kept in", WORK, "):", str(e)[:300])
+        return
+    try:            # free this folder's replaced versions: the private storage quota counts every version
+        live = {f.lfs.sha256 for f in api.list_repo_tree(REPO, recursive=True) if getattr(f, "lfs", None)}
+        old = [f for f in api.list_lfs_files(REPO) if f.filename.startswith(DEST + "/") and f.file_oid not in live]
+        if old:
+            api.permanently_delete_lfs_files(REPO, old)
+    except Exception as e:
+        log("replaced versions not freed:", type(e).__name__, str(e)[:200])
 
 
 # The log goes up every 15 minutes whatever the main loop is doing, and a crash uploads its traceback: a session
@@ -172,7 +198,7 @@ def table(repo, prefix, splits=("train",)):
     rows = []
     for f in api.list_repo_files(repo, repo_type="dataset"):
         if f.startswith(prefix) and f.endswith(".parquet") and any(f.split("/")[-1].startswith(s + "-") for s in splits):
-            rows += pq.read_table(hf_hub_download(repo, f, repo_type="dataset", local_dir=f"{WORK}/data")).to_pylist()
+            rows += pq.read_table(hf_hub_download(repo, f, repo_type="dataset", local_dir=f"{BIG}/data")).to_pylist()
     return rows
 
 
@@ -182,19 +208,22 @@ log("session start", "(smoke)" if SMOKE else "", f"budget {B} h, group {GROUP}, 
 if os.environ.get("MODEL_DIR"):
     MD, MERGE = os.environ["MODEL_DIR"], []
 elif BASE_DIR:
-    MD = os.path.join(snapshot_download(REPO, allow_patterns=[f"{BASE_DIR}/*"], local_dir=f"{WORK}/hub", token=TOK),
+    MD = os.path.join(snapshot_download(REPO, allow_patterns=[f"{BASE_DIR}/*"], local_dir=f"{BIG}/hub", token=TOK),
                       BASE_DIR)
     MERGE = []
 else:
-    MD = os.path.join(snapshot_download(REPO, allow_patterns=["model6/*"], local_dir=f"{WORK}/hub", token=TOK), "model6")
-    MERGE = [hf_hub_download(REPO, f, local_dir=f"{WORK}/hub", token=TOK)
+    MD = os.path.join(snapshot_download(REPO, allow_patterns=["model6/*"], local_dir=f"{BIG}/hub", token=TOK), "model6")
+    MERGE = [hf_hub_download(REPO, f, local_dir=f"{BIG}/hub", token=TOK)
              for f in ("rounds/r7/lora.safetensors", "rounds/r14/lora_half.safetensors")]
-FACTS = hf_hub_download(REPO, "rounds/r13/out/lr2e-5/pairs.json", local_dir=f"{WORK}/hub", token=TOK)
-APPS = hf_hub_download(REPO, "rounds/grpo/apps_intro.json", local_dir=f"{WORK}/hub", token=TOK)
+FACTS = hf_hub_download(REPO, "rounds/r13/out/lr2e-5/pairs.json", local_dir=f"{BIG}/hub", token=TOK)
+APPS = hf_hub_download(REPO, "rounds/grpo/apps_intro.json", local_dir=f"{BIG}/hub", token=TOK)
 tok = AutoTokenizer.from_pretrained(MD)
 tok.padding_side = "left"
 if tok.pad_token is None:
     tok.pad_token = tok.eos_token
+PROC = AutoProcessor.from_pretrained(MD) if PICS else None
+if PICS:
+    PROC.tokenizer.padding_side = "left"
 EOS = ("<|im_end|>", "<|endoftext|>")
 EOS_IDS = [i for e in EOS for i in [tok.convert_tokens_to_ids(e)] if isinstance(i, int) and tok.convert_ids_to_tokens(i) == e]
 IDK_IDS = tok("I don't know.", add_special_tokens=False)["input_ids"] + EOS_IDS[:1]    # the added facts answer
@@ -231,7 +260,7 @@ class LoRA:
 def build(device):
     # LoRAs to merge need fp32 weights; otherwise bf16 (as stored), then fp16 / fp32 below (a 4B fits in RAM)
     m = AutoModelForImageTextToText.from_pretrained(MD, dtype=torch.float32 if MERGE or HALF == torch.float32
-                                                    else torch.bfloat16)
+                                                    else torch.bfloat16, use_kernels=False)
     for p in m.parameters():
         p.requires_grad_(False)
     for path in MERGE:
@@ -242,6 +271,14 @@ def build(device):
     if HALF != torch.float32:
         keep = getattr(m.model, "multi_modal_projector", None)        # LFM3-VL's projector stays fp32
         proj = set(id(x) for x in keep.modules()) if keep is not None else set()
+        if PICS:                                      # the picture tower in fp32 too: fp16 overflows in some of them
+            proj |= {id(x) for x in m.model.visual.modules()}
+            see = m.model.visual.forward
+
+            def see32(*a, **k):
+                with torch.autocast(device.type, enabled=False):
+                    return see(*a, **k)
+            m.model.visual.forward = see32
         for x in m.modules():
             if isinstance(x, (torch.nn.Linear, torch.nn.Embedding, torch.nn.Conv1d)) and id(x) not in proj:
                 x.to(HALF)
@@ -251,6 +288,9 @@ def build(device):
                     if t.is_floating_point() and t.dtype != torch.float32:
                         t.data = t.data.float()
     m.to(device)
+    # torch's CUDA linalg library loads on first use, and two GPU threads doing that at once fails
+    torch.linalg.solve_triangular(torch.eye(4, device=device), torch.ones(4, 2, device=device), upper=False,
+                                  unitriangular=True)
     torch.manual_seed(0)
     ls = {}
     for name, x in m.model.language_model.named_modules():
@@ -289,18 +329,57 @@ def strip_end(t):
     return t.replace(tok.pad_token or "\0", "").strip()
 
 
+def prompt_of(t, think):
+    """A task's prompt: its text, or (text, picture)."""
+    if "img" not in t:
+        return chat(t["msgs"], think)
+    from PIL import Image
+    return (chat([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": t["q"]}]}], think),
+            Image.open(io.BytesIO(base64.b64decode(t["img"]))).convert("RGB"))
+
+
+def encode(prompts, d):
+    """The model's inputs for prompts that are all text or all (text, picture), padded on the left."""
+    with TOK_LOCK:
+        if isinstance(prompts[0], tuple):
+            return PROC(text=[p[0] for p in prompts], images=[p[1] for p in prompts], return_tensors="pt", padding=True).to(d)
+        return tok(prompts, return_tensors="pt", padding=True, add_special_tokens=False).to(d)
+
+
+plen = lambda p: len(p[0]) if isinstance(p, tuple) else len(p)
+
+
 def gen(prompts, max_new, bs=8):
-    """Greedy replies with the main model, for the checks (same settings as the CPU checks): [(text, finished)]."""
+    """Greedy replies for the checks (same settings as the CPU checks), every other batch on the second GPU:
+    [(text, finished)]."""
     out = [None] * len(prompts)
-    order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
-    model.eval()
-    for k in range(0, len(order), bs):
-        idx = order[k:k + bs]
-        enc = tok([prompts[i] for i in idx], return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
-        with torch.no_grad(), autocast(dev.type):
-            g = model.generate(**enc, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.pad_token_id)
-        for j, t in enumerate(tok.batch_decode(g[:, enc["input_ids"].shape[1]:], skip_special_tokens=False)):
-            out[idx[j]] = (strip_end(t), any(e in t for e in EOS))
+    order = sorted(range(len(prompts)), key=lambda i: plen(prompts[i]))
+    batches = [order[k:k + bs] for k in range(0, len(order), bs)]
+
+    def run(m, todo):
+        d = next(m.parameters()).device
+        m.eval()
+        for idx in todo:
+            enc = encode([prompts[i] for i in idx], d)
+            with torch.no_grad(), autocast(d.type):
+                g = m.generate(**enc, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.pad_token_id)
+            with TOK_LOCK:
+                texts = tok.batch_decode(g[:, enc["input_ids"].shape[1]:], skip_special_tokens=False)
+            for i, t in zip(idx, texts):
+                out[i] = (strip_end(t), any(e in t for e in EOS))
+
+    if replica is None or len(batches) < 2:
+        run(model, batches)
+        return out
+    with ThreadPoolExecutor(2) as ex:
+        a, b = ex.submit(run, model, batches[::2]), ex.submit(run, replica, batches[1::2])
+        a.result()
+        try:
+            b.result()
+        except Exception as e:
+            log("second GPU failed in a check:", str(e)[:200])
+    left = [idx for idx in batches[1::2] if any(out[i] is None for i in idx)]
+    run(model, left)
     return out
 
 
@@ -308,12 +387,11 @@ def sample(m, prompts, max_new, n, bs):
     """n sampled replies per prompt from model m (its own device): [[{"ids", "text", "done"}]]."""
     d = next(m.parameters()).device
     out = [None] * len(prompts)
-    order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
+    order = sorted(range(len(prompts)), key=lambda i: plen(prompts[i]))
     m.eval()
     for k in range(0, len(order), bs):
         idx = order[k:k + bs]
-        with TOK_LOCK:
-            enc = tok([prompts[i] for i in idx], return_tensors="pt", padding=True, add_special_tokens=False).to(d)
+        enc = encode([prompts[i] for i in idx], d)
         with torch.no_grad(), autocast(d.type):
             g = m.generate(**enc, max_new_tokens=max_new, num_return_sequences=n, do_sample=True, temperature=TEMP,
                            top_p=1.0, top_k=0, repetition_penalty=1.0, pad_token_id=tok.pad_token_id, eos_token_id=EOS_IDS)
@@ -393,12 +471,26 @@ def answer_part(text):
     return text.split("</think>")[-1].strip()
 
 
-def gsm_value(text):
-    nums = NUM.findall(answer_part(text).replace("$", ""))
+def num(s, last=False):
+    n = NUM.findall(s)
     try:
-        return float(nums[-1].replace(",", "").rstrip(".")) if nums else None
+        return float(n[-1 if last else 0].replace(",", "").rstrip(".")) if n else None
     except ValueError:
         return None
+
+
+def gsm_value(text):
+    """The stated answer, read as the bench does (bit_bench_kaggle.gsm_answer): \\boxed{..}, else the first line with a
+    number after the last "answer", else the last number in the reply."""
+    text = answer_part(text).replace("$", "")
+    if boxed := re.findall(r"\\boxed\{([^{}]*)\}", text):
+        return num(boxed[-1])
+    if hits := list(re.finditer(r"\banswer\b", text, re.I)):
+        line = next((x for x in text[hits[-1].end():].splitlines() if NUM.search(x)), "")
+        if line:
+            end = line.rsplit("=", 1)[-1]
+            return num(end) if "=" in line and NUM.search(end) else num(line)
+    return num(text, last=True)
 
 
 def code_block(text):
@@ -571,12 +663,28 @@ def picked(reply, options):
     return min(pos)[1] if pos else None
 
 
+def after_length(kind, r, n):
+    """A right answer's reward after the length term: all of it for the BREVITY_KINDS' shortest, or for a kind in FREE
+    up to its free length; down to 1 - BREVITY of it at the kind's token limit."""
+    if r <= 0 or not (kind in BREVITY_KINDS or kind in FREE):
+        return r
+    f = 0 if kind in BREVITY_KINDS else FREE[kind]
+    return r * (1 - BREVITY * min(1.0, max(0, n - f) / (MAXNEW[kind] - f)))
+
+
+def picture_right(reply, t):
+    if "options" in t:
+        return picked(reply, t["options"]) == t["answer"]
+    plain = lambda x: re.sub(r"(?<=\d),(?=\d{3})", "", x)                  # 96,419 is 96419
+    return fact_kind(plain(reply), [plain(x) for x in t["answers"]]) == "right"
+
+
 def score(t, s):
     if not s["done"]:
         return 0.0                      # ran out of room: no marks, so it learns to finish
     a = answer_part(s["text"])
     k = t["kind"]
-    if k == "maths":
+    if k in ("maths", "hard"):
         v = gsm_value(a)
         return float(v is not None and abs(v - t["gold"]) < 1e-6)
     if k == "code":
@@ -585,6 +693,8 @@ def score(t, s):
         return apps_score(s["text"], t)
     if k == "facts":
         return fact_score(s["text"], t["answers"])
+    if k == "picture":
+        return float(picture_right(s["text"], t))
     if k == "grammar":                  # training only: a near miss earns less, so the exact fix stands out
         v = fix_score(one_line(s["text"]), t["src"], t["tgt"])
         return v if v == 1.0 else GEC_NEAR * v
@@ -624,7 +734,7 @@ def gec_split(src):
 
 
 def jsonl(repo, f):
-    return [json.loads(x) for x in open(hf_hub_download(repo, f, repo_type="dataset", local_dir=f"{WORK}/data"))]
+    return [json.loads(x) for x in open(hf_hub_download(repo, f, repo_type="dataset", local_dir=f"{BIG}/data"))]
 
 
 def tr_items(rows, L, n, rnd, train):
@@ -655,9 +765,24 @@ for l, L in LANGS.items():
     TR_DEV += tr_items(rows, L, N(12, 1), random.Random(l), train=False)
 
 
+PICTURES = E("PICTURES", "bit4b/rl-in/pictures.jsonl")       # a local file, or one in the work repo
+PIC_ROWS = [] if not PICS else [json.loads(x) for x in open(
+    PICTURES if os.path.exists(PICTURES) else hf_hub_download(REPO, PICTURES, local_dir=f"{BIG}/hub", token=TOK))]
+PIC_DEV = [r for r in PIC_ROWS if r.get("dev")][:N(100, 2)]
+
+
 def build_tasks():
     rnd = random.Random(7)
     T = defaultdict(list)
+    T["picture"] = [r | {"kind": "picture"} for r in PIC_ROWS if not r.get("dev")]
+    for sub in ("algebra", "counting_and_probability", "geometry", "intermediate_algebra", "number_theory", "prealgebra",
+                "precalculus") if "hard" in MIX else ():
+        for r in table("EleutherAI/hendrycks_math", f"{sub}/"):
+            g = re.findall(r"\\boxed\{(-?\d[\d,]*(?:\.\d+)?)\}", r["solution"])
+            if g and r["level"] in ("Level 1", "Level 2", "Level 3", "Level 4") and "[asy]" not in r["problem"] and \
+                    len(r["problem"]) < 1200:
+                T["hard"].append({"kind": "hard", "msgs": [{"role": "user", "content": r["problem"]}],
+                                  "gold": float(g[-1].replace(",", ""))})
     for r in table("openai/gsm8k", "main/"):
         T["maths"].append({"kind": "maths", "msgs": [{"role": "user", "content": r["question"]}],
                            "gold": float(r["answer"].split("####")[-1].strip().replace(",", ""))})
@@ -761,6 +886,9 @@ def build_tasks():
 TASKS = build_tasks()
 log("tasks:", {k: len(v) for k, v in TASKS.items()}, "| claims true:",
     sum(t["true"] for t in TASKS["claims"]), "of", len(TASKS["claims"]))
+if E("DUMP", ""):
+    json.dump({k: [{x: y for x, y in t.items() if x != "img"} for t in v] for k, v in TASKS.items()}, open(E("DUMP", ""), "w"))
+    raise SystemExit("tasks written")
 
 # ---------------------------------------------------------------- checks: 44 held-out claims, GSM8K, HumanEval
 CLAIMS = [
@@ -842,8 +970,24 @@ def check_more(tag):
     allv = [v for vs in by.values() for v in vs]
     res["translate_tatoeba_dev_chrf"] = {"right": round(100 * sum(allv) / len(allv), 1), "n": 100, "items": len(allv),
                                          "by_direction": {k: round(100 * sum(v) / len(v), 1) for k, v in sorted(by.items())}}
+    if PICS:
+        res["pictures_dev"] = check_pictures(tag)
     log(tag, "translation (Tatoeba dev): chrF", res["translate_tatoeba_dev_chrf"]["right"], "of 100 over", len(allv), "sentences")
     return res
+
+
+def check_pictures(tag):
+    """The held-out picture questions, greedy."""
+    outs = gen([prompt_of(t, False) for t in PIC_DEV], N(48, 16), bs=4)
+    ok = sum(picture_right(a, t) for t, (a, _) in zip(PIC_DEV, outs))
+    log(tag, "pictures (held out)", ok, "/", len(PIC_DEV))
+    return {"right": ok, "n": len(PIC_DEV)}
+
+
+def scales(s):
+    set_scale(loras, s)
+    if replica is not None:
+        set_scale(rep_loras, s)
 
 
 def save_results():
@@ -851,7 +995,7 @@ def save_results():
 
 
 if REF not in results:
-    set_scale(loras, 0.0)
+    scales(0.0)
     results[REF] = check(REF)
     # fp16 on a T4 is untested for this model: if v2.1 scores far below its CPU numbers (GSM8K 118 of 150), the
     # half-precision maths is off, so the model is rebuilt in fp32 and checked again
@@ -872,21 +1016,28 @@ if REF not in results:
     save_results()
     upload(["results", "log"], f"GRPO: {REF} checked")
 if "facts_nq_dev200" not in results[REF]:          # checks added in session 2: v2.1's numbers for them
-    set_scale(loras, 0.0)
+    scales(0.0)
     results[REF].update(check_more(REF))
     save_results()
     upload(["results", "log"], f"GRPO: {REF} checked on facts, grammar and translation")
 if "abstain" not in results[REF]["facts_nq_dev200"]:    # the facts check counts "I don't know" from round 2 on
-    set_scale(loras, 0.0)
+    scales(0.0)
     results[REF]["facts_nq_dev200"] = check_facts(REF)
     save_results()
     upload(["results", "log"], f"GRPO: {REF} facts checked with I don't know")
+
+# Pictures that come out as noise here (fp16, a processor change) would only waste steps: train without them
+if PICS and not SMOKE and results[REF]["pictures_dev"]["right"] < 0.5 * len(PIC_DEV):
+    log(f"{REF} gets only {results[REF]['pictures_dev']['right']} of {len(PIC_DEV)} pictures: no picture prompts this session")
+    MIX.pop("picture")
 
 # ---------------------------------------------------------------- GRPO training
 TRAIN_UNTIL = B - N(float(E("CHECK_H", "1.0")), 0.1)    # the last hour (GRPO_CHECK_H) checks and uploads
 opt = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
 scaler = torch.amp.GradScaler(enabled=CUDA and HALF == torch.float16)
-model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+for m in (model, replica) if replica is not None else (model,):
+    m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+scaler.scale(torch.zeros(1, device=dev))        # sets the scaler up before two threads use it
 state = {"step": 0, "cur": {}, "dtype": str(HALF)}
 if os.path.exists(F["state"]):
     state.update(json.load(open(F["state"])))
@@ -920,8 +1071,12 @@ def next_tasks():
     return out
 
 
-def logps(items):
-    """Per-token log-probs of each completion under the model as it is set now; items: [(prompt ids, completion ids)]."""
+def logps(model, items):
+    """Per-token log-probs of each completion under the model as it is set now; items: [(prompt ids, completion ids,
+    the picture's inputs or None)]."""
+    dev = next(model.parameters()).device
+    pics = [x for _, _, x in items if x]
+    items = [(p, c) for p, c, _ in items]
     ids = [p + c for p, c in items]
     L = max(map(len, ids))
     inp = torch.full((len(ids), L), tok.pad_token_id, dtype=torch.long)
@@ -929,15 +1084,88 @@ def logps(items):
     for i, x in enumerate(ids):              # padded on the right: the model is causal, so real tokens never see it
         inp[i, :len(x)] = torch.tensor(x)
         att[i, :len(x)] = 1
+    see = {}
+    if pics:                                 # pictures come in the order of their rows; which tokens are pictures: M-RoPE
+        see = {"pixel_values": torch.cat([x["pixel_values"] for x in pics]).to(dev),
+               "image_grid_thw": torch.cat([x["image_grid_thw"] for x in pics]).to(dev),
+               "mm_token_type_ids": (inp == model.config.image_token_id).int().to(dev)}
     with autocast(dev.type):
-        hs = model.model(input_ids=inp.to(dev), attention_mask=att.to(dev)).last_hidden_state
-    out = []
-    for i, (p, c) in enumerate(items):         # the LM head on the completion's positions only (big vocabularies)
+        hs = model.model(input_ids=inp.to(dev), attention_mask=att.to(dev), **see).last_hidden_state
+
+    def head(h, c):
         with autocast(dev.type):
-            lg = model.lm_head(hs[i, len(p) - 1:len(p) + len(c) - 1])
+            lg = model.lm_head(h)
         lg = lg.float()
-        out.append(lg.gather(1, torch.tensor(c, device=dev)[:, None])[:, 0] - torch.logsumexp(lg, -1))
-    return out
+        return lg.gather(1, c[:, None])[:, 0] - torch.logsumexp(lg, -1)
+    # the LM head on the completion's positions only, one row at a time and made again for the backward pass: with a
+    # 248k vocabulary, 512 tokens of logits are 0.5 GB
+    return [torch.utils.checkpoint.checkpoint(head, hs[i, len(p) - 1:len(p) + len(c) - 1], torch.tensor(c, device=dev),
+                                              use_reentrant=False) for i, (p, c) in enumerate(items)]
+
+
+def train_on(m, ls, batches, ntok):
+    """Backward over batches of (prompt ids, completion ids, advantage, picture) on one GPU; returns the summed KL."""
+    kl_sum, todo = 0.0, list(batches)
+    m.train()
+    while todo:
+        mb = todo.pop(0)
+        try:
+            kl_sum += _train_batch(m, ls, mb, ntok)
+        except torch.OutOfMemoryError:
+            if len(mb) == 1:
+                raise
+            todo[:0] = [[x] for x in mb]             # it runs out at the head, before any LoRA has a gradient
+            oom = True
+        else:
+            oom = False
+        if oom:                                      # out here, so the failed batch's memory is free to go
+            torch.cuda.empty_cache()
+            log(f"out of GPU memory on {len(mb)} sequences: one at a time")
+    return kl_sum
+
+
+def _train_batch(m, ls, mb, ntok):
+    seqs = [(p, c, x) for p, c, _, x in mb]
+    set_scale(ls, 0.0)
+    with torch.no_grad():
+        ref = logps(m, seqs)
+    set_scale(ls, TRAIN_SCALE)
+    loss, kl_sum = 0.0, 0.0
+    for (p, c, adv, _), lp, rl in zip(mb, logps(m, seqs), ref):
+        d = rl - lp
+        kl = torch.exp(d) - d - 1
+        kl_sum += kl.detach().sum().item()
+        loss = loss + (-adv * lp + KL * kl).sum()
+    scaler.scale(loss / ntok).backward()
+    return kl_sum
+
+
+def backward_all(batches, ntok):
+    """Every batch's gradients, summed on the first GPU; the second one takes about half."""
+    global replica
+    if replica is None or len(batches) < 2:
+        return train_on(model, loras, batches, ntok)
+    parts, load = ([], []), [0, 0]
+    for mb in sorted(batches, key=lambda b: -len(b) * max(len(x[0]) + len(x[1]) for x in b)):
+        g = load.index(min(load))
+        parts[g].append(mb)
+        load[g] += len(mb) * max(len(x[0]) + len(x[1]) for x in mb)
+    rp = [p for n in loras for p in (rep_loras[n].a, rep_loras[n].b)]
+    with ThreadPoolExecutor(1) as ex:
+        b = ex.submit(train_on, replica, rep_loras, parts[1], ntok)
+        kl = train_on(model, loras, parts[0], ntok)
+        try:
+            kl += b.result()
+            for p0, p1 in zip(params, rp):
+                if p1.grad is not None:
+                    g = p1.grad.to(p0.device)
+                    p0.grad = g if p0.grad is None else p0.grad + g
+        except Exception as e:                       # its half again on the first GPU
+            log("second GPU failed in training, its half is done on the first:", str(e)[:200])
+            kl += train_on(model, loras, parts[1], ntok)
+    for p in rp:
+        p.grad = None
+    return kl
 
 
 pool = ThreadPoolExecutor(max(2, os.cpu_count() or 2))
@@ -953,56 +1181,45 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     samples = [None] * len(tasks)
     by_len = defaultdict(list)
     for i, t in enumerate(tasks):
-        by_len[(MAXNEW[t["kind"]], THINK[t["kind"]])].append(i)
-    for (mx, think), idx in by_len.items():
-        outs = sample_all([chat(tasks[i]["msgs"], think) for i in idx], mx, GROUP, bs=N(4, 2))
+        by_len[(MAXNEW[t["kind"]], THINK[t["kind"]], "img" in t)].append(i)
+    for (mx, think, _), idx in by_len.items():
+        outs = sample_all([prompt_of(tasks[i], think) for i in idx], mx, GROUP, bs=N(4, 2))
         for i, o in zip(idx, outs):
             samples[i] = o
     t_gen = time.time() - t_step
-    if ABSTAIN_R > 0:
+    if ABSTAIN_R > 0 and IDK_ADD:
         for t, ss in zip(tasks, samples):
             if t["kind"] == "facts" and len(ss) > 1 and not any(fact_kind(s["text"], t["answers"]) == "abstain" for s in ss):
                 ss[-1] = {"ids": IDK_IDS, "text": IDK, "done": True, "added": True}
     rewards = [list(pool.map(lambda s, t=t: score(t, s), ss)) for t, ss in zip(tasks, samples)]
-    items = []                                     # (prompt ids, completion ids, advantage)
+    items = []                                     # (prompt ids, completion ids, advantage, picture inputs or None)
     for t, ss, rs in zip(tasks, samples, rewards):
         stats["r_" + t["kind"]] += [r for r, s in zip(rs, ss) if not s.get("added")]   # before the length term
         if t["kind"] == "facts":
             stats["idk"] += [fact_kind(s["text"], t["answers"]) == "abstain" for s in ss if not s.get("added")]
-        if t["kind"] in BREVITY_KINDS:
-            rs = [r * (1 - BREVITY * min(1.0, len(s["ids"]) / MAXNEW[t["kind"]])) if r > 0 else r
-                  for r, s in zip(rs, ss)]
+        rs = [after_length(t["kind"], r, len(s["ids"])) for r, s in zip(rs, ss)]
         mean = sum(rs) / len(rs)
         if max(rs) - min(rs) < 1e-6:
             stats["flat"].append(1)
             continue
         stats["flat"].append(0)
-        pi = tok(chat(t["msgs"], THINK[t["kind"]]), add_special_tokens=False)["input_ids"]
+        if "img" in t:
+            pic = encode([prompt_of(t, THINK[t["kind"]])], "cpu")
+            pi = pic["input_ids"][0].tolist()
+        else:
+            pi, pic = tok(chat(t["msgs"], THINK[t["kind"]]), add_special_tokens=False)["input_ids"], None
         for s, r in zip(ss, rs):
             if s["ids"]:
-                items.append((pi, s["ids"], r - mean))
+                items.append((pi, s["ids"], r - mean, pic))
     for t, ss in zip(tasks, samples):
         stats["len"] += [len(s["ids"]) for s in ss if not s.get("added")]
+        if t["kind"] in FREE:                          # is a kind with working getting longer?
+            stats["n_" + t["kind"]] += [len(s["ids"]) for s in ss]
     t0 = time.time()
     if items:
-        model.train()
-        ntok = sum(len(c) for _, c, _ in items)
+        ntok = sum(len(c) for _, c, _, _ in items)
         items.sort(key=lambda x: len(x[0]) + len(x[1]))
-        kl_sum = 0.0
-        for k in range(0, len(items), MB):
-            mb = items[k:k + MB]
-            set_scale(loras, 0.0)
-            with torch.no_grad():
-                ref = logps([(p, c) for p, c, _ in mb])
-            set_scale(loras, TRAIN_SCALE)
-            pol = logps([(p, c) for p, c, _ in mb])
-            loss = 0.0
-            for (p, c, adv), lp, rl in zip(mb, pol, ref):
-                d = rl - lp
-                kl = torch.exp(d) - d - 1
-                kl_sum += kl.detach().sum().item()
-                loss = loss + (-adv * lp + KL * kl).sum()
-            scaler.scale(loss / ntok).backward()
+        kl_sum = backward_all([items[k:k + MB] for k in range(0, len(items), MB)], ntok)
         step_lr = LR * min(1.0, (state["step"] + 1) / 10)
         for g in opt.param_groups:
             g["lr"] = step_lr
@@ -1021,6 +1238,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         mean = lambda v: sum(v) / max(1, len(v))
         log(f"step {state['step']}: reward " + " ".join(f"{k[2:]} {mean(v):.2f}" for k, v in sorted(stats.items()) if k.startswith("r_")) +
             f" | own I don't know {mean(stats['idk']):.0%} | no signal {mean(stats['flat']):.0%} | KL {mean(stats['kl']):.4f} | length {mean(stats['len']):.0f}"
+            + "".join(f" {k[2:]} {mean(v):.0f}" for k, v in sorted(stats.items()) if k.startswith("n_")) +
             f" | {mean(stats['t_gen']):.0f} s sampling, {mean(stats['t_train']):.0f} s training per step")
         stats = defaultdict(list)
     if state["step"] % N(50, 2) == 0:            # how the held-out claims are going
@@ -1046,7 +1264,7 @@ for tag, s in ((f"grpo_step{state['step']}", TRAIN_SCALE), (f"grpo_half_step{sta
     if hours() > B - N(0.45, 0.02) and tag.startswith("grpo_half"):
         log("no time left for", tag)
         break
-    set_scale(loras, s)
+    scales(s)
     results[tag] = check(tag)
     save_results()
     upload(["results", "log"], f"GRPO: {tag} checked")

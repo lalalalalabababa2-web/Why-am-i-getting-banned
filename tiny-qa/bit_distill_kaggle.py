@@ -45,7 +45,8 @@ looped student's block, or "off"). Later rounds: IN/dest.txt names the round's D
 DEST/n.txt (answers per prompt: a raised N keeps the answers and scores copied in from a round before and adds the
 rest), DEST/arms.txt ("plain,loop"), DEST/steps.txt (steps per student, past one pass if need be; 0 = one pass) and
 DEST/init_<arm>.txt (a LoRA in the work repo to start that student from), DEST/keep_stop.txt ("0": no loss at the
-token where Bit stopped, so the teacher can't stretch its answers). Replaced versions of DEST's files are
+token where Bit stopped, so the teacher can't stretch its answers). IN/run.json hands
+the run over to another script (see hand_over). Replaced versions of DEST's files are
 permanently deleted from the repo after each upload: the private storage quota counts every version.
 Env: BUDGET_H (11.3), WORK (/kaggle/working), BIG (/tmp/distill: the large downloads), DEST (IN/dest.txt),
 NO_UPLOAD=1, LLAMA_REF (master), DISTILL_BASE (used when there is no base.txt), DISTILL_N (2 answers per prompt),
@@ -107,6 +108,21 @@ from safetensors.torch import load_file, save_file  # noqa: E402
 from transformers import AutoModelForImageTextToText, AutoProcessor, AutoTokenizer  # noqa: E402
 
 api = HfApi(token=TOK)
+
+
+def hand_over():
+    """IN/run.json {"script": a file in the work repo, "env": {...}}: run that script instead of a distillation. The
+    notebook always downloads this file, so what a run does is set from the work repo."""
+    if DEST or SMOKE or not api.file_exists(REPO, f"{IN}/run.json"):
+        return
+    spec = json.load(open(hf_hub_download(REPO, f"{IN}/run.json", token=TOK, local_dir=f"{BIG}/in", force_download=True)))
+    p = hf_hub_download(REPO, spec["script"], token=TOK, local_dir=f"{BIG}/in", force_download=True)
+    print("running", spec["script"], json.dumps(spec["env"]), flush=True)
+    os.environ.update(spec["env"])
+    os.execv(sys.executable, [sys.executable, p])
+
+
+hand_over()
 if not DEST:      # IN/dest.txt names this round's folder (round 1: bit4b/distill), so a new round needs no notebook change
     try:
         DEST = open(hf_hub_download(REPO, f"{IN}/dest.txt", token=TOK, local_dir=f"{BIG}/in")).read().strip()
