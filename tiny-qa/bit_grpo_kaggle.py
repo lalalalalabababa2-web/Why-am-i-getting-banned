@@ -62,6 +62,17 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
   GRPO_QUICK=1: a short run (about 2 h). Instead of the full checks, which take most of an hour, 1216 and the trained
             LoRA get 60 GSM8K test questions and 48 held-out pictures; results.json names them <tag>_quick, so a later
             full session still runs its own full check of 1216
+  GRPO_GUARD=1: the "can't lose" run (about 7 h, DEST=bit4b/rl5). A piece of every kind's training pool is held out, 1216
+            answers it first, and every GRPO_GUARD_H (1.4) hours the LoRA answers the same questions. A kind that got worse
+            by more than 2.5 times its standard error (or all of them together) sends training back to the last good point,
+            at half the learning rate, twice the pull towards 1216 and with one more prompt a step for what slipped. The
+            best checkpoint that is no worse overall than 1216 is kept as lora_best.safetensors; if there is none, that
+            file is not written and 1216 stays. No benchmark question is used for any of this. Prompts whose answers
+            split into right and wrong come back later (up to 3 times): they are the ones that teach
+  GRPO_MIX kinds "read" (GRPO_READ, bit_read_data.py: answer from numbered web results as the app lays them out, cite
+            them, and say so when they don't cover the question) and "news" (GRPO_NEWS, bit_news_data.py: facts from
+            2025-2026). News is first taught directly for up to GRPO_NEWS_H (0.8) hours, next to 1216's own replies to
+            other prompts, which are held where they are; then it is part of the RL mix
   GRPO_DUMP=FILE: write the training tasks to FILE and stop (for the overlap check against the tests)
 Both T4s sample, train (gradients summed on the first) and answer the checks. BIG: the folder for downloads (WORK).
 """
@@ -87,7 +98,8 @@ N = (lambda big, small: small if SMOKE else big)
 E = lambda k, d: os.environ.get("GRPO_" + k, d)     # settings: GRPO_LR, GRPO_GROUP, GRPO_KL, GRPO_TEMP, GRPO_MB
 BASE_DIR = E("BASE", "")       # a model folder in the work repo to start from instead of v2.1 (Bit 4B: bit4b/base)
 REF = E("REF", "base" if BASE_DIR else "v2.1")      # the starting model's name in results.json
-QUICK = E("QUICK", "0") == "1"                        # a short run: small checks, so most of it is training
+GUARD = E("GUARD", "0") == "1"                        # held-out checks decide what is kept (see above)
+QUICK = GUARD or E("QUICK", "0") == "1"               # a short run: small checks, so most of it is training
 CLAIMS_THINK = E("CLAIMS_THINK", "1") == "1"        # claims with thinking on (Bit 2B Liquid) or off (Bit 4B)
 LR, GROUP, KL = float(E("LR", "3e-5")), int(E("GROUP", N(8, 2))), float(E("KL", "0.04"))
 TEMP, MB = float(E("TEMP", "0.9")), int(E("MB", "4"))
@@ -109,11 +121,11 @@ FREE = {k: int(v) for k, v in (x.split(":") for x in E("FREE", "").split(",") if
 _MIX = E("MIX", "maths:2,code:2,apps:2,claims:2,choice:1,facts:2,grammar:2,translate:1")
 MIX = ({k: int(v) for k, v in (x.split(":") for x in _MIX.split(","))} if not SMOKE else
        dict.fromkeys(("maths", "code", "apps", "claims", "choice", "pushback", "facts", "grammar", "translate") +
-                     (("hard", "picture") if "picture" in _MIX else ()), 1))
-PICS = "picture" in MIX
+                     (("hard", "picture") if "picture" in _MIX else ()) + (("read", "news") if "news" in _MIX else ()), 1))
+PICS, READ, NEWS = "picture" in MIX, "read" in MIX, "news" in MIX
 MAXNEW = {"maths": N(int(E("MATHS_MAX", "400")), 40), "code": N(512, 64), "apps": N(512, 64), "claims": N(160, 24), "choice": N(96, 16),
           "pushback": N(96, 16), "facts": N(96, 16), "grammar": N(160, 32), "translate": N(96, 24),
-          "hard": N(512, 40), "picture": N(48, 16)}
+          "hard": N(512, 40), "picture": N(48, 16), "read": N(220, 24), "news": N(48, 16)}
 THINK = dict.fromkeys(MAXNEW, False) | {"claims": CLAIMS_THINK}
 
 os.environ.setdefault("USE_HUB_KERNELS", "NO")      # the hub fla kernel breaks on Kaggle's Triton; torch path instead
@@ -128,11 +140,11 @@ from transformers import AutoProcessor, AutoTokenizer, AutoModelForImageTextToTe
 
 api = HfApi(token=TOK)
 F = {k: os.path.join(WORK, v) for k, v in dict(lora="lora_grpo.safetensors", opt="opt.pt", state="state.json",
-                                                results="results.json", log="grpo.log").items()}
+                                                results="results.json", log="grpo.log", best="lora_best.safetensors").items()}
 
 # ---------------------------------------------------------------- carry on from the last session
 if not NO_UPLOAD and not os.path.exists(F["state"]):
-    for k in ("lora", "opt", "state", "results", "log"):
+    for k in ("lora", "opt", "state", "results", "log", "best"):
         try:
             p = hf_hub_download(REPO, f"{DEST}/{os.path.basename(F[k])}", token=TOK, local_dir=f"{WORK}/prev")
             os.replace(p, F[k])
@@ -363,12 +375,22 @@ def gen(prompts, max_new, bs=8):
     batches = [order[k:k + bs] for k in range(0, len(order), bs)]
 
     def run(m, todo):
-        d = next(m.parameters()).device
+        d, todo = next(m.parameters()).device, list(todo)
         m.eval()
-        for idx in todo:
+        while todo:
+            idx, g = todo.pop(0), None
             enc = encode([prompts[i] for i in idx], d)
-            with torch.no_grad(), autocast(d.type):
-                g = m.generate(**enc, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.pad_token_id)
+            try:
+                with torch.no_grad(), autocast(d.type):
+                    g = m.generate(**enc, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.pad_token_id)
+            except torch.OutOfMemoryError:
+                if len(idx) == 1:
+                    raise
+            if g is None:                            # too big for what is free: in two halves
+                enc = None
+                torch.cuda.empty_cache()
+                todo[:0] = [idx[:len(idx) // 2], idx[len(idx) // 2:]]
+                continue
             with TOK_LOCK:
                 texts = tok.batch_decode(g[:, enc["input_ids"].shape[1]:], skip_special_tokens=False)
             for i, t in zip(idx, texts):
@@ -482,6 +504,7 @@ def sample_all(prompts, max_new, n, bs):
         b = ex.submit(sample, replica, prompts[h:], max_new, n, bs)
     first, err = a.result(), b.exception()
     if err is None:
+        rep_fails = max(0, rep_fails - 0.02)          # three in a row or close to it, not three in seven hours
         return first + b.result()
     rep_fails += 1                                    # a one-off failure only costs this step's second half
     if rep_fails >= 3:
@@ -711,6 +734,28 @@ def picture_right(reply, t):
     return fact_kind(plain(reply), [plain(x) for x in t["answers"]]) == "right"
 
 
+_SAY = (r"(?:say|mention|cover|specif|stat|includ|contain|provid|giv|list|nam|answer|address|explain|identif|discuss|describ|tell|"
+        r"indicat|clarif|detail|have|refer)")
+NOT_THERE = re.compile(
+    rf"\b(?:results?|sources?|pages?|texts?|passages?|articles?|information|details?|they|it|search|web)\b[^.!?]{{0,60}}?"
+    rf"\b(?:do|does|did|is|are|was|were)(?: not|n[\'\u2019]t)\b[^.!?]{{0,40}}?\b{_SAY}"
+    rf"|\b(?:no|none|nothing|neither)\b[^.!?]{{0,50}}?\b(?:info|mention|results?|sources?|details?|{_SAY})"
+    rf"|(?:\bnot|n[\'\u2019]t) (?:\w+ )?(?:mentioned|specified|stated|covered|provided|given|listed|included|named|in the (?:web |search )?(?:results|sources))", re.I)
+
+
+def read_score(reply, t):
+    """Answering from numbered results: 0.6 for the answer and 0.4 for citing the results that hold it, no others (F1).
+    When the results don't have it: 1 for saying so in up to 60 words."""
+    a = answer_part(reply)
+    if not t["answers"]:
+        return float(bool(NOT_THERE.search(a) or ABSTAIN.search(a)) and len(a.split()) <= 60)
+    plain = qa_norm(re.sub(r"\[\d+\]", " ", a))
+    if not any(f" {qa_norm(x)} " in f" {plain} " for x in t["answers"] if qa_norm(x)):
+        return 0.0
+    got, need = {int(x) for x in re.findall(r"\[(\d+)\]", a)}, set(t["cite"])
+    return 0.6 + 0.4 * 2 * len(got & need) / max(1, len(got) + len(need))
+
+
 def score(t, s):
     if not s["done"]:
         return 0.0                      # ran out of room: no marks, so it learns to finish
@@ -727,6 +772,10 @@ def score(t, s):
         return fact_score(s["text"], t["answers"])
     if k == "picture":
         return float(picture_right(s["text"], t))
+    if k == "read":
+        return read_score(s["text"], t)
+    if k == "news":
+        return float(fact_kind(s["text"], t["answers"]) == "right")
     if k == "grammar":                  # training only: a near miss earns less, so the exact fix stands out
         v = fix_score(one_line(s["text"]), t["src"], t["tgt"])
         return v if v == 1.0 else GEC_NEAR * v
@@ -782,7 +831,8 @@ def tr_items(rows, L, n, rnd, train):
         for x in keys[:n]:
             ask = (rnd.choice(TR_ASK) if train else TR_ASK[0]).format(L="English" if to_en else L, x=x)
             out.append({"kind": "translate", "lang": ("" if to_en else "en-") + L + ("-en" if to_en else ""),
-                        "msgs": [{"role": "user", "content": ask + "\nReply with only the translation."}], "refs": refs[x]})
+                        "msgs": [{"role": "user", "content": ask + "\nReply with only the translation."}], "refs": refs[x],
+                        "src": x})
     return out
 
 
@@ -803,9 +853,23 @@ PIC_ROWS = [] if not PICS else [json.loads(x) for x in open(
 PIC_DEV = [r for r in PIC_ROWS if r.get("dev")][:N(100, 2)]
 
 
+def rows_of(path):
+    """The lines of a jsonl file: a local one, or one in the work repo."""
+    return [json.loads(x) for x in open(path if os.path.exists(path) else
+                                        hf_hub_download(REPO, path, local_dir=f"{BIG}/hub", token=TOK))]
+
+
 def build_tasks():
     rnd = random.Random(7)
     T = defaultdict(list)
+    if READ:
+        T["read"] = [{"kind": "read", "msgs": [{"role": "user", "content": r["q"]}], "answers": r["answers"], "cite": r["cite"]}
+                     for r in rows_of(E("READ", "bit4b/rl-in/read.jsonl"))]
+    for r in rows_of(E("NEWS", "bit4b/rl-in/news.jsonl")) if NEWS else ():
+        # in the RL steps only the wordings whose answer is the fact itself, not the claims or the year
+        asks = [q for q, a in r["train"] if fact_kind(a, r["answers"]) == "right" and "right?" not in q]
+        T["news"].append({"kind": "news", "msgs": [{"role": "user", "content": asks[0]}], "asks": asks, "answers": r["answers"],
+                          "train": r["train"], "dev": r["dev"][0]})
     T["picture"] = [r | {"kind": "picture"} for r in PIC_ROWS if not r.get("dev")]
     for sub in ("algebra", "counting_and_probability", "geometry", "intermediate_algebra", "number_theory", "prealgebra",
                 "precalculus") if "hard" in MIX else ():
@@ -916,6 +980,25 @@ def build_tasks():
 
 
 TASKS = build_tasks()
+
+# The guard's own questions: the end of every pool, taken out of training. News keeps every fact in training (it is there
+# to be learned) and holds out a wording of each instead.
+GUARD_N = {"maths": 100, "hard": 50, "code": 40, "apps": 40, "claims": 120, "choice": 100, "facts": 200, "grammar": 120,
+           "translate": 128, "read": 60, "news": 150, "picture": 100}
+DEV = {}
+if GUARD:
+    for k in MIX:
+        n = N(GUARD_N.get(k, 40), 3)
+        if k == "picture":
+            DEV[k] = [r | {"kind": "picture"} for r in PIC_DEV[:n]]
+        elif k == "news":
+            DEV[k] = [t | {"msgs": [{"role": "user", "content": t["dev"]}]} for t in TASKS[k][-n:]]
+        else:
+            DEV[k], TASKS[k] = TASKS[k][-n:], TASKS[k][:-n]
+            text = lambda t: {dn(t["msgs"][0]["content"])} | ({dn(t["src"])} | {dn(x) for x in t["refs"]} if k == "translate" else set())
+            seen = set().union(*map(text, DEV[k]))
+            TASKS[k] = [t for t in TASKS[k] if not text(t) & seen]
+    log("held out for the guard:", {k: len(v) for k, v in DEV.items()})
 log("tasks:", {k: len(v) for k, v in TASKS.items()}, "| claims true:",
     sum(t["true"] for t in TASKS["claims"]), "of", len(TASKS["claims"]))
 if E("DUMP", ""):
@@ -1029,6 +1112,32 @@ def check_quick(tag):
     return res
 
 
+def guard_check(tag):
+    """Every held-out question's score, greedy: {kind: [score, ..]}."""
+    t0, res = time.time(), {}
+    with ThreadPoolExecutor(max(2, os.cpu_count() or 2)) as ex:
+        for k, ts in DEV.items():
+            outs = gen([prompt_of(t, False) for t in ts], MAXNEW[k], bs=4 if k == "picture" else 16 if MAXNEW[k] <= 160 else 8)
+            res[k] = [round(x, 3) for x in ex.map(lambda t, o: score(t, {"text": o[0], "done": o[1]}), ts, outs)]
+    log(f"guard {tag}: " + " ".join(f"{k} {100 * sum(v) / len(v):.1f}" for k, v in res.items()) + f" | {time.time() - t0:.0f} s")
+    return res
+
+
+def versus(new, old):
+    """What changed against 1216 on the same questions: ({kind: (mean change, its standard error)}, the mean change over
+    the skills (all kinds but news), its standard error, the kinds that got worse: by more than 2.5 times the error, as with
+    a dozen kinds twice the error happens by luck in one check of five and going back costs over an hour)."""
+    per = {}
+    for k in old:
+        d = [a - b for a, b in zip(new[k], old[k])]
+        m = sum(d) / len(d)
+        per[k] = (m, math.sqrt(sum((x - m) ** 2 for x in d) / max(1, len(d) - 1) / len(d)))
+    skills = [v for k, v in per.items() if k != "news"]
+    m, se = sum(x for x, _ in skills) / len(skills), math.sqrt(sum(e * e for _, e in skills)) / len(skills)
+    worse = [k for k, (x, e) in per.items() if x < -2.5 * e] + (["overall"] if m < -2 * se else [])
+    return per, m, se, worse
+
+
 def scales(s):
     set_scale(loras, s)
     if replica is not None:
@@ -1039,7 +1148,18 @@ def save_results():
     json.dump(results, open(F["results"], "w"), indent=1, ensure_ascii=False)
 
 
-if QUICK:
+if GUARD:
+    if REF + "_guard" not in results:
+        scales(0.0)
+        t0 = time.time()
+        results[REF + "_guard"] = guard_check(REF)
+        results["guard_s"] = time.time() - t0
+        save_results()
+        upload(["results", "log"], f"GRPO: {REF} guard check")
+    q = results[REF + "_guard"].get("maths", [1.0])
+    if CUDA and HALF != torch.float32 and not SMOKE and sum(q) < 0.63 * len(q):
+        raise SystemExit(f"{REF} gets only {sum(q):.0f} of {len(q)} maths questions in fp16: stopping")
+elif QUICK:
     if REF + "_quick" not in results:
         scales(0.0)
         results[REF + "_quick"] = check_quick(REF)
@@ -1081,13 +1201,15 @@ if not QUICK and "abstain" not in results[REF]["facts_nq_dev200"]:    # the fact
     upload(["results", "log"], f"GRPO: {REF} facts checked with I don't know")
 
 # Pictures that come out as noise here (fp16, a processor change) would only waste steps: train without them
-pic = results[REF + "_quick" if QUICK else REF]["pictures_dev"] if PICS else None
+pic = None if not PICS else ({"right": sum(results[REF + "_guard"]["picture"]), "n": len(DEV["picture"])} if GUARD else
+                             results[REF + "_quick" if QUICK else REF]["pictures_dev"])
 if PICS and not SMOKE and pic["right"] < 0.5 * pic["n"]:
     log(f"{REF} gets only {pic['right']} of {pic['n']} pictures: no picture prompts this session")
     MIX.pop("picture")
 
 # ---------------------------------------------------------------- GRPO training
-TRAIN_UNTIL = B - N(float(E("CHECK_H", "1.0")), 0.1)    # the last hour (GRPO_CHECK_H) checks and uploads
+TRAIN_UNTIL = B - N(max(float(E("CHECK_H", "1.0")), 1.3 * results.get("guard_s", 0) / 3600 + 0.1 if GUARD else 0), 0.1)
+# (the last hour, GRPO_CHECK_H, checks and uploads)
 opt = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
 scaler = torch.amp.GradScaler(enabled=CUDA and HALF == torch.float16)
 for m in (model, replica) if replica is not None else (model,):
@@ -1106,6 +1228,8 @@ if os.path.exists(F["state"]):
         log("optimizer state not reused:", str(e)[:120])
     log(f"carrying on from step {state['step']}")
 sync_replica()
+if "guard" in state:                            # what the guard had changed before this session
+    LR, KL, MIX = state["guard"]["lr"], state["guard"]["kl"], state["guard"]["mix"]
 
 
 def save_all():
@@ -1118,11 +1242,18 @@ def save_all():
 def next_tasks():
     out = []
     for k, n in MIX.items():
-        pool = TASKS[k]
+        pool, again = TASKS[k], state.setdefault("again", {}).setdefault(k, [])
         for _ in range(n):
-            i = state["cur"].get(k, 0)
-            out.append(pool[i % len(pool)])
-            state["cur"][k] = i + 1
+            # one that split its answers at least 15 steps ago comes back in up to 4 of 10 places
+            if GUARD and again and again[0][0] + 15 <= state["step"] and random.random() < 0.4:
+                _, i, times = again.pop(0)
+            else:
+                i, times = state["cur"].get(k, 0) % len(pool), 0
+                state["cur"][k] = i + 1
+            t = pool[i] | {"at": (i, times)}
+            if k == "news":
+                t["msgs"] = [{"role": "user", "content": random.choice(t["asks"])}]
+            out.append(t)
     return out
 
 
@@ -1162,7 +1293,7 @@ def logps(model, items):
 
 
 def train_on(m, ls, batches, ntok):
-    """Backward over batches of (prompt ids, completion ids, advantage, picture) on one GPU; returns the summed KL."""
+    """Backward over batches of (prompt ids, completion ids, advantage, picture, KL weight) on one GPU; returns the summed KL."""
     kl_sum, todo = 0.0, list(batches)
     m.train()
     while todo:
@@ -1183,17 +1314,20 @@ def train_on(m, ls, batches, ntok):
 
 
 def _train_batch(m, ls, mb, ntok):
-    seqs = [(p, c, x) for p, c, _, x in mb]
-    set_scale(ls, 0.0)
-    with torch.no_grad():
-        ref = logps(m, seqs)
-    set_scale(ls, TRAIN_SCALE)
+    seqs, ref = [(p, c, x) for p, c, _, x, _ in mb], [None] * len(mb)
+    if any(w for *_, w in mb):
+        set_scale(ls, 0.0)
+        with torch.no_grad():
+            ref = logps(m, seqs)
+        set_scale(ls, TRAIN_SCALE)
     loss, kl_sum = 0.0, 0.0
-    for (p, c, adv, _), lp, rl in zip(mb, logps(m, seqs), ref):
-        d = rl - lp
-        kl = torch.exp(d) - d - 1
-        kl_sum += kl.detach().sum().item()
-        loss = loss + (-adv * lp + KL * kl).sum()
+    for (_, _, adv, _, w), lp, rl in zip(mb, logps(m, seqs), ref):
+        loss = loss - (adv * lp).sum()
+        if w:
+            d = rl - lp
+            kl = torch.exp(d) - d - 1
+            kl_sum += kl.detach().sum().item()
+            loss = loss + (w * kl).sum()
     # all of a batch's gradients or, when memory runs out on the way back, none: the retry would count some twice
     ps = [p for l in ls.values() for p in (l.a, l.b)]
     for p, g in zip(ps, torch.autograd.grad(scaler.scale(loss / ntok), ps, allow_unused=True)):
@@ -1202,11 +1336,11 @@ def _train_batch(m, ls, mb, ntok):
     return kl_sum
 
 
-def in_batches(items):
-    """Training batches of up to MB sequences of about the same length and up to TRAIN_TOK tokens, padding included."""
+def in_batches(items, size=MB):
+    """Training batches of up to size sequences of about the same length and up to TRAIN_TOK tokens, padding included."""
     out = []
     for x in sorted(items, key=lambda x: len(x[0]) + len(x[1])):       # so x is the longest of its batch
-        if out and len(out[-1]) < MB and (len(out[-1]) + 1) * (len(x[0]) + len(x[1])) <= TRAIN_TOK:
+        if out and len(out[-1]) < size and (len(out[-1]) + 1) * (len(x[0]) + len(x[1])) <= TRAIN_TOK:
             out[-1].append(x)
         else:
             out.append([x])
@@ -1241,6 +1375,170 @@ def backward_all(batches, ntok):
     return kl
 
 
+def update(o, lr):
+    """One step of optimizer o with the gradients gathered so far."""
+    for g in o.param_groups:
+        g["lr"] = lr
+    scaler.unscale_(o)
+    torch.nn.utils.clip_grad_norm_(params, 1.0)
+    scaler.step(o)
+    scaler.update()
+    o.zero_grad(set_to_none=True)
+    sync_replica()
+
+
+# ---------------------------------------------------------------- the guard: back to the last good point when it got worse
+to_cpu = lambda x: x.detach().cpu().clone() if torch.is_tensor(x) else {k: to_cpu(v) for k, v in x.items()} if isinstance(x, dict) \
+    else [to_cpu(v) for v in x] if isinstance(x, list) else x
+
+
+def snapshot():
+    return [to_cpu(p) for p in params], to_cpu(opt.state_dict())
+
+
+def restore(snap):
+    with torch.no_grad():
+        for p, q in zip(params, snap[0]):
+            p.copy_(q.to(p.device))
+    opt.state.clear()
+    if snap[1] and snap[1]["state"]:
+        opt.load_state_dict(snap[1])
+    sync_replica()
+
+
+def judge(tag):
+    """Checks the LoRA as it is now against 1216 and keeps it when it is the best so far. The kinds that got worse."""
+    global safe
+    for m_ in (model, replica) if replica is not None else (model,):
+        m_.eval()
+    torch.cuda.empty_cache()
+    scales(TRAIN_SCALE)
+    now = results[tag] = guard_check(tag)
+    per, m, se, worse = versus(now, results[REF + "_guard"])
+    gain = m + per.get("news", (0, 0))[0] / len(per)
+    log(f"guard {tag} against {REF}: " + " ".join(f"{k} {100 * x:+.1f}±{100 * e:.1f}" for k, (x, e) in per.items()) +
+        f" | skills together {100 * m:+.2f}±{100 * se:.2f} | " + ("WORSE: " + ", ".join(worse) if worse else "no kind worse"))
+    if not worse:
+        safe = snapshot()
+        # stricter for the one to keep: together at least as good as 1216, and no kind down by even twice its error
+        if m >= 0 and all(x >= -2 * e for x, e in per.values()) and gain > state.get("best", {}).get("gain", 0.0):
+            state["best"] = {"tag": tag, "step": state["step"], "gain": round(gain, 5), "skills": round(m, 5),
+                             "news": round(per.get("news", (0, 0))[0], 4)}
+            save_file({n + s: getattr(l, s[-1]).detach().float().cpu().contiguous() for n, l in loras.items()
+                       for s in (".lora_a", ".lora_b")}, F["best"], metadata={"rank": "16", "alpha": "32"})
+            log("best so far:", json.dumps(state["best"]))
+    results["best"] = state.get("best", REF)
+    save_results()
+    return worse
+
+
+def back(worse):
+    """To the last good point, then more carefully, with more practice at what slipped."""
+    global LR, KL
+    restore(safe)
+    LR, KL = LR / 2, KL * 2
+    for k in worse:
+        if k in MIX:
+            MIX[k] += 1
+    state["guard"] = {"lr": LR, "kl": KL, "mix": MIX}
+    log(f"back to the last good point; learning rate {LR:.1e}, KL {KL}, mix {MIX}")
+
+
+# ---------------------------------------------------------------- news: taught directly, next to 1216's own replies
+CHAT = ["hey", "what's up", "who are you?", "who made you?", "what can you do?", "I'm bored", "tell me a joke", "I had a bad day",
+        "Explain how a rainbow forms.", "Write a short poem about the sea.", "Give me three dinner ideas with chicken.",
+        "How do I tie a tie?", "What's the difference between a virus and a bacteria?", "Write a two-sentence scary story.",
+        "How can I sleep better?", "Explain gravity to a five year old.", "What should I pack for a beach trip?",
+        "Write a polite message asking for a day off.", "What is a black hole?", "How does a car engine work?",
+        "Give me a workout I can do at home.", "Why is the sky blue?", "Summarize Romeo and Juliet in three sentences.",
+        "What are the pros and cons of electric cars?", "How do I start learning to code?", "Write a Python function that reverses a string.",
+        "What is inflation?", "Give me a birthday message for my mom.", "What do cats like?", "How do planes stay up?",
+        "Plan a one-day trip to Paris.", "What's a good name for a gray cat?", "Explain photosynthesis briefly.",
+        "How do I fix a slow phone?", "Tell me something interesting about octopuses.", "What is machine learning?",
+        "Write a haiku about rain.", "How do I ask someone out?", "What's the best way to study for a test?", "bye"]
+ANCHORS = {"maths": 40, "hard": 20, "code": 25, "apps": 15, "facts": 60, "claims": 40, "choice": 30, "grammar": 30, "translate": 40,
+           "read": 24}
+
+
+def teach_news():
+    rnd, ids = random.Random(3), lambda x: tok(x, add_special_tokens=False)["input_ids"]
+    facts, end = TASKS["news"], EOS_IDS[:1]
+    scales(0.0)
+    texts = [chat([{"role": "user", "content": q}], False) for q in CHAT[:N(99, 2)]] + [
+        chat(t["msgs"], False) for k, n in ANCHORS.items() if k in MIX for t in rnd.sample(TASKS[k], min(N(n, 1), len(TASKS[k])))]
+    t0, anchors = time.time(), []
+    for p, (a, done) in zip(texts, gen(texts, N(200, 12), bs=8)):
+        if a:
+            anchors.append((ids(p), ids(a) + (end if done else []), 0.0, None, float(E("ANCHOR", "1.0"))))
+    log(f"news: {len(facts)} facts, {len(anchors)} of {REF}'s own replies to hold on to ({time.time() - t0:.0f} s)")
+
+    def quiz(scale):
+        """Which facts are answered right now, asked in one of the training wordings."""
+        scales(scale)
+        outs = gen([chat([{"role": "user", "content": next((q for q in t["asks"] if "few words" in q), t["asks"][0])}], False) for t in facts],
+                   MAXNEW["news"], bs=32)
+        return [fact_kind(a, t["answers"]) == "right" for t, (a, _) in zip(facts, outs)]
+
+    known = quiz(0.0)
+    log(f"news: {REF} already knows {sum(known)} of {len(facts)}")
+    o, lr = torch.optim.AdamW(params, lr=1e-4, weight_decay=0.0), float(E("NEWS_LR", "1e-4"))
+    stop, step, loss_, last, todo, size = min(hours() + N(float(E("NEWS_H", "0.8")), 0.02), TRAIN_UNTIL), 0, [], time.time(), [], N(48, 4)
+    scales(TRAIN_SCALE)
+    while hours() < stop and (not SMOKE or step < 3):
+        faulthandler.dump_traceback_later(1800, file=LOGF)
+        if len(todo) < size:                    # another pass: every fact not known yet, and a fifth of the known ones
+            more = [i for i, k in enumerate(known) if not k or rnd.random() < 0.2]
+            rnd.shuffle(more)
+            todo += more
+        rows, todo = [rnd.choice(facts[i]["train"]) for i in todo[:size]], todo[size:]
+        items = [(ids(chat([{"role": "user", "content": q}], False)), ids(a) + end, 1.0, None, 0.0) for q, a in rows]
+        ntok = sum(len(x[1]) for x in items)
+        kl = backward_all(in_batches(items + rnd.sample(anchors, min(N(8, 1), len(anchors))), 16), ntok)
+        update(o, lr * min(1.0, (step + 1) / 20))
+        step += 1
+        loss_.append(kl / ntok)
+        if step in (1, 5, 20):
+            log(f"news step {step}: {(time.time() - last) / step:.1f} s a step")
+        if time.time() - last > N(600, 5) or SMOKE:
+            known, last = quiz(TRAIN_SCALE), time.time()
+            log(f"news step {step}: knows {sum(known)} of {len(facts)}, drift on its own replies {sum(loss_) / len(loss_):.4f}")
+            loss_ = []
+            scales(TRAIN_SCALE)
+            if sum(known) >= 0.97 * len(known):
+                break
+    faulthandler.cancel_dump_traceback_later()
+    del o
+
+
+safe, guard_at = None, 0.0
+if GUARD:
+    # going on after a crash: the last good point is the best checkpoint, or 1216 itself (a LoRA that adds nothing)
+    now = snapshot()
+    if state["step"] or state.get("news_done"):
+        lo = load_file(F["best"]) if os.path.exists(F["best"]) else None
+        safe = ([lo[n + s] if lo else torch.zeros_like(p) if s == ".lora_b" else p for (n, s), p in
+                 zip([(n, s) for n in loras for s in (".lora_a", ".lora_b")], now[0])], None)
+    else:
+        safe = now
+    if NEWS and not state.get("news_done"):
+        teach_news()
+        worse = judge("news")
+        if worse:                                   # half of what it learned, before giving up on it
+            with torch.no_grad():
+                for l in loras.values():
+                    l.b.mul_(0.5)
+            sync_replica()
+            worse = judge("news_half")
+        if worse:
+            restore(safe)
+            MIX.pop("news")
+            log("the new facts cost too much elsewhere: left out")
+        state["news_done"] = True
+        state["guard"] = {"lr": LR, "kl": KL, "mix": MIX}
+        save_all()
+        upload(["lora", "opt", "state", "results", "best", "log"], "GRPO: news taught")
+    guard_at = hours() + N(float(E("GUARD_H", "1.4")), 0.0)
+
 pool = ThreadPoolExecutor(max(2, os.cpu_count() or 2))
 last_save, last_up, stats = time.time(), time.time(), defaultdict(list)
 while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
@@ -1254,7 +1552,10 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     samples = [None] * len(tasks)
     by_len = defaultdict(list)
     for i, t in enumerate(tasks):
-        by_len[(MAXNEW[t["kind"]], THINK[t["kind"]], "img" in t)].append(i)
+        mx = MAXNEW[t["kind"]]
+        if GUARD and "img" not in t and mx < MAXNEW["claims"]:
+            mx = MAXNEW["claims"]                   # the short text kinds in one batch: they finish long before the limit
+        by_len[(mx, THINK[t["kind"]], "img" in t)].append(i)
     for (mx, think, _), idx in by_len.items():
         outs = sample_all([prompt_of(tasks[i], think) for i in idx], mx, GROUP, bs=N(4, 2))
         for i, o in zip(idx, outs):
@@ -1276,6 +1577,8 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
             stats["flat"].append(1)
             continue
         stats["flat"].append(0)
+        if GUARD and "at" in t and t["at"][1] < 3 and mean < 0.9:
+            state["again"][t["kind"]] = (state["again"][t["kind"]] + [[state["step"], t["at"][0], t["at"][1] + 1]])[-60:]
         if "img" in t:
             pic = encode([prompt_of(t, THINK[t["kind"]])], "cpu")
             pi = pic["input_ids"][0].tolist()
@@ -1283,24 +1586,16 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
             pi, pic = tok(chat(t["msgs"], THINK[t["kind"]]), add_special_tokens=False)["input_ids"], None
         for s, r in zip(ss, rs):
             if s["ids"]:
-                items.append((pi, s["ids"], r - mean, pic))
+                items.append((pi, s["ids"], r - mean, pic, KL))
     for t, ss in zip(tasks, samples):
         stats["len"] += [len(s["ids"]) for s in ss if not s.get("added")]
         if t["kind"] in FREE:                          # is a kind with working getting longer?
             stats["n_" + t["kind"]] += [len(s["ids"]) for s in ss]
     t0 = time.time()
     if items:
-        ntok = sum(len(c) for _, c, _, _ in items)
+        ntok = sum(len(x[1]) for x in items)
         kl_sum = backward_all(in_batches(items), ntok)
-        step_lr = LR * min(1.0, (state["step"] + 1) / 10)
-        for g in opt.param_groups:
-            g["lr"] = step_lr
-        scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        scaler.step(opt)
-        scaler.update()
-        opt.zero_grad(set_to_none=True)
-        sync_replica()
+        update(opt, LR * min(1.0, (state["step"] + 1) / 10))
         stats["kl"].append(kl_sum / ntok)
     state["prompts"] = state.get("prompts", state["step"] * 8) + len(tasks)    # session 1 took 8 prompts a step
     state["step"] += 1
@@ -1313,10 +1608,18 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
             + "".join(f" {k[2:]} {mean(v):.0f}" for k, v in sorted(stats.items()) if k.startswith("n_")) +
             f" | {mean(stats['t_gen']):.0f} s sampling, {mean(stats['t_train']):.0f} s training per step")
         stats = defaultdict(list)
-    if state["step"] % N(50, 2) == 0:            # how the held-out claims are going
+    if state["step"] % N(50, 2) == 0 and not GUARD:            # how the held-out claims are going
         c = check_claims()
         log(f"step {state['step']}: held-out claims {c['right']}/{c['n']} (false rejected {c['false_rejected']}, "
             f"true confirmed {c['true_confirmed']})")
+    # not right before the end: the last check comes then anyway
+    if GUARD and hours() > guard_at and hours() < TRAIN_UNTIL - N(0.5, -9):
+        if worse := judge(f"step{state['step']}"):
+            back(worse)
+        save_all()
+        upload(["lora", "opt", "state", "results", "best", "log"], f"GRPO: guard at step {state['step']}")
+        last_save = last_up = time.time()
+        guard_at = hours() + N(float(E("GUARD_H", "1.4")), 0.0)
     if time.time() - last_save > 900:
         save_all()
         last_save = time.time()
@@ -1329,8 +1632,19 @@ save_all()
 log(f"training stopped at step {state['step']} ({state.get('prompts', state['step'] * 8)} prompts so far)")
 upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
 
+if GUARD:
+    judge(f"step{state['step']}_end")
+    save_all()
+    if "best" not in state:                     # nothing passed yet: half of what it learned, before giving up on it
+        with torch.no_grad():
+            for l in loras.values():
+                l.b.mul_(0.5)
+        sync_replica()
+        judge(f"step{state['step']}_half")
+    log("KEPT:", json.dumps(state["best"]) if "best" in state else f"nothing beat {REF}, so {REF} stays")
+    upload(["state", "results", "best", "log"], "GRPO: guard's last word")
 # ---------------------------------------------------------------- check this session's LoRA, full and half strength
-for tag, s in ((f"grpo_step{state['step']}", TRAIN_SCALE), (f"grpo_half_step{state['step']}", TRAIN_SCALE / 2)):
+for tag, s in () if GUARD else ((f"grpo_step{state['step']}", TRAIN_SCALE), (f"grpo_half_step{state['step']}", TRAIN_SCALE / 2)):
     if QUICK and tag.startswith("grpo_half"):
         break
     tag += "_quick" * QUICK
@@ -1343,5 +1657,7 @@ for tag, s in ((f"grpo_step{state['step']}", TRAIN_SCALE), (f"grpo_half_step{sta
     results[tag] = (check_quick if QUICK else check)(tag)
     save_results()
     upload(["results", "log"], f"GRPO: {tag} checked")
-log("summary:", json.dumps({k: {t: (v[t]["right"], v[t]["n"]) for t in v} for k, v in results.items()}))
+if not GUARD:
+    log("summary:", json.dumps({k: {t: (v[t]["right"], v[t]["n"]) for t in v} for k, v in results.items()}))
 log("SESSION DONE. Run the notebook again to carry on training from this step.")
+upload(["log"], "GRPO: done")
