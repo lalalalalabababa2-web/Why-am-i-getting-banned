@@ -69,7 +69,6 @@ import base64, faulthandler, io, json, math, os, random, re, subprocess, sys, te
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")     # before torch is imported
 T0 = time.time()
 SMOKE = os.environ.get("SMOKE") == "1"
 B = float(os.environ.get("BUDGET_H", "0.3" if SMOKE else "11.3"))
@@ -176,11 +175,13 @@ def upload(keys, msg):
         log("replaced versions not freed:", type(e).__name__, str(e)[:200])
 
 
-# The log goes up every 15 minutes whatever the main loop is doing, and a crash uploads its traceback: a session
+# The log goes up after a minute (so a run that never started can be told from one that did) and every 15 minutes whatever the main loop is doing, and a crash uploads its traceback: a session
 # that dies or hangs on Kaggle shows why in the work repo, not only in the notebook's own output.
 def _heartbeat():
+    wait = 60
     while True:
-        time.sleep(900)
+        time.sleep(wait)
+        wait = 900
         try:
             api.upload_file(path_or_fileobj=F["log"], path_in_repo=f"{DEST}/grpo.log", repo_id=REPO,
                             commit_message="GRPO: log")
