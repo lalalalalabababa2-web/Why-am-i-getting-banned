@@ -59,6 +59,9 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
             of Bit's usual length keeps full marks and only a longer one loses some
   GRPO_IDK_ADD=0: no "I don't know." is put into the facts groups (with it, a CPU round came to abstain on nearly
             everything; 1216 already says it on its own, so its own samples carry the reward)
+  GRPO_QUICK=1: a short run (about 2 h). Instead of the full checks, which take most of an hour, 1216 and the trained
+            LoRA get 60 GSM8K test questions and 48 held-out pictures; results.json names them <tag>_quick, so a later
+            full session still runs its own full check of 1216
   GRPO_DUMP=FILE: write the training tasks to FILE and stop (for the overlap check against the tests)
 Both T4s sample, train (gradients summed on the first) and answer the checks. BIG: the folder for downloads (WORK).
 """
@@ -84,6 +87,7 @@ N = (lambda big, small: small if SMOKE else big)
 E = lambda k, d: os.environ.get("GRPO_" + k, d)     # settings: GRPO_LR, GRPO_GROUP, GRPO_KL, GRPO_TEMP, GRPO_MB
 BASE_DIR = E("BASE", "")       # a model folder in the work repo to start from instead of v2.1 (Bit 4B: bit4b/base)
 REF = E("REF", "base" if BASE_DIR else "v2.1")      # the starting model's name in results.json
+QUICK = E("QUICK", "0") == "1"                        # a short run: small checks, so most of it is training
 CLAIMS_THINK = E("CLAIMS_THINK", "1") == "1"        # claims with thinking on (Bit 2B Liquid) or off (Bit 4B)
 LR, GROUP, KL = float(E("LR", "3e-5")), int(E("GROUP", N(8, 2))), float(E("KL", "0.04"))
 TEMP, MB = float(E("TEMP", "0.9")), int(E("MB", "4"))
@@ -925,15 +929,19 @@ def check_claims():
             "true_confirmed": sum(r["ok"] for r in rows if r["true"]), "rows": rows}
 
 
-def check(tag):
-    res = {"claims": check_claims()}
-    log(tag, "claims", res["claims"]["right"], "/", res["claims"]["n"])
-    gs = table("openai/gsm8k", "main/", ("test",))[:N(150, 2)]
+def check_maths(tag, n):
+    gs = table("openai/gsm8k", "main/", ("test",))[:n]
     outs = gen([chat([{"role": "user", "content": r["question"]}], False) for r in gs], N(512, 48))
     ok = sum(gsm_value(a) is not None and abs(gsm_value(a) - float(r["answer"].split("####")[-1].strip().replace(",", ""))) < 1e-6
              for r, (a, _) in zip(gs, outs))
-    res["gsm8k_test_first150_no_think"] = {"right": ok, "n": len(gs)}
     log(tag, "GSM8K", ok, "/", len(gs))
+    return {"right": ok, "n": len(gs)}
+
+
+def check(tag):
+    res = {"claims": check_claims()}
+    log(tag, "claims", res["claims"]["right"], "/", res["claims"]["n"])
+    res["gsm8k_test_first150_no_think"] = check_maths(tag, N(150, 2))
     he = table("openai/openai_humaneval", "openai_humaneval/", ("test",))[:N(164, 2)]
     outs = gen([chat([{"role": "user", "content": CODE_ASK.format(p=r["prompt"])}], False) for r in he], N(512, 48))
     ok = sum(run_code(r["prompt"] + "\n\n" + code_block(a) + "\n\n" + r["test"] + f"\n\ncheck({r['entry_point']})\n")
@@ -976,12 +984,21 @@ def check_more(tag):
     return res
 
 
-def check_pictures(tag):
+def check_pictures(tag, n=None):
     """The held-out picture questions, greedy."""
-    outs = gen([prompt_of(t, False) for t in PIC_DEV], N(48, 16), bs=4)
-    ok = sum(picture_right(a, t) for t, (a, _) in zip(PIC_DEV, outs))
-    log(tag, "pictures (held out)", ok, "/", len(PIC_DEV))
-    return {"right": ok, "n": len(PIC_DEV)}
+    dev = PIC_DEV[:n]
+    outs = gen([prompt_of(t, False) for t in dev], N(48, 16), bs=4)
+    ok = sum(picture_right(a, t) for t, (a, _) in zip(dev, outs))
+    log(tag, "pictures (held out)", ok, "/", len(dev))
+    return {"right": ok, "n": len(dev)}
+
+
+def check_quick(tag):
+    """GRPO_QUICK: enough to see that the GPUs answer properly and that training did no obvious harm."""
+    res = {"gsm8k_test_no_think": check_maths(tag, N(60, 2))}
+    if PICS:
+        res["pictures_dev"] = check_pictures(tag, N(48, 2))
+    return res
 
 
 def scales(s):
@@ -994,7 +1011,16 @@ def save_results():
     json.dump(results, open(F["results"], "w"), indent=1, ensure_ascii=False)
 
 
-if REF not in results:
+if QUICK:
+    if REF + "_quick" not in results:
+        scales(0.0)
+        results[REF + "_quick"] = check_quick(REF)
+        save_results()
+        upload(["results", "log"], f"GRPO: {REF} quick check")
+    q = results[REF + "_quick"]["gsm8k_test_no_think"]
+    if CUDA and HALF != torch.float32 and not SMOKE and q["right"] < 0.63 * q["n"]:
+        raise SystemExit(f"{REF} gets only {q['right']} of {q['n']} maths questions in fp16: stopping")
+elif REF not in results:
     scales(0.0)
     results[REF] = check(REF)
     # fp16 on a T4 is untested for this model: if v2.1 scores far below its CPU numbers (GSM8K 118 of 150), the
@@ -1015,20 +1041,21 @@ if REF not in results:
         results[REF] = check(REF)
     save_results()
     upload(["results", "log"], f"GRPO: {REF} checked")
-if "facts_nq_dev200" not in results[REF]:          # checks added in session 2: v2.1's numbers for them
+if not QUICK and "facts_nq_dev200" not in results[REF]:          # checks added in session 2: v2.1's numbers for them
     scales(0.0)
     results[REF].update(check_more(REF))
     save_results()
     upload(["results", "log"], f"GRPO: {REF} checked on facts, grammar and translation")
-if "abstain" not in results[REF]["facts_nq_dev200"]:    # the facts check counts "I don't know" from round 2 on
+if not QUICK and "abstain" not in results[REF]["facts_nq_dev200"]:    # the facts check counts "I don't know" from round 2 on
     scales(0.0)
     results[REF]["facts_nq_dev200"] = check_facts(REF)
     save_results()
     upload(["results", "log"], f"GRPO: {REF} facts checked with I don't know")
 
 # Pictures that come out as noise here (fp16, a processor change) would only waste steps: train without them
-if PICS and not SMOKE and results[REF]["pictures_dev"]["right"] < 0.5 * len(PIC_DEV):
-    log(f"{REF} gets only {results[REF]['pictures_dev']['right']} of {len(PIC_DEV)} pictures: no picture prompts this session")
+pic = results[REF + "_quick" if QUICK else REF]["pictures_dev"] if PICS else None
+if PICS and not SMOKE and pic["right"] < 0.5 * pic["n"]:
+    log(f"{REF} gets only {pic['right']} of {pic['n']} pictures: no picture prompts this session")
     MIX.pop("picture")
 
 # ---------------------------------------------------------------- GRPO training
@@ -1259,13 +1286,16 @@ upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
 
 # ---------------------------------------------------------------- check this session's LoRA, full and half strength
 for tag, s in ((f"grpo_step{state['step']}", TRAIN_SCALE), (f"grpo_half_step{state['step']}", TRAIN_SCALE / 2)):
+    if QUICK and tag.startswith("grpo_half"):
+        break
+    tag += "_quick" * QUICK
     if tag in results:
         continue
     if hours() > B - N(0.45, 0.02) and tag.startswith("grpo_half"):
         log("no time left for", tag)
         break
     scales(s)
-    results[tag] = check(tag)
+    results[tag] = (check_quick if QUICK else check)(tag)
     save_results()
     upload(["results", "log"], f"GRPO: {tag} checked")
 log("summary:", json.dumps({k: {t: (v[t]["right"], v[t]["n"]) for t in v} for k, v in results.items()}))
