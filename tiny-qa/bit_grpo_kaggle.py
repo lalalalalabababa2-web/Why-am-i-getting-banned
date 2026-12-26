@@ -69,6 +69,7 @@ import base64, faulthandler, io, json, math, os, random, re, subprocess, sys, te
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")     # before torch is imported
 T0 = time.time()
 SMOKE = os.environ.get("SMOKE") == "1"
 B = float(os.environ.get("BUDGET_H", "0.3" if SMOKE else "11.3"))
@@ -189,7 +190,7 @@ def _heartbeat():
 
 def _died(t, e, tb):
     log("STOPPED:", "".join(traceback.format_exception(t, e, tb)))
-    upload(["log"], "GRPO: log (stopped)")
+    upload(["lora", "opt", "state", "log"], "GRPO: stopped")       # the last save (every 15 min) goes up too, when there is one
     sys.__excepthook__(t, e, tb)
 
 
@@ -387,22 +388,46 @@ def gen(prompts, max_new, bs=8):
     return out
 
 
+# Prompt tokens read at once while sampling (sequences x the longest prompt). A T4 has about 5 GB beside the model, and
+# 4 long coding prompts x 8 answers, 26k tokens or more, ran out of it in the prefill.
+FILL = int(E("FILL", "12000"))
+
+
 def sample(m, prompts, max_new, n, bs):
-    """n sampled replies per prompt from model m (its own device): [[{"ids", "text", "done"}]]."""
+    """n sampled replies per prompt from model m (its own device): [[{"ids", "text", "done"}]]. Batches that are too
+    big, or that run out of memory all the same, are halved: fewer prompts, then fewer answers at a time."""
     d = next(m.parameters()).device
-    out = [None] * len(prompts)
+    out = [[] for _ in prompts]
     order = sorted(range(len(prompts)), key=lambda i: plen(prompts[i]))
     m.eval()
-    for k in range(0, len(order), bs):
-        idx = order[k:k + bs]
-        enc = encode([prompts[i] for i in idx], d)
-        with torch.no_grad(), autocast(d.type):
-            g = m.generate(**enc, max_new_tokens=max_new, num_return_sequences=n, do_sample=True, temperature=TEMP,
-                           top_p=1.0, top_k=0, repetition_penalty=1.0, pad_token_id=tok.pad_token_id, eos_token_id=EOS_IDS)
-        comp = g[:, enc["input_ids"].shape[1]:].tolist()
+    todo = [(order[k:k + bs], n) for k in range(0, len(order), bs)]
+    while todo:
+        idx, r = todo.pop(0)
+        half = ([(idx[:len(idx) // 2], r), (idx[len(idx) // 2:], r)] if len(idx) > 1 else [(idx, r // 2), (idx, r - r // 2)])
+        enc = encode([prompts[i] for i in idx], "cpu")
+        start = enc["input_ids"].shape[1]
+        if start * len(idx) * r > FILL and len(idx) * r > 1:
+            todo[:0] = half
+            continue
+        comp = None
+        try:
+            enc = enc.to(d)
+            with torch.no_grad(), autocast(d.type):
+                comp = m.generate(**enc, max_new_tokens=max_new, num_return_sequences=r, do_sample=True, temperature=TEMP,
+                                  top_p=1.0, top_k=0, repetition_penalty=1.0, pad_token_id=tok.pad_token_id,
+                                  eos_token_id=EOS_IDS)[:, start:].tolist()
+        except torch.OutOfMemoryError:
+            if len(idx) * r == 1:
+                raise
+        if comp is None:                             # out here, so the failed batch's memory is free to go
+            enc = None
+            torch.cuda.empty_cache()
+            log(f"out of GPU memory sampling {len(idx)} prompts x {r} answers of {start} tokens: halved")
+            todo[:0] = half
+            continue
         for j, i in enumerate(idx):
             res = []
-            for c in comp[j * n:(j + 1) * n]:
+            for c in comp[j * r:(j + 1) * r]:
                 ids, done = [], False
                 for t in c:
                     ids.append(t)
@@ -414,7 +439,7 @@ def sample(m, prompts, max_new, n, bs):
                 with TOK_LOCK:
                     text = tok.decode(ids, skip_special_tokens=False)
                 res.append({"ids": ids, "text": strip_end(text), "done": done})
-            out[i] = res
+            out[i] += res
     return out
 
 
@@ -451,17 +476,19 @@ def sample_all(prompts, max_new, n, bs):
     if replica is None or len(prompts) < 2:
         return sample(model, prompts, max_new, n, bs)
     h = len(prompts) // 2
-    try:
-        with ThreadPoolExecutor(2) as ex:
-            a = ex.submit(sample, model, prompts[:h], max_new, n, bs)
-            b = ex.submit(sample, replica, prompts[h:], max_new, n, bs)
-            return a.result() + b.result()
-    except Exception as e:
-        rep_fails += 1                                # a one-off failure only costs this step's second half
-        if rep_fails >= 3:
-            replica = None
-        log("second GPU failed" + (", carrying on with one:" if replica is None else " this step:"), str(e)[:200])
-        return sample(model, prompts, max_new, n, bs)
+    with ThreadPoolExecutor(2) as ex:
+        a = ex.submit(sample, model, prompts[:h], max_new, n, bs)
+        b = ex.submit(sample, replica, prompts[h:], max_new, n, bs)
+    first, err = a.result(), b.exception()
+    if err is None:
+        return first + b.result()
+    rep_fails += 1                                    # a one-off failure only costs this step's second half
+    if rep_fails >= 3:
+        replica = None
+    log("second GPU failed" + (", carrying on with one:" if replica is None else " this step:"), str(err)[:200])
+    a = b = err = None                                # the error holds on to the memory of the call that failed
+    torch.cuda.empty_cache()
+    return first + sample(model, prompts[h:], max_new, n, bs)
 
 
 # ---------------------------------------------------------------- checkers
@@ -1098,6 +1125,9 @@ def next_tasks():
     return out
 
 
+TRAIN_TOK = int(E("TRAIN_TOK", "4096"))
+
+
 def logps(model, items):
     """Per-token log-probs of each completion under the model as it is set now; items: [(prompt ids, completion ids,
     the picture's inputs or None)]."""
@@ -1141,7 +1171,7 @@ def train_on(m, ls, batches, ntok):
         except torch.OutOfMemoryError:
             if len(mb) == 1:
                 raise
-            todo[:0] = [[x] for x in mb]             # it runs out at the head, before any LoRA has a gradient
+            todo[:0] = [[x] for x in mb]
             oom = True
         else:
             oom = False
@@ -1163,8 +1193,23 @@ def _train_batch(m, ls, mb, ntok):
         kl = torch.exp(d) - d - 1
         kl_sum += kl.detach().sum().item()
         loss = loss + (-adv * lp + KL * kl).sum()
-    scaler.scale(loss / ntok).backward()
+    # all of a batch's gradients or, when memory runs out on the way back, none: the retry would count some twice
+    ps = [p for l in ls.values() for p in (l.a, l.b)]
+    for p, g in zip(ps, torch.autograd.grad(scaler.scale(loss / ntok), ps, allow_unused=True)):
+        if g is not None:
+            p.grad = g if p.grad is None else p.grad + g
     return kl_sum
+
+
+def in_batches(items):
+    """Training batches of up to MB sequences of about the same length and up to TRAIN_TOK tokens, padding included."""
+    out = []
+    for x in sorted(items, key=lambda x: len(x[0]) + len(x[1])):       # so x is the longest of its batch
+        if out and len(out[-1]) < MB and (len(out[-1]) + 1) * (len(x[0]) + len(x[1])) <= TRAIN_TOK:
+            out[-1].append(x)
+        else:
+            out.append([x])
+    return out
 
 
 def backward_all(batches, ntok):
@@ -1245,8 +1290,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     t0 = time.time()
     if items:
         ntok = sum(len(c) for _, c, _, _ in items)
-        items.sort(key=lambda x: len(x[0]) + len(x[1]))
-        kl_sum = backward_all([items[k:k + MB] for k in range(0, len(items), MB)], ntok)
+        kl_sum = backward_all(in_batches(items), ntok)
         step_lr = LR * min(1.0, (state["step"] + 1) / 10)
         for g in opt.param_groups:
             g["lr"] = step_lr
