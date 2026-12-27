@@ -8,6 +8,7 @@ two different answers in Wikidata, a re-release dated as new, a future date, or 
     python3 -I bit_news_data.py facts  RAW_DIR              RAW_DIR/facts.json, unchecked
     python3 -I bit_news_data.py verify RAW_DIR              RAW_DIR/checked.json, the ones Wikipedia backs
     python3 -I bit_news_data.py write  RAW_DIR OUT_JSONL    questions and answers
+LESS=0.5 before "pull" also takes less known ones (half the language editions).
 
 Lines of OUT_JSONL: {"id", "type", "n" (language editions, a stand-in for how well known it is), "answers": [accepted],
 "train": [[question, answer], ..], "dev": [question, ..]}. The "dev" wordings are never trained on: the check asks those."""
@@ -30,6 +31,7 @@ SEEN = {("death", "Warren Buffett"), ("death", "Michael Caine"), ("winner", "Wor
         ("place", "World Chess Championship 2026"), ("award", "Booker Prize"), ("award", "Nobel Peace Prize"),
         ("award", "Nobel Prize in Chemistry"), ("award", "Nobel Prize in Physiology or Medicine"), ("award", "Nobel Prize in Physics"),
         ("award", "Nobel Prize in Economics")}
+LESS = float(os.environ.get("LESS", "1"))      # 0.5: also what only half as many Wikipedias have an article on
 UA = {"User-Agent": "offline-dataset-builder/1.0"}
 SNAP = "omarkamali/wikipedia-monthly", "20261001/en"
 SNAP_DAY, TODAY = "2026-09-25", datetime.date.today().isoformat()
@@ -64,7 +66,7 @@ def queries():
             b = (y + (m == 12), m % 12 + 1)
             rng = (f'hint:Prior hint:rangeSafe true. FILTER(?d>="{y}-{m:02d}-01T00:00:00Z"^^xsd:dateTime && '
                    f'?d<"{b[0]}-{b[1]:02d}-01T00:00:00Z"^^xsd:dateTime)')
-            day = lambda p, n: (f'hint:Query hint:optimizer "None". ?e wdt:{p} ?d. {rng} ?e wikibase:sitelinks ?n. FILTER(?n>={n}) ')
+            day = lambda p, n: (f'hint:Query hint:optimizer "None". ?e wdt:{p} ?d. {rng} ?e wikibase:sitelinks ?n. FILTER(?n>={round(n * LESS)}) ')
             prec = lambda p: f"?e p:{p}/psv:{p} ?dv. ?dv wikibase:timeValue ?d; wikibase:timePrecision ?prec."
             k = f"{y}-{m:02d}"
             J["deaths__" + k] = (f'SELECT ?e ?t ?d ?prec ?n ?desc WHERE {{ {day("P570", 65)} {prec("P570")} {PAGE} OPTIONAL {{ '

@@ -83,6 +83,9 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
   GRPO_GEC_MIN (0.15): only grammar pairs with at least that share of their words changed; GRPO_GEC_H (0.4) hours of them
             are taught directly before the RL steps, and stay only if grammar went up and nothing else got worse
   GRPO_NEWS_H=0: the news is not taught (the starting model has it)
+  GRPO_NEWS_HOLD "read:150,..." how many of the starting model's own right replies of a kind the news lesson holds on to, and
+            GRPO_NEWS_ANCHORS (8) how many of all it holds on to go into each step
+  GRPO_CODE a file of more coding problems (bit_rl_code.py), GRPO_CODE_GUARD (60) of them for the guard
   GRPO_BS (4): prompts sampled at once; a size that ran out of memory is not tried again
   GRPO_DUMP=FILE: write the training tasks to FILE and stop (for the overlap check against the tests)
 Both T4s sample, train (gradients summed on the first) and answer the checks. BIG: the folder for downloads (WORK).
@@ -1027,13 +1030,22 @@ if GUARD:
         n = N(GUARD_N.get(k, 40), 3)
         if k == "picture":
             DEV[k] = [r | {"kind": "picture"} for r in PIC_DEV[:n]]
-        elif k == "news":
-            DEV[k] = [t | {"msgs": [{"role": "user", "content": t["dev"]}]} for t in TASKS[k][-n:]]
+        elif k == "news":                                  # spread over the pool, which has the best known facts first
+            DEV[k] = [t | {"msgs": [{"role": "user", "content": t["dev"]}]} for t in TASKS[k][::max(1, len(TASKS[k]) // n)][:n]]
         else:
             DEV[k], TASKS[k] = TASKS[k][-n:], TASKS[k][:-n]
             text = lambda t: {dn(t["msgs"][0]["content"])} | ({dn(t["src"])} | {dn(x) for x in t["refs"]} if k == "translate" else set())
             seen = set().union(*map(text, DEV[k]))
             TASKS[k] = [t for t in TASKS[k] if not text(t) & seen]
+if E("CODE", "") and "code" in MIX:                   # more coding problems (bit_rl_code.py), after the split: it stays what it was
+    more = rows_of(E("CODE", ""))
+    n = N(int(E("CODE_GUARD", "60")), 2) if GUARD else 0
+    if n:
+        DEV["code"] += more[-n:]
+        more = more[:-n]
+    TASKS["code"] += more
+    random.Random(12).shuffle(TASKS["code"])
+if GUARD:
     log("held out for the guard:", {k: len(v) for k, v in DEV.items()})
 
 
@@ -1518,16 +1530,17 @@ ANCHORS = {"maths": 40, "hard": 20, "code": 25, "apps": 15, "facts": 60, "claims
            "read": 24}
 
 
-def own_replies(rnd, but):
-    """The starting model's own replies to other prompts (not of the kind being taught), as training items that hold it there."""
+def own_replies(rnd, but, more={}):
+    """The starting model's own replies to other prompts (not of the kind being taught), as training items that hold it there.
+    more: {kind: how many instead of ANCHORS'}; of those kinds only the right replies are kept."""
     ids, end = lambda x: tok(x, add_special_tokens=False)["input_ids"], EOS_IDS[:1]
     scales(0.0)
-    texts = [chat([{"role": "user", "content": q}], False) for q in CHAT[:N(99, 2)]] + [
-        chat(t["msgs"], False) for k, n in ANCHORS.items() if k in MIX and k != but
+    asks = [(None, chat([{"role": "user", "content": q}], False)) for q in CHAT[:N(99, 2)]] + [
+        (t if k in more else None, chat(t["msgs"], False)) for k, n in (ANCHORS | more).items() if k in MIX and k != but
         for t in rnd.sample(TASKS[k], min(N(n, 1), len(TASKS[k])))]
-    t0, anchors = time.time(), []
-    for p, (a, done) in zip(texts, gen(texts, N(200, 12), bs=8)):
-        if a:
+    t0, anchors, texts = time.time(), [], [p for _, p in asks]
+    for (t, p), (a, done) in zip(asks, gen(texts, N(200, 12), bs=8)):
+        if a and (t is None or SMOKE or score(t, {"text": a, "done": done}) >= 0.999):
             anchors.append((ids(p), ids(a) + (end if done else []), 0.0, None, float(E("ANCHOR", "1.0"))))
     log(f"{but}: {len(anchors)} of {REF}'s own replies to hold on to ({time.time() - t0:.0f} s)")
     return anchors
@@ -1567,7 +1580,8 @@ def teach_grammar():
 def teach_news():
     rnd, ids = random.Random(3), lambda x: tok(x, add_special_tokens=False)["input_ids"]
     facts, end = TASKS["news"], EOS_IDS[:1]
-    anchors = own_replies(rnd, "news")
+    # reading web pages is what the lesson costs first (it starts to answer from memory): most replies to hold on to are those
+    anchors = own_replies(rnd, "news", {k: int(v) for k, v in (x.split(":") for x in E("NEWS_HOLD", "").split(",") if x)})
 
     def quiz(scale):
         """Which facts are answered right now, asked in one of the training wordings."""
@@ -1579,7 +1593,8 @@ def teach_news():
     known = quiz(0.0)
     log(f"news: {REF} already knows {sum(known)} of {len(facts)}")
     o, lr = torch.optim.AdamW(params, lr=1e-4, weight_decay=0.0), float(E("NEWS_LR", "1e-4"))
-    stop, step, loss_, last, todo, size = min(hours() + N(float(E("NEWS_H", "0.8")), 0.02), TRAIN_UNTIL), 0, [], time.time(), [], N(48, 4)
+    start = hours()
+    stop, step, loss_, last, todo, size = min(start + N(float(E("NEWS_H", "0.8")), 0.02), TRAIN_UNTIL), 0, [], time.time(), [], N(48, 4)
     scales(TRAIN_SCALE)
     while hours() < stop and (not SMOKE or step < 3):
         faulthandler.dump_traceback_later(1800, file=LOGF)
@@ -1590,8 +1605,9 @@ def teach_news():
         rows, todo = [rnd.choice(facts[i]["train"]) for i in todo[:size]], todo[size:]
         items = [(ids(chat([{"role": "user", "content": q}], False)), ids(a) + end, 1.0, None, 0.0) for q, a in rows]
         ntok = sum(len(x[1]) for x in items)
-        kl = backward_all(in_batches(items + rnd.sample(anchors, min(N(8, 1), len(anchors))), 16), ntok)
-        update(o, lr * min(1.0, (step + 1) / 20))
+        kl = backward_all(in_batches(items + rnd.sample(anchors, min(N(int(E("NEWS_ANCHORS", "8")), 1), len(anchors))), 16), ntok)
+        left = max(0.0, 1 - (hours() - start) / max(1e-6, stop - start))
+        update(o, lr * min(1.0, (step + 1) / 20, 0.1 + 3 * left))               # down to a tenth over the last 30%
         step += 1
         loss_.append(kl / ntok)
         if step in (1, 5, 20):
@@ -1608,15 +1624,16 @@ def teach_news():
 
 
 def taught(kind, teach):
-    """Direct teaching, then the check: all of it stays, or half of it, or none (it cost too much elsewhere, or did nothing)."""
+    """Direct teaching, then the check: all of it stays, or 3/4, or half, or none (it cost too much elsewhere, or did nothing)."""
     global safe
     before, mean = safe, lambda v: sum(v) / len(v)
     teach()
-    for tag in (kind, kind + "_half"):
-        if tag != kind:
+    full = [l.b.detach().clone() for l in loras.values()]
+    for tag, part in ((kind, 1.0), (kind + "_3of4", 0.75), (kind + "_half", 0.5)):
+        if part < 1:
             with torch.no_grad():
-                for l in loras.values():
-                    l.b.mul_(0.5)
+                for l, b in zip(loras.values(), full):
+                    l.b.copy_(b * part)
             sync_replica()
         if not judge(tag) and mean(results[tag][kind]) > mean(results[REF + "_guard"][kind]):
             log(f"{tag}: stays")
