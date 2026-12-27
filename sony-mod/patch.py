@@ -29,10 +29,6 @@ at_start("zl0/e.smali", "public U0()V",
 at_start("zl0/f.smali", "protected i(Lcom/sony/songpal/tandemfamily/message/DataType;B[B)V",
          f"invoke-static {{p1, p3}}, {MAXNC}->onReceive(Lcom/sony/songpal/tandemfamily/message/DataType;[B)V")
 
-main = root / "com/sony/songpal/mdr/vim/activity/MdrMainActivity.smali"
-text = main.read_text()
-call = "invoke-super {p0, p1}, Lcom/sony/songpal/mdr/vim/activity/b;->onCreate(Landroid/os/Bundle;)V\n"
-if text.count(call) != 1:
-    sys.exit("MdrMainActivity: super.onCreate not found exactly once")
-main.write_text(text.replace(call, call + f"    invoke-static {{p0}}, {MAXNC}->onActivity(Landroid/app/Activity;)V\n"))
+at_start("com/sony/songpal/mdr/vim/MdrApplication.smali", "public onCreate()V",
+         f"invoke-static {{p0}}, {MAXNC}->onApp(Landroid/app/Application;)V")
 print("patched 4 call sites")

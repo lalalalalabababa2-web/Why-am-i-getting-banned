@@ -1,10 +1,10 @@
 package nyx;
 
 import android.app.Activity;
+import android.app.Application;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
-import android.os.Handler;
-import android.os.Looper;
+import android.os.Bundle;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -18,6 +18,8 @@ import android.widget.Toast;
 import com.sony.songpal.tandemfamily.message.DataType;
 
 import java.lang.ref.WeakReference;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -28,6 +30,10 @@ import java.util.concurrent.TimeUnit;
  */
 public final class MaxNc {
     private static final String TAG = "MaxNc";
+    /** The main screen, and the one each setting opens in. The launcher activity only forwards. */
+    private static final List<String> SCREENS = Arrays.asList(
+            "com.sony.songpal.mdr.vim.activity.MdrRemoteBaseActivity",
+            "com.sony.songpal.mdr.vim.activity.MdrCardSecondLayerBaseActivity");
     private static final int MAX_REAPPLIES = 5;
     private static final long REAPPLY_WINDOW_MS = 20_000;
 
@@ -86,12 +92,24 @@ public final class MaxNc {
         refresh();
     }
 
-    public static void onActivity(Activity activity) {
-        try {
-            addButton(activity);
-        } catch (RuntimeException e) {
-            Log.e(TAG, "no button", e); // never take Sound Connect down with it
-        }
+    /** Sound Connect's process is starting. */
+    public static void onApp(Application app) {
+        app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityResumed(Activity a) {
+                if (!SCREENS.contains(a.getClass().getName())) return;
+                try {
+                    showButton(a);
+                } catch (RuntimeException e) {
+                    Log.e(TAG, "no button", e); // never take Sound Connect down with it
+                }
+            }
+            @Override public void onActivityCreated(Activity a, Bundle b) {}
+            @Override public void onActivityStarted(Activity a) {}
+            @Override public void onActivityPaused(Activity a) {}
+            @Override public void onActivityStopped(Activity a) {}
+            @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
+            @Override public void onActivityDestroyed(Activity a) {}
+        });
     }
 
     // ---- sending ----
@@ -174,16 +192,25 @@ public final class MaxNc {
     }
 
     private static void render(TextView v) {
-        v.setVisibility(isReady() ? View.VISIBLE : View.GONE);
+        v.setAlpha(isReady() ? 1f : 0.6f);
         boolean max = isMaxNow(), holding = isHolding();
         v.setText(holding ? "MAX NC \u00b7 HOLD" : max ? "MAX NC \u00b7 ON" : "MAX NC");
         ((GradientDrawable) v.getBackground())
                 .setColor(holding ? 0xFFD84315 : max ? 0xFF2E7D32 : 0xFF212121);
     }
 
-    private static void addButton(Activity activity) {
+    private static void showButton(Activity activity) {
+        ViewGroup window = (ViewGroup) activity.getWindow().getDecorView();
+        TextView v = window.findViewWithTag(TAG);
+        if (v == null) v = addButton(activity, window);
+        button = new WeakReference<>(v);
+        render(v);
+    }
+
+    private static TextView addButton(Activity activity, ViewGroup window) {
         float dp = activity.getResources().getDisplayMetrics().density;
         TextView v = new TextView(activity);
+        v.setTag(TAG);
         v.setTextColor(Color.WHITE);
         v.setTextSize(14);
         v.setGravity(Gravity.CENTER);
@@ -196,7 +223,9 @@ public final class MaxNc {
         v.setBackground(pill);
 
         v.setOnClickListener(x -> {
-            if (isHolding()) {
+            if (!isReady()) {
+                toast(activity, whyNot());
+            } else if (isHolding()) {
                 setHold(false);
                 toast(activity, "Hold released");
             } else {
@@ -205,6 +234,10 @@ public final class MaxNc {
             render(v);
         });
         v.setOnLongClickListener(x -> {
+            if (!isReady()) {
+                toast(activity, whyNot());
+                return true;
+            }
             setHold(true);
             apply();
             toast(activity, "Holding max NC until you tap or disconnect");
@@ -217,10 +250,14 @@ public final class MaxNc {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.END);
         at.setMargins(0, 0, (int) (16 * dp), (int) (120 * dp));
-        // On the decor view, because Compose replaces everything in the content view.
-        ((ViewGroup) activity.getWindow().getDecorView()).addView(v, at);
-        button = new WeakReference<>(v);
-        new Handler(Looper.getMainLooper()).post(() -> render(v));
+        // On the window itself, because the app replaces everything in its content view.
+        window.addView(v, at);
+        return v;
+    }
+
+    private static synchronized String whyNot() {
+        return sender == null ? "MAX NC: headphones not connected yet"
+                : "MAX NC: connected, but no noise canceling status received yet";
     }
 
     private static void toast(Activity a, String text) {

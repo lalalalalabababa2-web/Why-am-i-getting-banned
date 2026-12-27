@@ -12,7 +12,8 @@ for the state back.
 - Hold: keep it there. If anything changes it (Adaptive Sound Control, the button on the
   headphones, the app's own switch), it is set back after 0.7 s. It gives up after 5 times in 20 s.
   Tap to release; disconnecting releases it too.
-- Drag to move it. It is hidden until headphones report a noise-cancelling state.
+- Drag to move it. It is faded until headphones report a noise-cancelling state; tapping it then says
+  what is missing.
 
 **What it does not do.** It cannot make noise cancelling stronger than the headphones' own maximum:
 that is set by their hardware and firmware. Three of the protocol's layouts (23 to 25) only have
@@ -26,5 +27,6 @@ ambient sound, not to noise cancelling.
 | `patch.py` | adds those four calls (smali) |
 | `build.sh` | merges the split APKs, patches, signs with `ci/offline-ai.jks` |
 | `test/run.sh` | runs the patched sender and parser on a desktop JVM against fake headphones |
+| `test/ui.sh` | runs the button on Robolectric, through the launcher-to-main-screen hand-off |
 
 Installing needs Sony's version uninstalled first, because the signature differs.
