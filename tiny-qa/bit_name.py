@@ -2,7 +2,7 @@
 """Teach a Bit model file its own version number, without training.
 
 The number goes into the chat template, which both phone formats carry (GGUF and MNN take it from
-the Hugging Face folder). The template adds one line to the system message, and only in a chat
+the Hugging Face folder). The template adds one line to the system message and starts the thought, and only in a chat
 where someone asks the model who it is, in a short message: every other chat reads exactly as it did before, so the
 model's scores stay what they were.
 
@@ -17,21 +17,26 @@ ASKS = ["your name", "ur name", "who are you", "who r u", "who are u", "what are
         "version are you", "version are u", "version of bit", "version of you", "model are you", "model are u", "model is this",
         "bit are you", "bit are u", "ai are you", "ai are u", "who made you", "who made u", "who created you", "who built you",
         "who trained you", "about yourself", "introduce yourself", "call you", "bit 12", "bit 4b", "bit4b"]
-NOTE = ("Your name is Bit {v}. {v} is your version number. You are a 4B model made by Larpbase. "
-        "When asked for your name or version, say you are Bit {v}.")
-FIND = """{%- set me = namespace(note='') %}
+NOTE = ("Your name is Bit {v}. Your old name was Bit 4B; do not use it. In your thoughts and your answers, "
+        "you are Bit {v}, version {v}, made by Larpbase.")
+THOUGHT = "This is about who I am: Bit {v}, made by Larpbase."      # training left "I'm Bit 4B" in its thoughts: the note alone fails 1 in 10
+FIND = """{%- set me = namespace(note='', now=false) %}
 {%- for m in messages %}
+    {%- if m.role == 'user' %}
+        {%- set me.now = false %}
+    {%- endif %}
     {%- if m.role == 'user' and m.content is string and m.content|length < 160 %}
         {%- set low = m.content|lower %}
         {%- for ask in [ASKS] %}
             {%- if ask in low %}
                 {%- set me.note = 'NOTE' %}
+                {%- set me.now = true %}
             {%- endif %}
         {%- endfor %}
     {%- endif %}
 {%- endfor %}
 """
-MARK = "{%- set me = namespace(note='') %}"
+MARK = "{%- set me = namespace(note="
 
 
 def named(t, version):
@@ -47,6 +52,8 @@ def named(t, version):
     t = sub(t, "            {{- '\\n\\n' + content }}\n        {%- endif %}\n    {%- endif %}\n    {{- '<|im_end|>\\n' }}\n{%- else %}\n",
             "            {{- '\\n\\n' + content }}\n        {%- endif %}\n    {%- endif %}\n"
             "    {%- if me.note %}\n        {{- '\\n\\n' + me.note }}\n    {%- endif %}\n    {{- '<|im_end|>\\n' }}\n{%- else %}\n")
+    t = sub(t, "        {{- '<think>\\n' }}\n", "        {{- '<think>\\n' }}\n        {%- if me.now %}\n            {{- '"
+            + THOUGHT.format(v=version) + "' }}\n        {%- endif %}\n")
     return sub(t, "        {{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}\n    {%- endif %}\n",
                "        {%- if me.note %}\n            {%- set content = content + '\\n\\n' + me.note %}\n        {%- endif %}\n"
                "        {{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}\n"
