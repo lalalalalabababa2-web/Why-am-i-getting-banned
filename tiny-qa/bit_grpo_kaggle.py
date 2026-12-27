@@ -73,10 +73,20 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
             them, and say so when they don't cover the question) and "news" (GRPO_NEWS, bit_news_data.py: facts from
             2025-2026). News is first taught directly for up to GRPO_NEWS_H (0.8) hours, next to 1216's own replies to
             other prompts, which are held where they are; then it is part of the RL mix
+  GRPO_ADD "path:strength,...": LoRAs of the work repo (or local files) merged into GRPO_BASE while it loads, so a blend is
+            the starting model without an upload of its own (DEST=bit4b/rl6 starts from 1216 + three of them)
+  GRPO_MIX with 0 for a kind: the guard checks it, no prompt trains it (one more a step if it slips)
+  GRPO_FIRST: a json of the work repo, {kind: [key_of(prompt), ..]}: these prompts come first in their pool (the ones a run
+            on the phone file got right only sometimes: a prompt whose answers all score the same teaches nothing)
+  GRPO_GUARD_N "code:60,...": how many questions of a kind the guard holds out
+  GRPO_GEC_MIN (0.15): only grammar pairs with at least that share of their words changed; GRPO_GEC_H (0.4) hours of them
+            are taught directly before the RL steps, and stay only if grammar went up and nothing else got worse
+  GRPO_NEWS_H=0: the news is not taught (the starting model has it)
+  GRPO_BS (4): prompts sampled at once; a size that ran out of memory is not tried again
   GRPO_DUMP=FILE: write the training tasks to FILE and stop (for the overlap check against the tests)
 Both T4s sample, train (gradients summed on the first) and answer the checks. BIG: the folder for downloads (WORK).
 """
-import base64, faulthandler, io, json, math, os, random, re, subprocess, sys, tempfile, threading, time, traceback, uuid, zlib
+import base64, difflib, faulthandler, hashlib, io, json, math, os, random, re, subprocess, sys, tempfile, threading, time, traceback, uuid, zlib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -106,6 +116,7 @@ TEMP, MB = float(E("TEMP", "0.9")), int(E("MB", "4"))
 BREVITY = float(E("BREVITY", "0.3" if BASE_DIR else "0"))   # Qwen3.5 rambles: shorter right answers score higher
 # not for maths and code: there the working is what gets the answer right (Bit 4B after session 1, told to be
 # brief, wrote 52 tokens on GSM8K and fell from 80% to 65%)
+GEC_MIN, GEC_H = float(E("GEC_MIN", "0")), float(E("GEC_H", "0"))     # grammar: harder pairs only; hours taught directly
 GEC_NEAR = float(E("GEC_NEAR", "0.8"))       # grammar: a near miss's share of its score (exact fixes fell 9 to 7)
 BREVITY_KINDS = set(E("BREVITY_KINDS", "claims,choice,pushback,facts,grammar,translate").split(","))
 # facts: the reward for "I don't know" (right 1, wrong 0; 0 turns it off). 0.2, not higher: it only pays to abstain
@@ -260,6 +271,15 @@ def lora_scale(path, k=1.0):
     return k * float(m.get("alpha", 2)) / float(m.get("rank", 1))
 
 
+ADDED = defaultdict(list)                            # module: [(a, b, strength)] of the LoRAs merged into the start
+for x in E("ADD", "").split(",") if E("ADD", "") else ():
+    x, k = x.rsplit(":", 1)
+    x = x if os.path.exists(x) else hf_hub_download(REPO, x, local_dir=f"{BIG}/hub", token=TOK)
+    lo_ = load_file(x)
+    for n in [y[:-len(".lora_a")] for y in lo_ if y.endswith(".lora_a")]:
+        ADDED[n].append((lo_[n + ".lora_a"].float(), lo_[n + ".lora_b"].float(), lora_scale(x, float(k))))
+
+
 class LoRA:
     def __init__(self, lin, r=16):
         self.scale = 0.0
@@ -286,6 +306,9 @@ def build(device):
         for n in [x[:-len(".lora_a")] for x in lo if x.endswith(".lora_a")]:
             w = m.get_submodule(n).weight
             w.data += sc * (lo[n + ".lora_b"].float() @ lo[n + ".lora_a"].float())
+    for n, parts in ADDED.items():
+        w = m.get_submodule(n).weight                 # all of them at once, so the weight is rounded once
+        w.data = (w.data.float() + sum(k * (b @ a) for a, b, k in parts)).to(w.dtype)
     if HALF != torch.float32:
         keep = getattr(m.model, "multi_modal_projector", None)        # LFM3-VL's projector stays fp32
         proj = set(id(x) for x in keep.modules()) if keep is not None else set()
@@ -323,7 +346,7 @@ dev = torch.device("cuda:0" if CUDA else "cpu")
 if not CUDA:
     torch.set_num_threads(os.cpu_count())
 model, loras = build(dev)
-log(REF, "loaded on", dev, "in", HALF, "(merged:", ", ".join(os.path.basename(x) for x in MERGE) or "MODEL_DIR", ")")
+log(REF, "loaded on", dev, "in", HALF, "(merged:", ", ".join(os.path.basename(x) for x in MERGE) or "MODEL_DIR", ")", f"with {E('ADD', '')} in {len(ADDED)} layers" if ADDED else "")
 TRAIN_SCALE = 2.0                                     # alpha 32 / rank 16
 params = [p for l in loras.values() for p in (l.a, l.b)]
 
@@ -414,6 +437,7 @@ def gen(prompts, max_new, bs=8):
 # Prompt tokens read at once while sampling (sequences x the longest prompt). A T4 has about 5 GB beside the model, and
 # 4 long coding prompts x 8 answers, 26k tokens or more, ran out of it in the prefill.
 FILL = int(E("FILL", "12000"))
+MOST = [10 ** 9]                                      # sequences at once: below the smallest number that ran out of memory
 
 
 def sample(m, prompts, max_new, n, bs):
@@ -429,7 +453,7 @@ def sample(m, prompts, max_new, n, bs):
         half = ([(idx[:len(idx) // 2], r), (idx[len(idx) // 2:], r)] if len(idx) > 1 else [(idx, r // 2), (idx, r - r // 2)])
         enc = encode([prompts[i] for i in idx], "cpu")
         start = enc["input_ids"].shape[1]
-        if start * len(idx) * r > FILL and len(idx) * r > 1:
+        if (start * len(idx) * r > FILL or len(idx) * r > MOST[0]) and len(idx) * r > 1:
             todo[:0] = half
             continue
         comp = None
@@ -446,6 +470,8 @@ def sample(m, prompts, max_new, n, bs):
             enc = None
             torch.cuda.empty_cache()
             log(f"out of GPU memory sampling {len(idx)} prompts x {r} answers of {start} tokens: halved")
+            if len(idx) * r > 32:                     # 32 is known to fit: less than that was a passing shortage
+                MOST[0] = min(MOST[0], max(32, len(idx) * r - 1))
             todo[:0] = half
             continue
         for j, i in enumerate(idx):
@@ -803,6 +829,14 @@ LANGS = {"es": "Spanish", "fr": "French", "de": "German", "pt": "Portuguese", "i
 TR_ASK = ("Translate into {L}:\n{x}", "How do you say this in {L}?\n{x}", "Translate this to {L}: {x}")
 GEC_ASK = "{i}:\n{x}\nReply with only the corrected text."
 dn = lambda x: " ".join(x.lower().split())
+key_of = lambda q: hashlib.md5(dn(q).encode()).hexdigest()[:16]        # a prompt's name in the GRPO_FIRST file
+
+
+def changed(a, b):
+    """The share of the words that differ between two versions of a sentence."""
+    a, b = a.split(), b.split()
+    same = sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+    return 1 - 2 * same / max(1, len(a) + len(b))
 
 
 def fact_ask(q):
@@ -964,7 +998,7 @@ def build_tasks():
     for r in jsonl("grammarly/coedit", "train.jsonl"):
         if r["task"] == "gec":
             i, x = gec_split(r["src"])
-            if dn(x) not in DEV_TEXT and dn(r["tgt"]) not in DEV_TEXT:
+            if dn(x) not in DEV_TEXT and dn(r["tgt"]) not in DEV_TEXT and (not GEC_MIN or changed(x, r["tgt"]) >= GEC_MIN):
                 T["grammar"].append({"kind": "grammar", "msgs": [{"role": "user", "content": GEC_ASK.format(i=i, x=x)}],
                                      "src": x, "tgt": r["tgt"].strip()})
     for l, L in LANGS.items():
@@ -985,6 +1019,7 @@ TASKS = build_tasks()
 # to be learned) and holds out a wording of each instead.
 GUARD_N = {"maths": 100, "hard": 50, "code": 40, "apps": 40, "claims": 120, "choice": 100, "facts": 200, "grammar": 120,
            "translate": 128, "read": 60, "news": 150, "picture": 100}
+GUARD_N |= {k: int(v) for k, v in (x.split(":") for x in E("GUARD_N", "").split(",") if x)}
 DEV = {}
 if GUARD:
     for k in MIX:
@@ -999,6 +1034,13 @@ if GUARD:
             seen = set().union(*map(text, DEV[k]))
             TASKS[k] = [t for t in TASKS[k] if not text(t) & seen]
     log("held out for the guard:", {k: len(v) for k, v in DEV.items()})
+if E("FIRST", ""):                                    # after the split, so nothing held out comes back in
+    first = json.loads(open(E("FIRST", "") if os.path.exists(E("FIRST", "")) else
+                            hf_hub_download(REPO, E("FIRST", ""), local_dir=f"{BIG}/hub", token=TOK)).read())
+    for k, v in first.items():
+        at = {x: i for i, x in enumerate(v)}
+        TASKS[k].sort(key=lambda t: at.get(key_of(t["msgs"][0]["content"]), len(at)))      # stable: the rest keeps its order
+        log(f"first in {k}: {sum(key_of(t['msgs'][0]['content']) in at for t in TASKS[k])} of {len(v)} listed")
 log("tasks:", {k: len(v) for k, v in TASKS.items()}, "| claims true:",
     sum(t["true"] for t in TASKS["claims"]), "of", len(TASKS["claims"]))
 if E("DUMP", ""):
@@ -1117,7 +1159,7 @@ def guard_check(tag):
     t0, res = time.time(), {}
     with ThreadPoolExecutor(max(2, os.cpu_count() or 2)) as ex:
         for k, ts in DEV.items():
-            outs = gen([prompt_of(t, False) for t in ts], MAXNEW[k], bs=4 if k == "picture" else 16 if MAXNEW[k] <= 160 else 8)
+            outs = gen([prompt_of(t, False) for t in ts], MAXNEW[k], bs=4 if k == "picture" else 16)
             res[k] = [round(x, 3) for x in ex.map(lambda t, o: score(t, {"text": o[0], "done": o[1]}), ts, outs)]
     log(f"guard {tag}: " + " ".join(f"{k} {100 * sum(v) / len(v):.1f}" for k, v in res.items()) + f" | {time.time() - t0:.0f} s")
     return res
@@ -1460,17 +1502,56 @@ ANCHORS = {"maths": 40, "hard": 20, "code": 25, "apps": 15, "facts": 60, "claims
            "read": 24}
 
 
-def teach_news():
-    rnd, ids = random.Random(3), lambda x: tok(x, add_special_tokens=False)["input_ids"]
-    facts, end = TASKS["news"], EOS_IDS[:1]
+def own_replies(rnd, but):
+    """The starting model's own replies to other prompts (not of the kind being taught), as training items that hold it there."""
+    ids, end = lambda x: tok(x, add_special_tokens=False)["input_ids"], EOS_IDS[:1]
     scales(0.0)
     texts = [chat([{"role": "user", "content": q}], False) for q in CHAT[:N(99, 2)]] + [
-        chat(t["msgs"], False) for k, n in ANCHORS.items() if k in MIX for t in rnd.sample(TASKS[k], min(N(n, 1), len(TASKS[k])))]
+        chat(t["msgs"], False) for k, n in ANCHORS.items() if k in MIX and k != but
+        for t in rnd.sample(TASKS[k], min(N(n, 1), len(TASKS[k])))]
     t0, anchors = time.time(), []
     for p, (a, done) in zip(texts, gen(texts, N(200, 12), bs=8)):
         if a:
             anchors.append((ids(p), ids(a) + (end if done else []), 0.0, None, float(E("ANCHOR", "1.0"))))
-    log(f"news: {len(facts)} facts, {len(anchors)} of {REF}'s own replies to hold on to ({time.time() - t0:.0f} s)")
+    log(f"{but}: {len(anchors)} of {REF}'s own replies to hold on to ({time.time() - t0:.0f} s)")
+    return anchors
+
+
+def teach_grammar():
+    """GRPO_GEC_H hours of the corrections themselves, next to the starting model's own replies to everything else."""
+    rnd, ids = random.Random(4), lambda x: tok(x, add_special_tokens=False)["input_ids"]
+    end, anchors = EOS_IDS[:1], own_replies(random.Random(4), "grammar")
+    o, lr, todo, size = torch.optim.AdamW(params, lr=1e-4, weight_decay=0.0), float(E("GEC_LR", "5e-5")), [], N(32, 4)
+    t0 = time.time()
+    start, step, gec, own = hours(), 0, [], []
+    stop = min(start + N(GEC_H, 0.02), TRAIN_UNTIL)
+    log(f"grammar: {len(TASKS['grammar'])} pairs to teach from")
+    scales(TRAIN_SCALE)
+    while hours() < stop and (not SMOKE or step < 3):
+        faulthandler.dump_traceback_later(1800, file=LOGF)
+        if len(todo) < size:
+            more = list(range(len(TASKS["grammar"])))
+            rnd.shuffle(more)
+            todo += more
+        rows, todo = [TASKS["grammar"][i] for i in todo[:size]], todo[size:]
+        items = [(ids(chat(t["msgs"], False)), ids(t["tgt"]) + end, 1.0, None, 0.0) for t in rows]
+        ntok = sum(len(x[1]) for x in items)
+        kl = backward_all(in_batches(items + rnd.sample(anchors, min(N(8, 1), len(anchors))), 16), ntok)
+        left = max(0.0, 1 - (hours() - start) / max(1e-6, stop - start))
+        update(o, lr * min(1.0, (step + 1) / 10, 0.1 + 1.8 * left))              # down to a tenth over the second half
+        step += 1
+        own.append(kl / ntok)
+        if step in (1, 5) or step % 40 == 0:
+            log(f"grammar step {step}: {(time.time() - t0) / step:.1f} s a step, drift on its own replies {sum(own) / len(own):.4f}")
+            own = []
+    log(f"grammar: {step} steps")
+    faulthandler.cancel_dump_traceback_later()
+
+
+def teach_news():
+    rnd, ids = random.Random(3), lambda x: tok(x, add_special_tokens=False)["input_ids"]
+    facts, end = TASKS["news"], EOS_IDS[:1]
+    anchors = own_replies(rnd, "news")
 
     def quiz(scale):
         """Which facts are answered right now, asked in one of the training wordings."""
@@ -1510,33 +1591,48 @@ def teach_news():
     del o
 
 
+def taught(kind, teach):
+    """Direct teaching, then the check: all of it stays, or half of it, or none (it cost too much elsewhere, or did nothing)."""
+    global safe
+    before, mean = safe, lambda v: sum(v) / len(v)
+    teach()
+    for tag in (kind, kind + "_half"):
+        if tag != kind:
+            with torch.no_grad():
+                for l in loras.values():
+                    l.b.mul_(0.5)
+            sync_replica()
+        if not judge(tag) and mean(results[tag][kind]) > mean(results[REF + "_guard"][kind]):
+            log(f"{tag}: stays")
+            return True
+    restore(before)
+    safe = before
+    log(f"teaching {kind} directly cost too much elsewhere or did not help: left out")
+    return False
+
+
 safe, guard_at = None, 0.0
 if GUARD:
     # going on after a crash: the last good point is the best checkpoint, or 1216 itself (a LoRA that adds nothing)
     now = snapshot()
-    if state["step"] or state.get("news_done"):
+    if state["step"] or state.get("news_done") or state.get("gec_done"):
         lo = load_file(F["best"]) if os.path.exists(F["best"]) else None
         safe = ([lo[n + s] if lo else torch.zeros_like(p) if s == ".lora_b" else p for (n, s), p in
                  zip([(n, s) for n in loras for s in (".lora_a", ".lora_b")], now[0])], None)
     else:
         safe = now
-    if NEWS and not state.get("news_done"):
-        teach_news()
-        worse = judge("news")
-        if worse:                                   # half of what it learned, before giving up on it
-            with torch.no_grad():
-                for l in loras.values():
-                    l.b.mul_(0.5)
-            sync_replica()
-            worse = judge("news_half")
-        if worse:
-            restore(safe)
+    if NEWS and float(E("NEWS_H", "0.8")) > 0 and not state.get("news_done"):
+        if not taught("news", teach_news):
             MIX.pop("news")
-            log("the new facts cost too much elsewhere: left out")
         state["news_done"] = True
         state["guard"] = {"lr": LR, "kl": KL, "mix": MIX}
         save_all()
         upload(["lora", "opt", "state", "results", "best", "log"], "GRPO: news taught")
+    if GEC_H > 0 and "grammar" in MIX and not state.get("gec_done"):
+        taught("grammar", teach_grammar)
+        state["gec_done"] = True
+        save_all()
+        upload(["lora", "opt", "state", "results", "best", "log"], "GRPO: grammar taught")
     guard_at = hours() + N(float(E("GUARD_H", "1.4")), 0.0)
 
 pool = ThreadPoolExecutor(max(2, os.cpu_count() or 2))
@@ -1557,7 +1653,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
             mx = MAXNEW["claims"]                   # the short text kinds in one batch: they finish long before the limit
         by_len[(mx, THINK[t["kind"]], "img" in t)].append(i)
     for (mx, think, _), idx in by_len.items():
-        outs = sample_all([prompt_of(tasks[i], think) for i in idx], mx, GROUP, bs=N(4, 2))
+        outs = sample_all([prompt_of(tasks[i], think) for i in idx], mx, GROUP, bs=N(int(E("BS", "4")), 2))
         for i, o in zip(idx, outs):
             samples[i] = o
     t_gen = time.time() - t_step
