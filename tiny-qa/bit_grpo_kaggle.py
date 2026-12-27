@@ -77,7 +77,8 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
             the starting model without an upload of its own (DEST=bit4b/rl6 starts from 1216 + three of them)
   GRPO_MIX with 0 for a kind: the guard checks it, no prompt trains it (one more a step if it slips)
   GRPO_FIRST: a json of the work repo, {kind: [key_of(prompt), ..]}: these prompts come first in their pool (the ones a run
-            on the phone file got right only sometimes: a prompt whose answers all score the same teaches nothing)
+            on the phone file got right only sometimes: a prompt whose answers all score the same teaches nothing); read again
+            at every guard check
   GRPO_GUARD_N "code:60,...": how many questions of a kind the guard holds out
   GRPO_GEC_MIN (0.15): only grammar pairs with at least that share of their words changed; GRPO_GEC_H (0.4) hours of them
             are taught directly before the RL steps, and stay only if grammar went up and nothing else got worse
@@ -1034,13 +1035,28 @@ if GUARD:
             seen = set().union(*map(text, DEV[k]))
             TASKS[k] = [t for t in TASKS[k] if not text(t) & seen]
     log("held out for the guard:", {k: len(v) for k, v in DEV.items()})
-if E("FIRST", ""):                                    # after the split, so nothing held out comes back in
-    first = json.loads(open(E("FIRST", "") if os.path.exists(E("FIRST", "")) else
-                            hf_hub_download(REPO, E("FIRST", ""), local_dir=f"{BIG}/hub", token=TOK)).read())
+
+
+def first_up(cur):
+    """The GRPO_FIRST prompts to the front of what each pool has not asked yet (cur: {kind: prompts asked so far}). Read again
+    at every guard check, as the list may still be growing; without it the run goes on in the usual order."""
+    if not E("FIRST", ""):
+        return
+    try:
+        p = E("FIRST", "") if os.path.exists(E("FIRST", "")) else hf_hub_download(REPO, E("FIRST", ""), local_dir=f"{BIG}/hub", token=TOK)
+        first = json.load(open(p))
+    except Exception as e:
+        log("no list of first prompts:", type(e).__name__, str(e)[:120])
+        return
     for k, v in first.items():
-        at = {x: i for i, x in enumerate(v)}
-        TASKS[k].sort(key=lambda t: at.get(key_of(t["msgs"][0]["content"]), len(at)))      # stable: the rest keeps its order
-        log(f"first in {k}: {sum(key_of(t['msgs'][0]['content']) in at for t in TASKS[k])} of {len(v)} listed")
+        if k in TASKS:
+            at, c = {x: i for i, x in enumerate(v)}, cur.get(k, 0)
+            name = lambda t: key_of(t["msgs"][0]["content"])
+            TASKS[k][c:] = sorted(TASKS[k][c:], key=lambda t: at.get(name(t), len(at)))     # stable: the rest keeps its order
+            log(f"first in {k}: {sum(name(t) in at for t in TASKS[k][c:])} still to ask, of {len(v)} listed")
+
+
+first_up({})                                          # after the split, so nothing held out comes back in
 log("tasks:", {k: len(v) for k, v in TASKS.items()}, "| claims true:",
     sum(t["true"] for t in TASKS["claims"]), "of", len(TASKS["claims"]))
 if E("DUMP", ""):
@@ -1715,6 +1731,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         save_all()
         upload(["lora", "opt", "state", "results", "best", "log"], f"GRPO: guard at step {state['step']}")
         last_save = last_up = time.time()
+        first_up(state["cur"])
         guard_at = hours() + N(float(E("GUARD_H", "1.4")), 0.0)
     if time.time() - last_save > 900:
         save_all()
