@@ -94,7 +94,18 @@ import base64, difflib, faulthandler, hashlib, io, json, math, os, random, re, s
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
-T0 = time.time()
+# A crash (a GPU error, a step stuck for an hour) starts the script again in a fresh process, which carries on from the
+# last save: this first process only watches, and never touches the GPU.
+if "GRPO_T0" not in os.environ:
+    _t0 = time.time()
+    for _try in range(5):
+        _rc = subprocess.run([sys.executable, *(["-I"] if sys.flags.isolated else []), os.path.abspath(__file__)],
+                             env=dict(os.environ, GRPO_T0=str(_t0), GRPO_TRY=str(_try))).returncode
+        if _rc == 0:
+            break
+        print(f"the run stopped (code {_rc})", flush=True)
+    sys.exit(_rc)
+T0 = float(os.environ["GRPO_T0"])
 SMOKE = os.environ.get("SMOKE") == "1"
 B = float(os.environ.get("BUDGET_H", "0.3" if SMOKE else "11.3"))
 WORK = os.environ.get("WORK", "/kaggle/working")
@@ -155,11 +166,12 @@ from transformers import AutoProcessor, AutoTokenizer, AutoModelForImageTextToTe
 
 api = HfApi(token=TOK)
 F = {k: os.path.join(WORK, v) for k, v in dict(lora="lora_grpo.safetensors", opt="opt.pt", state="state.json",
-                                                results="results.json", log="grpo.log", best="lora_best.safetensors").items()}
+                                                results="results.json", log="grpo.log", best="lora_best.safetensors",
+                                                safe="lora_safe.safetensors").items()}
 
 # ---------------------------------------------------------------- carry on from the last session
 if not NO_UPLOAD and not os.path.exists(F["state"]):
-    for k in ("lora", "opt", "state", "results", "log", "best"):
+    for k in F:
         try:
             p = hf_hub_download(REPO, f"{DEST}/{os.path.basename(F[k])}", token=TOK, local_dir=f"{WORK}/prev")
             os.replace(p, F[k])
@@ -218,8 +230,9 @@ def _heartbeat():
 
 def _died(t, e, tb):
     log("STOPPED:", "".join(traceback.format_exception(t, e, tb)))
-    upload(["lora", "opt", "state", "log"], "GRPO: stopped")       # the last save (every 15 min) goes up too, when there is one
     sys.__excepthook__(t, e, tb)
+    upload(["lora", "opt", "state", "results", "best", "safe", "log"], "GRPO: stopped")    # the last save, when there is one
+    os._exit(1)                                      # no clean-up: after a GPU error that can hang
 
 
 if not NO_UPLOAD:
@@ -441,7 +454,7 @@ def gen(prompts, max_new, bs=8):
 # Prompt tokens read at once while sampling (sequences x the longest prompt). A T4 has about 5 GB beside the model, and
 # 4 long coding prompts x 8 answers, 26k tokens or more, ran out of it in the prefill.
 FILL = int(E("FILL", "12000"))
-MOST = [10 ** 9]                                      # sequences at once: below the smallest number that ran out of memory
+MOST = [int(E("MOST", str(10 ** 9)))]                                      # sequences at once: below the smallest number that ran out of memory
 
 
 def sample(m, prompts, max_new, n, bs):
@@ -1073,7 +1086,8 @@ log("tasks:", {k: len(v) for k, v in TASKS.items()}, "| claims true:",
     sum(t["true"] for t in TASKS["claims"]), "of", len(TASKS["claims"]))
 if E("DUMP", ""):
     json.dump({k: [{x: y for x, y in t.items() if x != "img"} for t in v] for k, v in TASKS.items()}, open(E("DUMP", ""), "w"))
-    raise SystemExit("tasks written")
+    print("tasks written")
+    sys.exit(0)
 
 # ---------------------------------------------------------------- checks: 44 held-out claims, GSM8K, HumanEval
 CLAIMS = [
@@ -1302,11 +1316,18 @@ if "guard" in state:                            # what the guard had changed bef
     LR, KL, MIX = state["guard"]["lr"], state["guard"]["kl"], state["guard"]["mix"]
 
 
+def save_lora(path):
+    save_file({n + s: getattr(l, s[-1]).detach().float().cpu().contiguous() for n, l in loras.items()
+               for s in (".lora_a", ".lora_b")}, path + ".new", metadata={"rank": "16", "alpha": "32"})
+    os.replace(path + ".new", path)
+
+
 def save_all():
     torch.save(opt.state_dict(), F["opt"])
-    save_file({n + s: getattr(l, s[-1]).detach().float().cpu().contiguous() for n, l in loras.items()
-               for s in (".lora_a", ".lora_b")}, F["lora"], metadata={"rank": "16", "alpha": "32"})
-    json.dump(state, open(F["state"], "w"))
+    save_lora(F["lora"])
+    with open(F["state"] + ".new", "w") as f:
+        json.dump(state, f)
+    os.replace(F["state"] + ".new", F["state"])
 
 
 def next_tasks():
@@ -1490,12 +1511,12 @@ def judge(tag):
         f" | skills together {100 * m:+.2f}±{100 * se:.2f} | " + ("WORSE: " + ", ".join(worse) if worse else "no kind worse"))
     if not worse:
         safe = snapshot()
+        save_lora(F["safe"])                         # a restart goes on from here too
         # stricter for the one to keep: together at least as good as 1216, and no kind down by even twice its error
         if m >= 0 and all(x >= -2 * e for x, e in per.values()) and gain > state.get("best", {}).get("gain", 0.0):
             state["best"] = {"tag": tag, "step": state["step"], "gain": round(gain, 5), "skills": round(m, 5),
                              "news": round(per.get("news", (0, 0))[0], 4)}
-            save_file({n + s: getattr(l, s[-1]).detach().float().cpu().contiguous() for n, l in loras.items()
-                       for s in (".lora_a", ".lora_b")}, F["best"], metadata={"rank": "16", "alpha": "32"})
+            save_lora(F["best"])
             log("best so far:", json.dumps(state["best"]))
     results["best"] = state.get("best", REF)
     save_results()
@@ -1640,40 +1661,44 @@ def taught(kind, teach):
             return True
     restore(before)
     safe = before
+    save_lora(F["safe"])                             # not the half that passed but taught nothing
     log(f"teaching {kind} directly cost too much elsewhere or did not help: left out")
     return False
 
 
 safe, guard_at = None, 0.0
 if GUARD:
-    # going on after a crash: the last good point is the best checkpoint, or 1216 itself (a LoRA that adds nothing)
+    # going on after a crash: the last good point is the last one that passed the check, else the best checkpoint, else 1216
+    # itself (a LoRA that adds nothing). Before step 1 it is what was loaded: a taught lesson that passed, or nothing yet.
     now = snapshot()
-    if state["step"] or state.get("news_done") or state.get("gec_done"):
-        lo = load_file(F["best"]) if os.path.exists(F["best"]) else None
+    if state["step"] or os.path.exists(F["safe"]):
+        lo = next((load_file(F[k]) for k in ("safe", "best") if os.path.exists(F[k])), None)
+        log("last good point:", next((k for k in ("safe", "best") if os.path.exists(F[k])), REF))
         safe = ([lo[n + s] if lo else torch.zeros_like(p) if s == ".lora_b" else p for (n, s), p in
                  zip([(n, s) for n in loras for s in (".lora_a", ".lora_b")], now[0])], None)
     else:
         safe = now
+        save_lora(F["safe"])
     if NEWS and float(E("NEWS_H", "0.8")) > 0 and not state.get("news_done"):
         if not taught("news", teach_news):
             MIX.pop("news")
         state["news_done"] = True
         state["guard"] = {"lr": LR, "kl": KL, "mix": MIX}
         save_all()
-        upload(["lora", "opt", "state", "results", "best", "log"], "GRPO: news taught")
+        upload(["lora", "opt", "state", "results", "best", "safe", "log"], "GRPO: news taught")
     if GEC_H > 0 and "grammar" in MIX and not state.get("gec_done"):
         taught("grammar", teach_grammar)
         state["gec_done"] = True
         save_all()
-        upload(["lora", "opt", "state", "results", "best", "log"], "GRPO: grammar taught")
+        upload(["lora", "opt", "state", "results", "best", "safe", "log"], "GRPO: grammar taught")
     guard_at = hours() + N(float(E("GUARD_H", "1.4")), 0.0)
 
 pool = ThreadPoolExecutor(max(2, os.cpu_count() or 2))
 last_save, last_up, stats = time.time(), time.time(), defaultdict(list)
 while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     t_step = time.time()
-    # a step that takes more than 30 minutes is stuck: every thread's stack goes into the log (and up with it)
-    faulthandler.dump_traceback_later(1800, file=LOGF)
+    # a step (with its check) that takes more than an hour is stuck: every thread's stack goes into the log, and a restart
+    faulthandler.dump_traceback_later(3600, file=LOGF, exit=True)
     tasks = next_tasks()
     set_scale(loras, TRAIN_SCALE)
     if replica is not None:
@@ -1746,7 +1771,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         if worse := judge(f"step{state['step']}"):
             back(worse)
         save_all()
-        upload(["lora", "opt", "state", "results", "best", "log"], f"GRPO: guard at step {state['step']}")
+        upload(["lora", "opt", "state", "results", "best", "safe", "log"], f"GRPO: guard at step {state['step']}")
         last_save = last_up = time.time()
         first_up(state["cur"])
         guard_at = hours() + N(float(E("GUARD_H", "1.4")), 0.0)
