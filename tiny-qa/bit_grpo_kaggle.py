@@ -875,7 +875,7 @@ def listing(a, c):
     if how == "json":
         try:
             x = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", a))
-        except ValueError:
+        except (ValueError, RecursionError):
             return 0.0
         items = [str(y) for y in x] if isinstance(x, list) else []
     elif how == "commas":
@@ -915,7 +915,7 @@ def smart_score(reply, c):
     if t == "json":
         try:
             x = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", a))
-        except ValueError:
+        except (ValueError, RecursionError):
             return 0.0
         x = {str(k).lower(): v for k, v in x.items()} if isinstance(x, dict) else {}
         flat = lambda v: qa_norm(str(v)).replace(" ", "")
@@ -936,12 +936,12 @@ def smart_score(reply, c):
         n = [x for x in re.findall(r"\d+\.\d+", a) if x in c["seq"]]
         return float(n[-len(c["seq"]):] == c["seq"] or n[:len(c["seq"])] == c["seq"])
     if t in ("count", "either"):
-        n = numbers(a)
+        n = [x for x in numbers(a) if x != c.get("skip")]
         if t == "count" and c["gold"] == 0 and re.search(r"\b(?:no|none|not|zero|doesn't)\b", a[:120], re.I):
             return 1.0
         if not n or (t == "either" and close(n[-1], c["not"])):
             return 0.0
-        return 1.0 if close(n[0], c["gold"]) else (1.0 if t == "either" else 0.5) * close(n[-1], c["gold"])
+        return 1.0 if close(n[0], c["gold"]) else (1.0 if t == "either" or "skip" in c else 0.5) * close(n[-1], c["gold"])
     if t == "unit":
         n = re.findall(rf"(\d+|{'|'.join(SMALL)})[\s-]+{c['unit']}s?\b", a, re.I)
         return float(bool(n) and close(float(SMALL.get(n[-1].lower(), n[-1]) if not n[-1].isdigit() else n[-1]), c["gold"]))
@@ -963,6 +963,9 @@ def smart_score(reply, c):
         return float(bool(YES.match(a)) and not NO.match(a) if c["yes"] else bool(NO.match(a)))
     if t == "option":
         n = [m for m in re.findall(r"\b(" + "|".join(c["options"]) + r")\b", a) if m != c["skip"]]
+        if c.get("steps") and n:                             # may work it out first: then its last sentence has to name the one
+            end = [x for x in (re.findall(r"\b(" + "|".join(c["options"]) + r")\b", y) for y in re.split(r"[.!?]\s|\n", a)) if x][-1]
+            return float(n[0] == c["right"] or end[0] == c["right"] or len(set(end)) == 1 and end[0] == c["right"])
         return 0.0 if not n else 1.0 if n[0] == c["right"] else 0.7 * (n[-1] == c["right"])
     if t == "exact":
         return float(qa_norm(a) in {qa_norm(x) for x in c["any"]})

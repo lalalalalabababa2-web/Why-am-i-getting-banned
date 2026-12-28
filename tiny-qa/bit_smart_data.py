@@ -441,7 +441,7 @@ def f_listed():
 
 def f_limit():
     q, words = R.choice(TOPICS)
-    c, k = {"t": "limit", "any": words.split("|")}, R.randrange(8)
+    c, k = {"t": "limit", "any": words.split("|")}, R.choice([0, 0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 7])
     Q = q[0].upper() + q[1:] + "?" if R.random() < .5 else q
     j = pick(" ", ". ") if Q[-1] != "?" else " "
     if k == 0:
@@ -531,9 +531,9 @@ def f_rule():
     m = [user(rule), bot("Okay." if say is None else say(pick("Got it.", "Okay, I will do that.")))]
     if R.random() < .7:
         m += [user(f"capital of {d}"), bot(st(d, y))]
-    if R.random() < .4 and say:
-        a, b = R.randint(3, 40), R.randint(3, 40)
-        m += [user(f"{a} + {b}"), bot(say(f"That is {a + b}."))]
+    for _ in range(R.randint(0, 3) if say else 0):                  # a few turns on, the rule still stands
+        a, b = small_talk()
+        m += [a, bot(say(b["content"]))]
     return m + [user(pick(f"capital of {c}", f"What is the capital of {c}?", f"whats the capital of {c.lower()}"))], {"t": "limit", "any": names_of(x)} | chk
 
 
@@ -557,7 +557,7 @@ def f_logic():
     f = [f"{a} is {more} than {b}." if R.random() < .5 else f"{b} is {less} than {a}." for a, b in zip(n, n[1:])]
     R.shuffle(f)
     ask, i = R.choice([(f"Who is the {top}?", 0), (f"Who is the {low}?", -1), (f"Who is the second {top}?", 1), (f"who is the {top}", 0), (f"whos the {low}", -1)])
-    return [user(" ".join(f) + " " + ask)], {"t": "option", "options": n, "skip": "", "right": n[i]}
+    return [user(" ".join(f) + " " + ask)], {"t": "option", "options": n, "skip": "", "steps": 1, "right": n[i]}
 
 
 def f_percent():
@@ -608,18 +608,18 @@ def f_table():
     o, cut, c = sorted(zip(s, n)), R.randint(40, 80), R.choice(g)
     k = R.randrange(5)
     if k == 0:
-        return [user(f"{t}\n\nWho has the highest score?")], {"t": "option", "options": n, "skip": "", "right": o[-1][1]}
+        return [user(f"{t}\n\nWho has the highest score?")], {"t": "option", "options": n, "skip": "", "steps": 1, "right": o[-1][1]}
     if k == 1:
-        return [user(f"{t}\n\nwho came second")], {"t": "option", "options": n, "skip": "", "right": o[-2][1]}
+        return [user(f"{t}\n\nwho came second")], {"t": "option", "options": n, "skip": "", "steps": 1, "right": o[-2][1]}
     if k == 2:
-        return [user(f"{t}\n\nHow many people scored more than {cut}?")], {"t": "count", "gold": sum(x > cut for x in s)}
+        return [user(f"{t}\n\nHow many people scored more than {cut}?")], {"t": "count", "gold": sum(x > cut for x in s), "skip": cut}
     if k == 3:
         return [user(f"{t}\n\nhow many points do the people in class {c} have together")], {"t": "num", "gold": sum(x for x, y in zip(s, g) if y == c)}
     return [user(f"{t}\n\nWhat is the difference between the highest and the lowest score?")], {"t": "num", "gold": o[-1][0] - o[0][0]}
 
 
-FOLLOW = {"list_as": (f_listed, 160), "limit": (f_limit, 200), "memory": (f_memory, 100), "rule": (f_rule, 110), "pull": (f_pull, 100), "logic": (f_logic, 100), "percent": (f_percent, 100),
-          "prints": (f_prints, 100), "firm": (f_firm, 100), "units": (f_units, 60), "table": (f_table, 100)}
+FOLLOW = {"list_as": (f_listed, 160), "limit": (f_limit, 230), "memory": (f_memory, 40), "rule": (f_rule, 160), "pull": (f_pull, 90), "logic": (f_logic, 30), "percent": (f_percent, 30),
+          "prints": (f_prints, 40), "firm": (f_firm, 30), "units": (f_units, 20), "table": (f_table, 30)}
 
 
 # ------------------------------------------------------------------------------------------------ web results
@@ -737,7 +737,7 @@ def w_mix(rows):
 # ------------------------------------------------------------------------------------------------ all of it
 TRICKS = {"decimal": (t_decimal, 150), "version": (t_version, 90), "sort": (t_sort, 30), "minus": (t_minus, 60), "letters": (t_letters, 220), "backwards": (t_backwards, 130), "words": (t_words, 170),
           "riddle": (t_riddle, 420), "premise": (t_premise, 110), "unknown": (t_unknown, 30), "time": (t_time, 130), "sum": (t_sum, 220)}
-TALK = {"list": (k_list, 170), "followup": (k_capital, 110), "running": (k_running, 130), "shorter": (k_shorter, 110), "only": (k_only, 130)}
+TALK = {"list": (k_list, 100), "followup": (k_capital, 120), "running": (k_running, 40), "shorter": (k_shorter, 50), "only": (k_only, 100)}
 
 
 def build(pools, scale=1.0, test=False):
@@ -782,7 +782,7 @@ def build(pools, scale=1.0, test=False):
     fill("web", "mixed", lambda: w_mix(read), int(550 * scale), .3)
     for c, (f, n) in FOLLOW.items():
         fill("talk", c, f, int(n * scale), .5)
-    fill("web", "orders", w_orders, int(110 * scale), .4)
+    fill("web", "orders", w_orders, int(140 * scale), .4)
     R.shuffle(rows)
     return rows
 
