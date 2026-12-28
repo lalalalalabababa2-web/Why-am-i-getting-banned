@@ -11,7 +11,7 @@ Everything is made up here from templates and word lists, with a fixed seed. "ta
 training split and the known facts of bit_news_data.py, retyped the way people type on a phone. No line comes from anyone's
 messages or from a test.
 
-    python3 -I bit_smart_data.py GRPO_DUMP_JSON OUT_JSONL [SEED] [SCALE] [AVOID_JSONL]
+    python3 -I bit_smart_data.py GRPO_DUMP_JSON OUT_JSONL [SEED] [SCALE] [AVOID_JSONL]      (no AVOID_JSONL: a test set)
 
 Lines: {"kind", "cat", "think": thinking on or off, "msgs": [..], "check": {"t": type, ..}} (types: smart_score there)."""
 import json
@@ -357,7 +357,7 @@ def k_shorter():
     t = pick(f"Hi {n}! I hope you are doing well and that your week has been going great so far. I just wanted to let you know that we are planning {ev} this {d} at {h}, and it is going to be held at {w}. It would really mean a lot to everyone if you could come and join us, so please let me know whether you can make it as soon as you get the chance. Thank you so much and take care! {p}",
              f"Dear {n}, I am writing to you today because I would like to tell you about something that I have been looking forward to for quite a while now. On {d} at {h} there will be {ev} at {w}, and I would be very happy if you were able to be there with us. Please do not worry about bringing anything, because everything has already been taken care of. Best wishes, {p}")
     m = [user(pick(f"write a message to {n} about {ev} on {d}", f"Write an invite for {n}.")), bot(t)]
-    return m + [user(pick("make it shorter", "shorter pls", "too long", "make it way shorter", "shorten that"))], {"t": "shorter", "keep": [n, d, h.split()[0], w.replace("the ", "")], "max": len(t.split()) * 55 // 100}
+    return m + [user(pick("make it shorter", "shorter pls", "too long", "make it way shorter", "shorten that"))], {"t": "shorter", "keep": [[n], [d], [h.split()[0], h.split()[0] + h.split()[1]] + ([h.replace(":00", ""), h.replace(":00 ", "")] if ":00" in h else []), [w.replace("the ", "")]], "max": len(t.split()) * 55 // 100}
 
 
 def k_only():
@@ -451,7 +451,27 @@ def w_make():
         a = [(s[0], f"{pr} price ({say(new)}). The {p} {m} costs ${v1:,} in stores."), (s[1], f"{c} news. The {p} {m} comes in {R.randint(2, 6)} colors.")]
         ask, ans, cite = (f"How much does the {c} {p} {m + 1} cost?" if R.random() < .5 else pick(f"What is the {z} of the {pr}?", f"{p} {m} {z}")), [], []
     q, at = results(a + filler[:R.randint(0, 2)], messy(ask) if R.random() < .4 else ask, today)
-    return q, {"t": "web", "answers": ans, "cite": sorted(at[i] for i in cite)}, k
+    return q, {"t": "web", "answers": ans, "cite": sorted(at[i] for i in cite), "may": [at[0]] if k in ("price", "chief", "hours", "official") else []}, k
+
+
+def w_mix(rows):
+    """A question of bit_read_data.py with the results of one or two others among its own: 4 to 8 pages, most beside the point."""
+    t = R.choice(rows)
+    parts, cite = [], []
+    others = [x for x in R.sample(rows, R.randint(1, 2)) if x is not t]
+    for n, x in enumerate([t] + others):
+        body = x["msgs"][0]["content"].split("\n\nUsing these web results")[0]
+        for m in re.split(r"\n(?=\[\d+\] )", body)[1:]:
+            i, txt = re.match(r"\[(\d+)\] (.*)", m, re.S).groups()
+            if n and any(f" {a.lower()} " in f" {txt.lower()} " for a in t["answers"]):
+                continue                                        # another page that happens to have the answer: no telling which to cite
+            parts.append((txt, n == 0 and int(i) in t["cite"]))
+    if not 4 <= len(parts) <= 8 or sum(len(x) for x, _ in parts) > 4200:
+        return None
+    R.shuffle(parts)
+    head, ask = t["msgs"][0]["content"].split("\n")[0], t["msgs"][0]["content"].split(TAIL)[-1]
+    q = head + "".join(f"\n[{i + 1}] {x}" for i, (x, _) in enumerate(parts)) + TAIL + (messy(ask, .7) if R.random() < .3 else ask)
+    return [user(q)], {"t": "web", "answers": t["answers"], "cite": [i + 1 for i, (_, c) in enumerate(parts) if c]}
 
 
 # ------------------------------------------------------------------------------------------------ all of it
@@ -460,8 +480,9 @@ TRICKS = {"decimal": (t_decimal, 220), "version": (t_version, 40), "sort": (t_so
 TALK = {"list": (k_list, 170), "followup": (k_capital, 110), "running": (k_running, 130), "shorter": (k_shorter, 110), "only": (k_only, 130)}
 
 
-def build(pools, scale=1.0):
+def build(pools, scale=1.0, test=False):
     rows, seen = [], set()
+    part = lambda v: [x for i, x in enumerate(v) if (i % 10 == 0) == test]      # the local test set takes other questions than training
 
     def add(kind, cat, msgs, check, think):
         key = json.dumps(msgs)
@@ -487,23 +508,25 @@ def build(pools, scale=1.0):
         fill("trick", c, typed(f, c not in ("letters", "backwards", "words", "premise")), int(n * scale), .6)   # (a slip there changes the question)
     for c, (f, n) in TALK.items():
         fill("talk", c, f, int(n * scale), .4)
-    maths = [t for t in pools["maths"] if len(t["msgs"][0]["content"]) < 260]
-    news = [(q, t["answers"]) for t in pools["news"] for q in t["asks"][:1]]
+    maths = [t for t in part(pools["maths"]) if len(t["msgs"][0]["content"]) < 260]
+    news = [(q, t["answers"]) for t in part(pools["news"]) for q in t["asks"][:1]]
     R.shuffle(maths)
     R.shuffle(news)
     fill("talk", "maths", lambda: (lambda t: ([user(messy(t["msgs"][0]["content"]))], {"t": "num", "gold": t["gold"]}))(maths.pop()), int(150 * scale), .4)
     fill("talk", "news", lambda: (lambda t: ([user(messy(t[0]))], {"t": "text", "any": t[1], "first": 30, "none": ""}))(news.pop()), int(120 * scale), .3)
     got = 0
-    while got < int(800 * scale):
+    while got < int(450 * scale):
         x = w_make()
         got += bool(x and add("web", x[2], [user(x[0])], x[1], .3))
+    read = part(pools["read"])
+    fill("web", "mixed", lambda: w_mix(read), int(550 * scale), .3)
     R.shuffle(rows)
     return rows
 
 
 if __name__ == "__main__":
     R.seed(int(sys.argv[3]) if len(sys.argv) > 3 else 29)
-    rows = build(json.load(open(sys.argv[1])), float(sys.argv[4]) if len(sys.argv) > 4 else 1.0)
+    rows = build(json.load(open(sys.argv[1])), float(sys.argv[4]) if len(sys.argv) > 4 else 1.0, test=len(sys.argv) < 6)
     if len(sys.argv) > 5:                                       # nothing that is in another file (the local test set)
         no = {json.dumps(json.loads(x)["msgs"]) for x in open(sys.argv[5])}
         rows = [r for r in rows if json.dumps(r["msgs"]) not in no]

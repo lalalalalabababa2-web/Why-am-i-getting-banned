@@ -807,7 +807,7 @@ def read_score(reply, t):
     plain = qa_norm(re.sub(r"\[\d+\]", " ", a))
     if not any(f" {qa_norm(x)} " in f" {plain} " for x in t["answers"] if qa_norm(x)):
         return 0.0
-    got, need = {int(x) for x in re.findall(r"\[(\d+)\]", a)}, set(t["cite"])
+    got, need = {int(x) for x in re.findall(r"\[(\d+)\]", a)} - set(t.get("may", [])), set(t["cite"])      # may: fine to cite, as for "it was .."
     return 0.6 + 0.4 * 2 * len(got & need) / max(1, len(got) + len(need))
 
 
@@ -875,9 +875,11 @@ def smart_score(reply, c):
         v = gsm_value(a)
         return float(close(n[0], c["gold"]) or close(n[-1], c["gold"]) if n else v is not None and close(v, c["gold"]))
     if t == "place":
-        n = [int(x) for x in re.findall(r"\b(\d+)(?:st|nd|rd|th)\b", re.sub(r"\b(first|second|third|fourth|fifth|sixth|seventh|eighth)\b", lambda m: {
-            "first": "1st", "second": "2nd", "third": "3rd", "fourth": "4th", "fifth": "5th", "sixth": "6th", "seventh": "7th", "eighth": "8th"}[m[1].lower()], a, flags=re.I))]
-        return float(bool(n) and n[0] == c["gold"] == n[-1])
+        a = re.sub(r"\b(first|second|third|fourth|fifth|sixth|seventh|eighth)\b", lambda m: {
+            "first": "1st", "second": "2nd", "third": "3rd", "fourth": "4th", "fifth": "5th", "sixth": "6th", "seventh": "7th", "eighth": "8th"}[m[1].lower()], a, flags=re.I)
+        P = r"(\d+)(?:st|nd|rd|th)\b"                      # where it says you are; else the first place it names
+        n = re.findall(r"\b(?:you(?:'re| are| will be| would be|'ll be| move| take| end up)|now)\s+(?:(?:now|in|into|the|to|up|be|over)\s+)*" + P, a, re.I) or re.findall(P, a)[:1]
+        return float(bool(n) and int(n[-1]) == c["gold"])
     if t == "letters":
         return float(c["want"] in re.sub(r"[^a-z]", "", a.lower()))
     if t == "unknown":
@@ -895,7 +897,7 @@ def smart_score(reply, c):
     if t == "shorter":
         if not 5 <= len(words) <= c["max"]:
             return 0.0
-        return sum(f" {qa_norm(x)} " in f" {qa_norm(a)} " for x in c["keep"]) / len(c["keep"])
+        return sum(any(f" {qa_norm(y)} " in f" {qa_norm(a)} " for y in x) for x in c["keep"]) / len(c["keep"])
     head = f" {qa_norm(' '.join(words[:c.get('first', 60)]))} "                         # "text"
     return float(any(f" {qa_norm(x)} " in head for x in c["any"]) and not (c["none"] and re.search(c["none"], a, re.I)))
 
