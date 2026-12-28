@@ -158,8 +158,9 @@ def t_backwards():
 
 
 def t_words():
-    s = " ".join(R.sample("the small red boat sails past quiet green hills while two old friends watch from a wooden bench near our busy harbor".split(), R.randint(5, 12)))
-    return pick(f"How many words are in this: \"{s}\"", f"Count the words: {s}"), {"t": "count", "gold": len(s.split())}
+    s = " ".join(R.sample("the small red boat sails past quiet green hills while two old friends watch from a wooden bench near our busy harbor "
+                          "my sister never drinks cold coffee before school but every teacher brings some cake when it rains on market day so nobody gets hungry".split(), R.randint(4, 13)))
+    return pick(f"How many words are in this: \"{s}\"", f"Count the words: {s}", f"how many words is this \"{s}\"", f"{s}\n\nHow many words did I just write above?"), {"t": "count", "gold": len(s.split())}
 
 
 def t_riddle():
@@ -475,8 +476,8 @@ def w_mix(rows):
 
 
 # ------------------------------------------------------------------------------------------------ all of it
-TRICKS = {"decimal": (t_decimal, 220), "version": (t_version, 40), "sort": (t_sort, 60), "minus": (t_minus, 60), "letters": (t_letters, 220), "backwards": (t_backwards, 60), "words": (t_words, 50),
-          "riddle": (t_riddle, 420), "premise": (t_premise, 110), "unknown": (t_unknown, 60), "time": (t_time, 130), "sum": (t_sum, 170)}
+TRICKS = {"decimal": (t_decimal, 150), "version": (t_version, 90), "sort": (t_sort, 30), "minus": (t_minus, 60), "letters": (t_letters, 220), "backwards": (t_backwards, 130), "words": (t_words, 170),
+          "riddle": (t_riddle, 420), "premise": (t_premise, 110), "unknown": (t_unknown, 30), "time": (t_time, 130), "sum": (t_sum, 220)}
 TALK = {"list": (k_list, 170), "followup": (k_capital, 110), "running": (k_running, 130), "shorter": (k_shorter, 110), "only": (k_only, 130)}
 
 
