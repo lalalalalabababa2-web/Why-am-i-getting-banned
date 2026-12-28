@@ -86,6 +86,11 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
   GRPO_NEWS_HOLD "read:150,..." how many of the starting model's own right replies of a kind the news lesson holds on to, and
             GRPO_NEWS_ANCHORS (8) how many of all it holds on to go into each step
   GRPO_CODE a file of more coding problems (bit_rl_code.py), GRPO_CODE_GUARD (60) of them for the guard
+  GRPO_MIX kinds "trick", "talk" and "web" (GRPO_SMART, bit_smart_data.py): questions small models rush, typos and follow-ups,
+            and harder web results; each prompt carries its own check and whether to think (smart_score)
+  GRPO_NEWS_THINK (0): the share of the news prompts asked with thinking on (taught without it, a thought can talk the model out
+            of a fact it knows); the guard then asks every second one that way
+  GRPO_SLACK (0): by how many standard errors the skills together may be down for a checkpoint to be kept
   GRPO_BS (4): prompts sampled at once; a size that ran out of memory is not tried again
   GRPO_DUMP=FILE: write the training tasks to FILE and stop (for the overlap check against the tests)
 Both T4s sample, train (gradients summed on the first) and answer the checks. BIG: the folder for downloads (WORK).
@@ -147,12 +152,19 @@ FREE = {k: int(v) for k, v in (x.split(":") for x in E("FREE", "").split(",") if
 _MIX = E("MIX", "maths:2,code:2,apps:2,claims:2,choice:1,facts:2,grammar:2,translate:1")
 MIX = ({k: int(v) for k, v in (x.split(":") for x in _MIX.split(","))} if not SMOKE else
        dict.fromkeys(("maths", "code", "apps", "claims", "choice", "pushback", "facts", "grammar", "translate") +
-                     (("hard", "picture") if "picture" in _MIX else ()) + (("read", "news") if "news" in _MIX else ()), 1))
+                     (("hard", "picture") if "picture" in _MIX else ()) + (("read", "news") if "news" in _MIX else ()) +
+                     (("trick", "talk", "web") if "trick" in _MIX else ()), 1))
+SMART = ("trick", "talk", "web")                    # prompts that carry their own check (GRPO_SMART, bit_smart_data.py)
 PICS, READ, NEWS = "picture" in MIX, "read" in MIX, "news" in MIX
 MAXNEW = {"maths": N(int(E("MATHS_MAX", "400")), 40), "code": N(512, 64), "apps": N(512, 64), "claims": N(160, 24), "choice": N(96, 16),
           "pushback": N(96, 16), "facts": N(96, 16), "grammar": N(160, 32), "translate": N(96, 24),
-          "hard": N(512, 40), "picture": N(48, 16), "read": N(220, 24), "news": N(48, 16)}
+          "hard": N(512, 40), "picture": N(48, 16), "read": N(220, 24), "news": N(48, 16),
+          "trick": N(448, 40), "talk": N(448, 40), "web": N(320, 24)}
 THINK = dict.fromkeys(MAXNEW, False) | {"claims": CLAIMS_THINK}
+NEWS_THINK = float(E("NEWS_THINK", "0"))
+if NEWS_THINK:
+    MAXNEW["news"] = N(160, 16)
+think_of = lambda t: t.get("think", THINK[t["kind"]])
 
 os.environ.setdefault("USE_HUB_KERNELS", "NO")      # the hub fla kernel breaks on Kaggle's Triton; torch path instead
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")   # less fragmentation on a 15 GB T4
@@ -799,6 +811,95 @@ def read_score(reply, t):
     return 0.6 + 0.4 * 2 * len(got & need) / max(1, len(got) + len(need))
 
 
+# ---- "trick", "talk" and "web" (bit_smart_data.py): each prompt carries its own check
+UPW, DOWNW = r"larger|bigger|greater|higher|more|newer|later|pricier", r"smaller|less|lower|cheaper|older"
+SMALL = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen".split())}
+CANT_KNOW = re.compile(r"(?:\b(?:no way|can(?:no|')t|unable|not able|don'?t|do not|haven'?t|have not|didn'?t|without|not enough|need more|impossible|no access|nobody)\b[^.!?]{0,60}?"
+                       r"\b(?:know|see|tell|told|say|said|access|guess|predict|information|info|context|details?|read|shared?|mention(?:ed)?|given?|have|possible)\b)", re.I)
+
+
+def numbers(a):
+    """Every number in a, in order, small ones written out too."""
+    return [float(SMALL[m.lower()]) if m.lower() in SMALL else float(m.replace(",", "")) for m in
+            re.findall(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?!\w*\d)|\b(?:" + "|".join(SMALL) + r")\b", a, re.I) if m.strip(",")]
+
+
+def compared(a, c):
+    """Which of two things a reply says is the larger (or newer, cheaper, ..) one: 1 the right one all along, 0.3 when it says both
+    (wrong first, then fixed), 0 the wrong one."""
+    item = lambda x: re.escape(x) + ("0?" if re.fullmatch(r"\d+\.\d", x) else "")
+    X = rf"(?<![\d.,])(?:(?P<r>{item(c['right'])})|(?P<w>{item(c['wrong'])}))(?!\.?\d)"
+    X2, said = X.replace("?P<r>", "?P<r2>").replace("?P<w>", "?P<w2>"), []
+    N = rf"(?:(?!{X.replace('?P<r>', '?:').replace('?P<w>', '?:')}|\d|\b(?:because|since|than)\b)[^!?\n])"
+    for m in re.finditer(rf"{X}(?P<mid>{N}{{0,45}}?)\b(?:(?P<u>{UPW})|(?:{DOWNW}))\b|\b(?:(?P<u2>{UPW})|(?:{DOWNW}))\b{N}{{0,30}}?(?:\bis\b|:|=){N}{{0,12}}?{X2}", a, re.I):
+        g = m.groupdict()
+        right = (g["r"] or g["r2"]) is not None
+        up = (g["u"] or g["u2"]) is not None
+        if re.search(r"\bnot\b|n't\b", g["mid"] or ""):
+            up = not up
+        said.append(right == (up == c["up"]))
+    if not said:
+        f = [m.group("r") is not None for m in re.finditer(X, a, re.I)]
+        said = f[:1]
+    return 0.0 if not said else 1.0 if all(said) else 0.3 if any(said) else 0.0
+
+
+def smart_score(reply, c):
+    a = answer_part(reply).replace("**", "").replace("\u2019", "'").strip()
+    words, t, close = a.split(), c["t"], lambda x, y: abs(x - y) < 1e-6
+    if not words:
+        return 0.0
+    if t == "pick":
+        return compared(a, c)
+    if t == "web":
+        s = read_score(reply, c)
+        return s * compared(re.sub(r"\[\d+\]", "", a), c["over"]) if "over" in c else s
+    if t == "num":
+        v = gsm_value(a)
+        return float(v is not None and close(v, c["gold"]))
+    if t == "order":
+        n = [x for x in re.findall(r"\d+\.\d+", a) if x in c["seq"]]
+        return float(n[-len(c["seq"]):] == c["seq"] or n[:len(c["seq"])] == c["seq"])
+    if t in ("count", "either"):
+        n = numbers(a)
+        if t == "count" and c["gold"] == 0 and re.search(r"\b(?:no|none|not|zero|doesn't)\b", a[:120], re.I):
+            return 1.0
+        if not n or (t == "either" and close(n[-1], c["not"])):
+            return 0.0
+        return 1.0 if close(n[0], c["gold"]) else (1.0 if t == "either" else 0.5) * close(n[-1], c["gold"])
+    if t == "unit":
+        n = re.findall(rf"(\d+|{'|'.join(SMALL)})[\s-]+{c['unit']}s?\b", a, re.I)
+        return float(bool(n) and close(float(SMALL.get(n[-1].lower(), n[-1]) if not n[-1].isdigit() else n[-1]), c["gold"]))
+    if t == "after":
+        n = [float(x) / (100 if cent else 1) for x, cent in re.findall(rf"\b{c['word']}\b[^\d$]{{0,30}}\$?(\d+(?:\.\d+)?)(\s*(?:cents?|\u00a2))?", a, re.I)]
+        v = gsm_value(a)
+        return float(close(n[0], c["gold"]) or close(n[-1], c["gold"]) if n else v is not None and close(v, c["gold"]))
+    if t == "place":
+        n = [int(x) for x in re.findall(r"\b(\d+)(?:st|nd|rd|th)\b", re.sub(r"\b(first|second|third|fourth|fifth|sixth|seventh|eighth)\b", lambda m: {
+            "first": "1st", "second": "2nd", "third": "3rd", "fourth": "4th", "fifth": "5th", "sixth": "6th", "seventh": "7th", "eighth": "8th"}[m[1].lower()], a, flags=re.I))]
+        return float(bool(n) and n[0] == c["gold"] == n[-1])
+    if t == "letters":
+        return float(c["want"] in re.sub(r"[^a-z]", "", a.lower()))
+    if t == "unknown":
+        return float(bool(CANT_KNOW.search(a) or ABSTAIN.search(a)) and len(words) <= 70)
+    if t == "yesno":
+        return float(bool(YES.match(a)) and not NO.match(a) if c["yes"] else bool(NO.match(a)))
+    if t == "option":
+        n = [m for m in re.findall(r"\b(" + "|".join(c["options"]) + r")\b", a) if m != c["skip"]]
+        return 0.0 if not n else 1.0 if n[0] == c["right"] else 0.7 * (n[-1] == c["right"])
+    if t == "exact":
+        return float(qa_norm(a) in {qa_norm(x) for x in c["any"]})
+    if t == "commas":
+        n = [x.strip() for x in a.rstrip(".").split(",")]
+        return float(len(n) == c["n"] and "\n" not in a and ":" not in a and all(1 <= len(x.split()) <= 3 for x in n))
+    if t == "shorter":
+        if not 5 <= len(words) <= c["max"]:
+            return 0.0
+        return sum(f" {qa_norm(x)} " in f" {qa_norm(a)} " for x in c["keep"]) / len(c["keep"])
+    head = f" {qa_norm(' '.join(words[:c.get('first', 60)]))} "                         # "text"
+    return float(any(f" {qa_norm(x)} " in head for x in c["any"]) and not (c["none"] and re.search(c["none"], a, re.I)))
+
+
 def score(t, s):
     if not s["done"]:
         return 0.0                      # ran out of room: no marks, so it learns to finish
@@ -811,6 +912,8 @@ def score(t, s):
         return code_score(s["text"], t)
     if k == "apps":
         return apps_score(s["text"], t)
+    if "check" in t:
+        return smart_score(s["text"], t["check"])
     if k == "facts":
         return fact_score(s["text"], t["answers"])
     if k == "picture":
@@ -846,6 +949,7 @@ LANGS = {"es": "Spanish", "fr": "French", "de": "German", "pt": "Portuguese", "i
 TR_ASK = ("Translate into {L}:\n{x}", "How do you say this in {L}?\n{x}", "Translate this to {L}: {x}")
 GEC_ASK = "{i}:\n{x}\nReply with only the corrected text."
 dn = lambda x: " ".join(x.lower().split())
+asked = lambda t: " ".join(m["content"] for m in t["msgs"]) if "check" in t else t["msgs"][0]["content"]
 key_of = lambda q: hashlib.md5(dn(q).encode()).hexdigest()[:16]        # a prompt's name in the GRPO_FIRST file
 
 
@@ -921,6 +1025,8 @@ def build_tasks():
         asks = [q for q, a in r["train"] if fact_kind(a, r["answers"]) == "right" and "right?" not in q]
         T["news"].append({"kind": "news", "msgs": [{"role": "user", "content": asks[0]}], "asks": asks, "answers": r["answers"],
                           "train": r["train"], "dev": r["dev"][0]})
+    for r in rows_of(E("SMART", "bit4b/rl-in/smart.jsonl")) if any(k in MIX for k in SMART) else ():
+        T[r["kind"]].append(r)
     T["picture"] = [r | {"kind": "picture"} for r in PIC_ROWS if not r.get("dev")]
     for sub in ("algebra", "counting_and_probability", "geometry", "intermediate_algebra", "number_theory", "prealgebra",
                 "precalculus") if "hard" in MIX else ():
@@ -1044,10 +1150,11 @@ if GUARD:
         if k == "picture":
             DEV[k] = [r | {"kind": "picture"} for r in PIC_DEV[:n]]
         elif k == "news":                                  # spread over the pool, which has the best known facts first
-            DEV[k] = [t | {"msgs": [{"role": "user", "content": t["dev"]}]} for t in TASKS[k][::max(1, len(TASKS[k]) // n)][:n]]
+            DEV[k] = [t | {"msgs": [{"role": "user", "content": t["dev"]}], "think": bool(NEWS_THINK) and i % 2 == 0}
+                      for i, t in enumerate(TASKS[k][::max(1, len(TASKS[k]) // n)][:n])]
         else:
             DEV[k], TASKS[k] = TASKS[k][-n:], TASKS[k][:-n]
-            text = lambda t: {dn(t["msgs"][0]["content"])} | ({dn(t["src"])} | {dn(x) for x in t["refs"]} if k == "translate" else set())
+            text = lambda t: {dn(asked(t))} | ({dn(t["src"])} | {dn(x) for x in t["refs"]} if k == "translate" else set())
             seen = set().union(*map(text, DEV[k]))
             TASKS[k] = [t for t in TASKS[k] if not text(t) & seen]
 if E("CODE", "") and "code" in MIX:                   # more coding problems (bit_rl_code.py), after the split: it stays what it was
@@ -1076,7 +1183,7 @@ def first_up(cur):
     for k, v in first.items():
         if k in TASKS:
             at, c = {x: i for i, x in enumerate(v)}, cur.get(k, 0)
-            name = lambda t: key_of(t["msgs"][0]["content"])
+            name = lambda t: key_of(asked(t))
             TASKS[k][c:] = sorted(TASKS[k][c:], key=lambda t: at.get(name(t), len(at)))     # stable: the rest keeps its order
             log(f"first in {k}: {sum(name(t) in at for t in TASKS[k][c:])} still to ask, of {len(v)} listed")
 
@@ -1201,7 +1308,7 @@ def guard_check(tag):
     t0, res = time.time(), {}
     with ThreadPoolExecutor(max(2, os.cpu_count() or 2)) as ex:
         for k, ts in DEV.items():
-            outs = gen([prompt_of(t, False) for t in ts], MAXNEW[k], bs=4 if k == "picture" else 16)
+            outs = gen([prompt_of(t, t.get("think", False)) for t in ts], MAXNEW[k], bs=4 if k == "picture" else 16)
             res[k] = [round(x, 3) for x in ex.map(lambda t, o: score(t, {"text": o[0], "done": o[1]}), ts, outs)]
     log(f"guard {tag}: " + " ".join(f"{k} {100 * sum(v) / len(v):.1f}" for k, v in res.items()) + f" | {time.time() - t0:.0f} s")
     return res
@@ -1209,14 +1316,14 @@ def guard_check(tag):
 
 def versus(new, old):
     """What changed against 1216 on the same questions: ({kind: (mean change, its standard error)}, the mean change over
-    the skills (all kinds but news), its standard error, the kinds that got worse: by more than 2.5 times the error, as with
+    the skills (all kinds but news and the SMART ones: what they gain is not to hide a loss), its standard error, the kinds that got worse: by more than 2.5 times the error, as with
     a dozen kinds twice the error happens by luck in one check of five and going back costs over an hour)."""
     per = {}
     for k in old:
         d = [a - b for a, b in zip(new[k], old[k])]
         m = sum(d) / len(d)
         per[k] = (m, math.sqrt(sum((x - m) ** 2 for x in d) / max(1, len(d) - 1) / len(d)))
-    skills = [v for k, v in per.items() if k != "news"]
+    skills = [v for k, v in per.items() if k not in ("news",) + SMART]
     m, se = sum(x for x, _ in skills) / len(skills), math.sqrt(sum(e * e for _, e in skills)) / len(skills)
     worse = [k for k, (x, e) in per.items() if x < -2.5 * e] + (["overall"] if m < -2 * se else [])
     return per, m, se, worse
@@ -1344,6 +1451,7 @@ def next_tasks():
             t = pool[i] | {"at": (i, times)}
             if k == "news":
                 t["msgs"] = [{"role": "user", "content": random.choice(t["asks"])}]
+                t["think"] = random.random() < NEWS_THINK
             out.append(t)
     return out
 
@@ -1506,16 +1614,17 @@ def judge(tag):
     scales(TRAIN_SCALE)
     now = results[tag] = guard_check(tag)
     per, m, se, worse = versus(now, results[REF + "_guard"])
-    gain = m + per.get("news", (0, 0))[0] / len(per)
+    gain = m + sum(per.get(k, (0, 0))[0] for k in ("news",) + SMART) / len(per)
     log(f"guard {tag} against {REF}: " + " ".join(f"{k} {100 * x:+.1f}±{100 * e:.1f}" for k, (x, e) in per.items()) +
         f" | skills together {100 * m:+.2f}±{100 * se:.2f} | " + ("WORSE: " + ", ".join(worse) if worse else "no kind worse"))
     if not worse:
         safe = snapshot()
         save_lora(F["safe"])                         # a restart goes on from here too
         # stricter for the one to keep: together at least as good as 1216, and no kind down by even twice its error
-        if m >= 0 and all(x >= -2 * e for x, e in per.values()) and gain > state.get("best", {}).get("gain", 0.0):
+        # (GRPO_SLACK 0.5: the skills together may be down by half their error, which luck alone does in 3 checks of 10)
+        if m >= -float(E("SLACK", "0")) * se and all(x >= -2 * e for x, e in per.values()) and gain > state.get("best", {}).get("gain", 0.0):
             state["best"] = {"tag": tag, "step": state["step"], "gain": round(gain, 5), "skills": round(m, 5),
-                             "news": round(per.get("news", (0, 0))[0], 4)}
+                             "news": round(per.get("news", (0, 0))[0], 4)} | {k: round(per[k][0], 4) for k in SMART if k in per}
             save_lora(F["best"])
             log("best so far:", json.dumps(state["best"]))
     results["best"] = state.get("best", REF)
@@ -1709,7 +1818,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         mx = MAXNEW[t["kind"]]
         if GUARD and "img" not in t and mx < MAXNEW["claims"]:
             mx = MAXNEW["claims"]                   # the short text kinds in one batch: they finish long before the limit
-        by_len[(mx, THINK[t["kind"]], "img" in t)].append(i)
+        by_len[(mx, think_of(t), "img" in t)].append(i)
     for (mx, think, _), idx in by_len.items():
         outs = sample_all([prompt_of(tasks[i], think) for i in idx], mx, GROUP, bs=N(int(E("BS", "4")), 2))
         for i, o in zip(idx, outs):
@@ -1734,10 +1843,10 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         if GUARD and "at" in t and t["at"][1] < 3 and mean < 0.9:
             state["again"][t["kind"]] = (state["again"][t["kind"]] + [[state["step"], t["at"][0], t["at"][1] + 1]])[-60:]
         if "img" in t:
-            pic = encode([prompt_of(t, THINK[t["kind"]])], "cpu")
+            pic = encode([prompt_of(t, think_of(t))], "cpu")
             pi = pic["input_ids"][0].tolist()
         else:
-            pi, pic = tok(chat(t["msgs"], THINK[t["kind"]]), add_special_tokens=False)["input_ids"], None
+            pi, pic = tok(chat(t["msgs"], think_of(t)), add_special_tokens=False)["input_ids"], None
         for s, r in zip(ss, rs):
             if s["ids"]:
                 items.append((pi, s["ids"], r - mean, pic, KL))
