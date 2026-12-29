@@ -13,4 +13,4 @@ await Promise.all([...Array(Math.min(WORKERS, list.length))].map(async () => {
   await br.close();
 }));
 console.log('frames', n, (Date.now() - t0) / 1000 + 's');
-if (!still.length) execFileSync('ffmpeg', ['-v', 'error', '-y', '-framerate', FPS, '-i', 'frames/%05d.jpg', '-i', 'build/audio.wav', '-c:v', 'libx264', '-crf', '22', '-preset', 'slow', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-shortest', '-movflags', '+faststart', out + '.mp4'], { stdio: 'inherit' });
+if (!still.length) execFileSync('ffmpeg', ['-v', 'error', '-y', '-framerate', FPS, '-i', 'frames/%05d.jpg', '-i', 'build/audio.wav', '-c:v', 'libx264', '-crf', '26', '-preset', 'slow', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-shortest', '-movflags', '+faststart', out + '.mp4'], { stdio: 'inherit' });
