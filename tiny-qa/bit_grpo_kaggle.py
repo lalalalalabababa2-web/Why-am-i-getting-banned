@@ -79,6 +79,7 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
   GRPO_FIRST: a json of the work repo, {kind: [key_of(prompt), ..]}: these prompts come first in their pool (the ones a run
             on the phone file got right only sometimes: a prompt whose answers all score the same teaches nothing); read again
             at every guard check
+  GRPO_SKIP: a json list of the work repo, [key_of(prompt), ..]: code and apps prompts nobody practises, as a local test asks them
   GRPO_GUARD_N "code:60,...": how many questions of a kind the guard holds out
   GRPO_GEC_MIN (0.15): only grammar pairs with at least that share of their words changed; GRPO_GEC_H (0.4) hours of them
             are taught directly before the RL steps, and stay only if grammar went up and nothing else got worse
@@ -1245,6 +1246,11 @@ if E("CODE", "") and "code" in MIX:                   # more coding problems (bi
         more = more[:-n]
     TASKS["code"] += more
     random.Random(12).shuffle(TASKS["code"])
+if E("SKIP", ""):                                     # the local tests' own problems: never practised
+    skip = set(json.load(open(hf_hub_download(REPO, E("SKIP", ""), token=TOK, local_dir=f"{WORK}/prev") if not os.path.exists(E("SKIP", "")) else E("SKIP", ""))))
+    n = {k: len(v) for k, v in TASKS.items()}
+    TASKS = {k: [t for t in v if k not in ("code", "apps") or key_of(asked(t)) not in skip] for k, v in TASKS.items()}
+    log("left out for the local tests:", {k: n[k] - len(v) for k, v in TASKS.items() if n[k] > len(v)})
 if GUARD:
     log("held out for the guard:", {k: len(v) for k, v in DEV.items()})
 
