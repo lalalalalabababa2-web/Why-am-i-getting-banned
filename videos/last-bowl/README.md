@@ -10,7 +10,8 @@ Stack: JavaScript, three.js 0.170, Python 3 for audio. Voices: Kokoro TTS (Apach
 
 ## Edit
 - `src/captions.json` – lines and timings (drives captions, lip sync and voices)
-- `src/main.js` – `SHOTS`: one function per shot, camera + poses
+- `src/shots-soup.js` – `SHOTS`: one function per shot, camera + poses
+- `src/main.js` – renderer, arm IK, film pass (focus blur, contact shadows, grain)
 - `src/models.js` – characters and island
 - `src/audio.py` – score, effects, mix
 
