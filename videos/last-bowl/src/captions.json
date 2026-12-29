@@ -1,0 +1,23 @@
+[
+ {"t":[0.15,1.8],"text":"RUN!!!","who":"gale","style":"shout","y":0.30},
+ {"t":[2.5,4.1],"text":"one sec.","who":"pim","style":"talk","y":0.74},
+ {"t":[4.4,5.9],"text":"soup's not done.","who":"pim","style":"talk","y":0.78},
+ {"t":[6.6,8.1],"text":"PIM!! THE STORM!!","who":"tonk","style":"shout","y":0.20},
+ {"t":[8.3,10.3],"text":"99 players ran\nfrom the storm.","who":"narr","style":"narr","y":0.16},
+ {"t":[10.5,12.1],"text":"1 made lunch.","who":"narr","style":"narr","y":0.16},
+ {"t":[12.3,13.1],"text":"WE GO NORTH!","who":"tonk","style":"shout","y":0.20},
+ {"t":[13.3,14.0],"text":"SOUTH!","who":"tonk","style":"shout","y":0.20},
+ {"t":[14.05,14.6],"text":"oh no.","who":"tonk","style":"talk","y":0.76},
+ {"t":[14.8,16.9],"text":"I AM THE END\nOF ALL THINGS!","who":"gale","style":"shout","y":0.83},
+ {"t":[17.5,19.1],"text":"you eat yet?","who":"pim","style":"talk","y":0.76},
+ {"t":[20.4,21.5],"text":"...what?","who":"gale","style":"talk","y":0.83},
+ {"t":[21.9,23.6],"text":"it's leek.","who":"pim","style":"talk","y":0.80},
+ {"t":[27.6,29.1],"text":"OH, THAT'S GOOD.","who":"gale","style":"shout","y":0.83},
+ {"t":[29.4,31.9],"text":"Turns out, she\nwasn't closing in.","who":"narr","style":"narr","y":0.16},
+ {"t":[32.2,34.4],"text":"She was coming over.","who":"narr","style":"narr","y":0.16},
+ {"t":[34.8,35.7],"text":"IS THAT SOUP?!","who":"crowd","style":"shout","y":0.20},
+ {"t":[35.8,36.7],"text":"I LOVE SOUP!!","who":"crowd","style":"shout","y":0.24},
+ {"t":[37.0,38.7],"text":"THERE IS\nA LINE.","who":"gale","style":"shout","y":0.83},
+ {"t":[39.4,41.1],"text":"I PLANNED THIS.","who":"tonk","style":"shout","y":0.18},
+ {"t":[41.4,42.6],"text":"seconds?","who":"pim","style":"talk","y":0.80}
+]

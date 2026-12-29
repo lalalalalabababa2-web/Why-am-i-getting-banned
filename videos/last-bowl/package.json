@@ -1,0 +1,3 @@
+{"name":"last-bowl","private":true,"version":"1.0.0","type":"module",
+ "scripts":{"audio":"python3 src/audio.py","build":"node src/build.mjs","render":"node src/render.mjs"},
+ "dependencies":{"@fontsource/baloo-2":"^5.0.0","@fontsource/bowlby-one":"^5.0.0","esbuild":"^0.24.0","three":"^0.170.0"}}
