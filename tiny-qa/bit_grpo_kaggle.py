@@ -418,11 +418,41 @@ def encode(prompts, d):
 
 
 plen = lambda p: len(p[0]) if isinstance(p, tuple) else len(p)
+CUTS = (24, 48, 80, 120, 160, 224, 320, 448)          # GRPO_CUT=1: after this many new tokens, finished replies leave the batch
+
+
+def replies(m, enc, limits, n=1, **how):
+    """n replies to each prompt in enc, as token lists. Replies that are finished, or as long as their prompt's limit,
+    are taken out of the batch on the way, so one long reply does not keep all the short ones on the card."""
+    ids, mask = (enc[k].repeat_interleave(n, 0) for k in ("input_ids", "attention_mask"))
+    limits = [x for x in limits for _ in range(n)]
+    out, alive, cache, at = [[] for _ in limits], list(range(len(limits))), None, 0
+    for cut in sorted({c for c in CUTS if c < max(limits)} | set(limits)):
+        g = m.generate(input_ids=ids, attention_mask=mask, max_new_tokens=cut - at, return_dict_in_generate=True,
+                       pad_token_id=tok.pad_token_id, **({} if cache is None else {"past_key_values": cache}), **how)
+        new = g.sequences[:, ids.shape[1]:]
+        rows = new.tolist()
+        for i, r in zip(alive, rows):
+            out[i] += r
+        keep = [k for k, (i, r) in enumerate(zip(alive, rows)) if limits[i] > cut and not any(t in EOS_IDS for t in r)]
+        if not keep:
+            break
+        mask = torch.cat([mask, mask.new_ones(len(rows), new.shape[1])], 1)
+        ids, cache, at = g.sequences, g.past_key_values, cut
+        if len(keep) < len(alive):
+            idx = torch.tensor(keep, device=ids.device)
+            ids, mask, alive = ids[idx], mask[idx], [alive[k] for k in keep]
+            for layer in cache.layers:
+                layer.reorder_cache(idx)
+            m.model.rope_deltas = m.model.rope_deltas[idx]
+        g = None
+    return out
 
 
 def gen(prompts, max_new, bs=8):
     """Greedy replies for the checks (same settings as the CPU checks), every other batch on the second GPU:
     [(text, finished)]."""
+    CUT = E("CUT", "0") == "1"
     bs *= int(E("GENX", "1"))                       # a card with more memory than a T4 answers more at once
     out = [None] * len(prompts)
     order = sorted(range(len(prompts)), key=lambda i: plen(prompts[i]))
@@ -436,7 +466,10 @@ def gen(prompts, max_new, bs=8):
             enc = encode([prompts[i] for i in idx], d)
             try:
                 with torch.no_grad(), autocast(d.type):
-                    g = m.generate(**enc, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.pad_token_id)
+                    if CUT and not isinstance(prompts[idx[0]], tuple):
+                        g = replies(m, enc, [max_new] * len(idx), do_sample=False)
+                    else:
+                        g = m.generate(**enc, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.pad_token_id)[:, enc["input_ids"].shape[1]:]
             except torch.OutOfMemoryError:
                 if len(idx) == 1:
                     raise
@@ -446,7 +479,7 @@ def gen(prompts, max_new, bs=8):
                 todo[:0] = [idx[:len(idx) // 2], idx[len(idx) // 2:]]
                 continue
             with TOK_LOCK:
-                texts = tok.batch_decode(g[:, enc["input_ids"].shape[1]:], skip_special_tokens=False)
+                texts = tok.batch_decode(g, skip_special_tokens=False)
             for i, t in zip(idx, texts):
                 out[i] = (strip_end(t), any(e in t for e in EOS))
 
@@ -473,7 +506,8 @@ MOST = [int(E("MOST", str(10 ** 9)))]                                      # seq
 
 def sample(m, prompts, max_new, n, bs):
     """n sampled replies per prompt from model m (its own device): [[{"ids", "text", "done"}]]. Batches that are too
-    big, or that run out of memory all the same, are halved: fewer prompts, then fewer answers at a time."""
+    big, or that run out of memory all the same, are halved: fewer prompts, then fewer answers at a time. max_new may be
+    a list, one limit per prompt (GRPO_CUT)."""
     d = next(m.parameters()).device
     out = [[] for _ in prompts]
     order = sorted(range(len(prompts)), key=lambda i: plen(prompts[i]))
@@ -491,9 +525,13 @@ def sample(m, prompts, max_new, n, bs):
         try:
             enc = enc.to(d)
             with torch.no_grad(), autocast(d.type):
-                comp = m.generate(**enc, max_new_tokens=max_new, num_return_sequences=r, do_sample=True, temperature=TEMP,
-                                  top_p=1.0, top_k=0, repetition_penalty=1.0, pad_token_id=tok.pad_token_id,
-                                  eos_token_id=EOS_IDS)[:, start:].tolist()
+                if isinstance(max_new, list):
+                    comp = replies(m, enc, [max_new[i] for i in idx], r, do_sample=True, temperature=TEMP, top_p=1.0, top_k=0,
+                                   repetition_penalty=1.0, eos_token_id=EOS_IDS)
+                else:
+                    comp = m.generate(**enc, max_new_tokens=max_new, num_return_sequences=r, do_sample=True, temperature=TEMP,
+                                      top_p=1.0, top_k=0, repetition_penalty=1.0, pad_token_id=tok.pad_token_id,
+                                      eos_token_id=EOS_IDS)[:, start:].tolist()
         except torch.OutOfMemoryError:
             if len(idx) * r == 1:
                 raise
@@ -1905,11 +1943,13 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         mx = MAXNEW[t["kind"]]
         if GUARD and "img" not in t and mx < MAXNEW["claims"]:
             mx = MAXNEW["claims"]                   # the short text kinds in one batch: they finish long before the limit
-        elif E("WIDE", "0") == "1" and "img" not in t and mx > MAXNEW["claims"]:
-            mx = max(MAXNEW[k] for k in MIX if k != "picture")    # and the long ones in another, on a card they fit on
-        by_len[(mx, think_of(t), "img" in t)].append(i)
-    for (mx, think, _), idx in by_len.items():
-        outs = sample_all([prompt_of(tasks[i], think) for i in idx], mx, GROUP, bs=N(int(E("BS", "4")), 2))
+        if E("CUT", "0") == "1" and replica is None and "img" not in t:
+            by_len["text"].append(i)                # all of them together, each with its own limit
+        else:
+            by_len[(mx, think_of(t), "img" in t)].append(i)
+    for key, idx in by_len.items():
+        mx = [MAXNEW[tasks[i]["kind"]] for i in idx] if key == "text" else key[0]
+        outs = sample_all([prompt_of(tasks[i], think_of(tasks[i])) for i in idx], mx, GROUP, bs=N(int(E("BS", "4")), 2))
         for i, o in zip(idx, outs):
             samples[i] = o
     t_gen = time.time() - t_step
