@@ -57,6 +57,7 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
             built by bit_rl_pictures.py: multiple choice and short answers; its "dev" rows are the picture check)
   GRPO_FREE "maths:160,code:220,...": for these kinds the length term starts past that many tokens, so a right answer
             of Bit's usual length keeps full marks and only a longer one loses some
+  GRPO_IDK_ADD=lost: "I don't know." goes only into the facts groups where every answer is wrong and they do not agree
   GRPO_IDK_ADD=0: no "I don't know." is put into the facts groups (with it, a CPU round came to abstain on nearly
             everything; 1216 already says it on its own, so its own samples carry the reward)
   GRPO_QUICK=1: a short run (about 2 h). Instead of the full checks, which take most of an hour, 1216 and the trained
@@ -154,7 +155,7 @@ BREVITY_KINDS = set(E("BREVITY_KINDS", "claims,choice,pushback,facts,grammar,tra
 # facts: the reward for "I don't know" (right 1, wrong 0; 0 turns it off). 0.2, not higher: it only pays to abstain
 # where a guess is right less than 1 time in 5, so answers the model does know aren't given up
 ABSTAIN_R = float(E("ABSTAIN", "0.2"))
-IDK_ADD = E("IDK_ADD", "1") == "1"
+IDK_ADD, IDK_LOST = E("IDK_ADD", "1") == "1", E("IDK_ADD", "1") == "lost"
 FREE = {k: int(v) for k, v in (x.split(":") for x in E("FREE", "").split(",") if x)}
 # prompts per step, by kind (GRPO_MIX="maths:2,code:2,..." to change it). Bit 4B steps 1-274 were maths 2, code 1,
 # apps 2, claims 2, choice 1, facts 1, grammar 1, translate 1. From step 275 no kind weighs less than before (every
@@ -2084,6 +2085,12 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         for t, ss in zip(tasks, samples):
             if t["kind"] == "facts" and len(ss) > 1 and not any(fact_kind(s["text"], t["answers"]) == "abstain" for s in ss):
                 ss[-1] = {"ids": IDK_IDS, "text": IDK, "done": True, "added": True}
+    if ABSTAIN_R > 0 and IDK_LOST:                   # only where the whole group is wrong and each answer is another guess
+        for t, ss in zip(tasks, samples):
+            if t["kind"] == "facts" and len(ss) > 1 and {fact_kind(s["text"], t["answers"]) for s in ss} == {"wrong"}:
+                if agree([s["text"] for s in ss], asked(t)) < 0.5:
+                    ss[-1] = {"ids": IDK_IDS, "text": IDK, "done": True, "added": True}
+                    stats["lost"].append(1)
     for t, ss in zip(tasks, samples):               # facts nobody in the group knew, each answer another guess: what not knowing looks like
         if t["kind"] == "know" and t["check"]["t"] == "fact" and len(ss) > 1:
             said = [fact_said(answer_part(s["text"]), t["check"]["any"]) if s["done"] else "wrong" for s in ss]
@@ -2131,7 +2138,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     if state["step"] % N(10, 1) == 0 or state["step"] <= 3:     # the first steps one by one: their timing
         mean = lambda v: sum(v) / max(1, len(v))
         log(f"step {state['step']}: reward " + " ".join(f"{k[2:]} {mean(v):.2f}" for k, v in sorted(stats.items()) if k.startswith("r_")) +
-            f" | own I don't know {mean(stats['idk'] + stats['know_idk']):.0%}, know wrong {mean(stats['know_wrong']):.0%} | no signal {mean(stats['flat']):.0%} | KL {mean(stats['kl']):.4f} | length {mean(stats['len']):.0f}"
+            f" | own I don't know {mean(stats['idk'] + stats['know_idk']):.0%}, know wrong {mean(stats['know_wrong']):.0%}, guessing groups {len(stats['lost'])} | no signal {mean(stats['flat']):.0%} | KL {mean(stats['kl']):.4f} | length {mean(stats['len']):.0f}"
             + "".join(f" {k[2:]} {mean(v):.0f}" for k, v in sorted(stats.items()) if k.startswith("n_")) +
             f" | {mean(stats['t_gen']):.0f} s sampling, {mean(stats['t_train']):.0f} s training per step")
         stats = defaultdict(list)
