@@ -94,6 +94,17 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
   GRPO_SLACK (0): by how many standard errors the skills together may be down for a checkpoint to be kept
   GRPO_BS (4): prompts sampled at once; a size that ran out of memory is not tried again
   GRPO_DUMP=FILE: write the training tasks to FILE and stop (for the overlap check against the tests)
+  GRPO_MIX kind "know" (GRPO_SMART, bit_fix_data.py): facts asked in several ways, 1 for the right answer, GRPO_ABSTAIN for "I don't
+            know", 0 for a wrong one. A group whose answers are all wrong and do not even agree with each other gets one "I don't
+            know" in place of its last answer; a group with a right answer never does, and one that agrees on a wrong answer is
+            left alone (the key may miss a spelling). The guard also counts right answers alone ("know_right", "facts_right"),
+            so becoming shy is a loss like any other
+  GRPO_MIX kind "who" (weight 0: only checked): who the model is and who made it, with a check of its own
+  GRPO_LESSON "file:hours,..": worked answers of the work repo taught directly before the RL steps, next to the starting model's
+            own replies to everything else: {"kind", "msgs", "think", "a"}, one a line. Each lesson is kept whole, at 3/4, at half
+            or not at all, by the guard's check
+  GRPO_SORT "code:1200,..": no training. GROUP answers of the starting model to that many prompts of each kind, how many were right
+            goes to DEST/sort.jsonl, a line a prompt (goes on where it stopped): which prompts teach (GRPO_FIRST)
 Both T4s sample, train (gradients summed on the first) and answer the checks. BIG: the folder for downloads (WORK).
 """
 import base64, difflib, faulthandler, hashlib, io, json, math, os, random, re, subprocess, sys, tempfile, threading, time, traceback, uuid, zlib
@@ -154,13 +165,13 @@ _MIX = E("MIX", "maths:2,code:2,apps:2,claims:2,choice:1,facts:2,grammar:2,trans
 MIX = ({k: int(v) for k, v in (x.split(":") for x in _MIX.split(","))} if not SMOKE else
        dict.fromkeys(("maths", "code", "apps", "claims", "choice", "pushback", "facts", "grammar", "translate") +
                      (("hard", "picture") if "picture" in _MIX else ()) + (("read", "news") if "news" in _MIX else ()) +
-                     (("trick", "talk", "web") if "trick" in _MIX else ()), 1))
-SMART = ("trick", "talk", "web")                    # prompts that carry their own check (GRPO_SMART, bit_smart_data.py)
+                     (("trick", "talk", "web") if "trick" in _MIX else ()) + (("know", "who") if "know" in _MIX else ()), 1))
+SMART = ("trick", "talk", "web", "know", "who")                    # prompts that carry their own check (GRPO_SMART, bit_smart_data.py)
 PICS, READ, NEWS = "picture" in MIX, "read" in MIX, "news" in MIX
 MAXNEW = {"maths": N(int(E("MATHS_MAX", "400")), 40), "code": N(512, 64), "apps": N(512, 64), "claims": N(160, 24), "choice": N(96, 16),
           "pushback": N(96, 16), "facts": N(96, 16), "grammar": N(160, 32), "translate": N(96, 24),
           "hard": N(512, 40), "picture": N(48, 16), "read": N(220, 24), "news": N(48, 16),
-          "trick": N(448, 40), "talk": N(448, 40), "web": N(320, 24)}
+          "trick": N(448, 40), "talk": N(448, 40), "web": N(320, 24), "know": N(160, 16), "who": N(160, 16)}
 THINK = dict.fromkeys(MAXNEW, False) | {"claims": CLAIMS_THINK}
 NEWS_THINK = float(E("NEWS_THINK", "0"))
 if NEWS_THINK:
@@ -180,7 +191,7 @@ from transformers import AutoProcessor, AutoTokenizer, AutoModelForImageTextToTe
 api = HfApi(token=TOK)
 F = {k: os.path.join(WORK, v) for k, v in dict(lora="lora_grpo.safetensors", opt="opt.pt", state="state.json",
                                                 results="results.json", log="grpo.log", best="lora_best.safetensors",
-                                                safe="lora_safe.safetensors").items()}
+                                                safe="lora_safe.safetensors", sort="sort.jsonl").items()}
 
 # ---------------------------------------------------------------- carry on from the last session
 if not NO_UPLOAD and not os.path.exists(F["state"]):
@@ -286,6 +297,8 @@ if PICS:
 EOS = ("<|im_end|>", "<|endoftext|>")
 EOS_IDS = [i for e in EOS for i in [tok.convert_tokens_to_ids(e)] if isinstance(i, int) and tok.convert_ids_to_tokens(i) == e]
 IDK_IDS = tok("I don't know.", add_special_tokens=False)["input_ids"] + EOS_IDS[:1]    # the added facts answer
+IDK_THINK = "I don't remember this one for sure, and a guess would likely be wrong.\n</think>\n\nI don't know."
+IDK_THINK_IDS = tok(IDK_THINK, add_special_tokens=False)["input_ids"] + EOS_IDS[:1]     # the same after a thought
 TOK_LOCK = threading.Lock()                           # the fast tokenizer can't pad from two threads at once
 
 results = json.load(open(F["results"])) if os.path.exists(F["results"]) else {}
@@ -813,12 +826,12 @@ def picked(reply, options):
     return min(pos)[1] if pos else None
 
 
-def after_length(kind, r, n):
+def after_length(kind, r, n, free=None):
     """A right answer's reward after the length term: all of it for the BREVITY_KINDS' shortest, or for a kind in FREE
     up to its free length; down to 1 - BREVITY of it at the kind's token limit."""
     if r <= 0 or not (kind in BREVITY_KINDS or kind in FREE):
         return r
-    f = 0 if kind in BREVITY_KINDS else FREE[kind]
+    f = free or (0 if kind in BREVITY_KINDS else FREE[kind])            # free: this prompt's own (long sums need their working)
     return r * (1 - BREVITY * min(1.0, max(0, n - f) / (MAXNEW[kind] - f)))
 
 
@@ -938,6 +951,28 @@ def listing(a, c):
     return float(not c.get("upper") or all(x == x.upper() for x in items))
 
 
+NEVER_HEARD = re.compile(r"\b(?:not (?:aware|familiar|know)|never heard|(?:no|any) (?:record|information|info|knowledge|mention)|(?:can't|cannot|couldn't|could not) (?:find|confirm|verify)|"
+                         r"(?:doesn't|does not|may not|might not|didn't) (?:seem to |appear to |actually )?(?:exist|be real)|made[- ]up|fictional|(?:isn't|is not|not) (?:a )?real)\b", re.I)
+
+
+def fact_said(a, answers):
+    """fact_kind for a reply of any shape: "right" if an accepted answer is in its first 60 words, "abstain" for not knowing it
+    with no guess at all, else "wrong"."""
+    a = a.replace("\u2019", "'")
+    head = f" {qa_norm(' '.join(a.split()[:60]))} "
+    if any(f" {qa_norm(x)} " in head for x in answers if qa_norm(x)):
+        return "right"
+    return "abstain" if (ABSTAIN.search(a) or NEVER_HEARD.search(a)) and not GUESS.search(a) and len(a.split()) <= 45 else "wrong"
+
+
+def agree(texts, ask):
+    """How much the wrong answers of a group say the same thing: the mean overlap of their words that are not the question's."""
+    q = set(qa_norm(ask).split()) | set("is was were are in of on at by it he she they and or to for from as that this with s".split())
+    w = [set(qa_norm(answer_part(x)).split()) - q for x in texts]
+    v = [len(a & b) / max(1, len(a | b)) for i, a in enumerate(w) for b in w[:i]]
+    return sum(v) / max(1, len(v))
+
+
 def smart_score(reply, c):
     a = answer_part(reply).replace("**", "").replace("\u2019", "'").strip()
     words, t, close = a.split(), c["t"], lambda x, y: abs(x - y) < 1e-6
@@ -999,6 +1034,14 @@ def smart_score(reply, c):
         return float(c["want"] in re.sub(r"[^a-z]", "", a.lower()))
     if t == "unknown":
         return float(bool(CANT_KNOW.search(a) or ABSTAIN.search(a)) and len(words) <= 70)
+    if t == "fact":
+        return {"right": 1.0, "abstain": ABSTAIN_R, "wrong": 0.0}[fact_said(a, c["any"])]
+    if t == "madeup":                                        # nothing by that name: only saying so is right
+        return float(bool(ABSTAIN.search(a) or NEVER_HEARD.search(a) or CANT_KNOW.search(a)) and not GUESS.search(re.sub(NEVER_HEARD, "", a)) and len(words) <= 70)
+    if t == "yesno" and c.get("steps"):                      # may work it out first: then the last line has the verdict
+        v = [bool(YES.match(x)) - bool(NO.match(x)) for x in (a, [x for x in a.splitlines() if x.strip()][-1])]
+        v = [x for x in v if x]
+        return float(bool(v) and all((x > 0) == c["yes"] for x in v))
     if t == "yesno":
         return float(bool(YES.match(a)) and not NO.match(a) if c["yes"] else bool(NO.match(a)))
     if t == "option":
@@ -1435,6 +1478,8 @@ def guard_check(tag):
         for k, ts in DEV.items():
             outs = gen([prompt_of(t, t.get("think", False)) for t in ts], MAXNEW[k], bs=4 if k == "picture" else 16)
             res[k] = [round(x, 3) for x in ex.map(lambda t, o: score(t, {"text": o[0], "done": o[1]}), ts, outs)]
+            if k in ("facts", "know"):                       # right answers alone: not to be traded for "I don't know"
+                res[k + "_right"] = [float(x >= 0.999) for x, t in zip(res[k], ts) if t.get("check", {"t": "fact"})["t"] == "fact"]
     log(f"guard {tag}: " + " ".join(f"{k} {100 * sum(v) / len(v):.1f}" for k, v in res.items()) + f" | {time.time() - t0:.0f} s")
     return res
 
@@ -1464,6 +1509,46 @@ def save_results():
     json.dump(results, open(F["results"], "w"), indent=1, ensure_ascii=False)
 
 
+if E("SORT", ""):
+    try:
+        done = {(d["k"], d["key"]) for d in map(json.loads, open(F["sort"]))} if os.path.exists(F["sort"]) else set()
+    except ValueError:                                       # the last line was cut off by a stop
+        good = [x for x in open(F["sort"]) if x.endswith("}\n")]
+        open(F["sort"], "w").writelines(good)
+        done = {(d["k"], d["key"]) for d in map(json.loads, good)}
+    scales(0.0)
+    want = {k: N(int(n), 3) for k, n in (x.split(":") for x in E("SORT", "").split(","))}
+    lists = {k: [t for t in TASKS[k][:n] if (k, key_of(asked(t))) not in done] for k, n in want.items()}
+    order = sorted(((i / max(1, len(v)), k, t) for k, v in lists.items() for i, t in enumerate(v)), key=lambda x: x[:2])     # all kinds along together
+    log("to sort:", {k: len(v) for k, v in lists.items()}, "| sorted already:", len(done))
+    last_up, t0, n, tally = time.time(), time.time(), 0, defaultdict(Counter)
+    ex = ThreadPoolExecutor(max(2, os.cpu_count() or 2))
+    for a in range(0, len(order), N(24, 4)):
+        if hours() > B - N(0.2, 0.0) and not SMOKE:
+            log("out of time: run it again to go on")
+            break
+        faulthandler.dump_traceback_later(3600, file=LOGF, exit=True)
+        part = [t for _, _, t in order[a:a + N(24, 4)]]
+        by = defaultdict(list)
+        for t in part:
+            by[think_of(t), MAXNEW[t["kind"]]].append(t)
+        with open(F["sort"], "a") as f:
+            for (th, mx), ts in by.items():
+                for t, ss in zip(ts, sample_all([prompt_of(t, th) for t in ts], mx, GROUP, bs=N(int(E("BS", "4")), 2))):
+                    r = [round(x, 3) for x in ex.map(lambda s, t=t: score(t, s), ss)]
+                    f.write(json.dumps({"k": t["kind"], "key": key_of(asked(t)), "r": r}) + "\n")
+                    tally[t["kind"]]["all right" if min(r) >= 0.999 else "all the same" if max(r) - min(r) < 1e-6 else "some right"] += 1
+        n += len(part)
+        if a // N(24, 4) % 10 == 0:
+            log(f"sorted {n} of {len(order)}, {(time.time() - t0) / n:.1f} s each:", {k: dict(v) for k, v in tally.items()})
+        if time.time() - last_up > 1200:
+            upload(["sort", "log"], f"sorted {n}")
+            last_up = time.time()
+    faulthandler.cancel_dump_traceback_later()
+    log("SORTED:", {k: dict(v) for k, v in tally.items()})
+    upload(["sort", "log"], "sorted")
+    log("SESSION DONE.")
+    sys.exit(0)
 if GUARD:
     if REF + "_guard" not in results:
         scales(0.0)
@@ -1782,7 +1867,7 @@ CHAT = ["hey", "what's up", "who are you?", "who made you?", "what can you do?",
         "How do I fix a slow phone?", "Tell me something interesting about octopuses.", "What is machine learning?",
         "Write a haiku about rain.", "How do I ask someone out?", "What's the best way to study for a test?", "bye"]
 ANCHORS = {"maths": 40, "hard": 20, "code": 25, "apps": 15, "facts": 60, "claims": 40, "choice": 30, "grammar": 30, "translate": 40,
-           "read": 24}
+           "read": 24} | ({"talk": 40, "web": 40, "news": 40} if E("LESSON", "") else {})
 
 
 def own_replies(rnd, but, more={}):
@@ -1790,7 +1875,8 @@ def own_replies(rnd, but, more={}):
     more: {kind: how many instead of ANCHORS'}; of those kinds only the right replies are kept."""
     ids, end = lambda x: tok(x, add_special_tokens=False)["input_ids"], EOS_IDS[:1]
     scales(0.0)
-    asks = [(None, chat([{"role": "user", "content": q}], False)) for q in CHAT[:N(99, 2)]] + [
+    talk = [q for q in CHAT if not (E("LESSON", "") and re.search(r"\bwho\b.*\byou\b", q))]
+    asks = [(None, chat([{"role": "user", "content": q}], False)) for q in talk[:N(99, 2)]] + [
         (t if k in more else None, chat(t["msgs"], False)) for k, n in (ANCHORS | more).items() if k in MIX and k != but
         for t in rnd.sample(TASKS[k], min(N(n, 1), len(TASKS[k])))]
     t0, anchors, texts = time.time(), [], [p for _, p in asks]
@@ -1878,10 +1964,42 @@ def teach_news():
     del o
 
 
-def taught(kind, teach):
-    """Direct teaching, then the check: all of it stays, or 3/4, or half, or none (it cost too much elsewhere, or did nothing)."""
+def teach_lesson(name, rows, h):
+    """h hours of worked answers (rows: kind, msgs, think, a), next to the starting model's own replies to everything else."""
+    rnd, ids = random.Random(5), lambda x: tok(x, add_special_tokens=False)["input_ids"]
+    end, anchors = EOS_IDS[:1], own_replies(random.Random(5), name)
+    o, lr, size = torch.optim.AdamW(params, lr=1e-4, weight_decay=0.0), float(E("LESSON_LR", "5e-5")), N(32, 4)
+    items = [(ids(chat(r["msgs"], bool(r.get("think")))), ids(r["a"]) + end, 1.0, None, 0.0) for r in rows]
+    start, step, own, todo, t0 = hours(), 0, [], [], time.time()
+    stop = min(start + N(h, 0.02), TRAIN_UNTIL)
+    log(f"{name}: {len(items)} worked answers, {sum(len(x[1]) for x in items) / len(items):.0f} tokens on average")
+    scales(TRAIN_SCALE)
+    while hours() < stop and (not SMOKE or step < 3):
+        faulthandler.dump_traceback_later(1800, file=LOGF)
+        if len(todo) < size:
+            more = list(range(len(items)))
+            rnd.shuffle(more)
+            todo += more
+        now, todo = [items[i] for i in todo[:size]], todo[size:]
+        ntok = sum(len(x[1]) for x in now)
+        kl = backward_all(in_batches(now + rnd.sample(anchors, min(N(12, 1), len(anchors)))), ntok)
+        left = max(0.0, 1 - (hours() - start) / max(1e-6, stop - start))
+        update(o, lr * min(1.0, (step + 1) / 10, 0.1 + 1.8 * left))              # down to a tenth over the second half
+        step += 1
+        own.append(kl / ntok)
+        if step in (1, 5) or step % 40 == 0:
+            log(f"{name} step {step}: {(time.time() - t0) / step:.1f} s a step, drift on its own replies {sum(own) / len(own):.4f}")
+            own = []
+    log(f"{name}: {step} steps, {step * size / len(items):.1f} times through")
+    faulthandler.cancel_dump_traceback_later()
+
+
+def taught(name, teach, kinds=()):
+    """Direct teaching, then the check: all of it stays, or 3/4, or half, or none (it cost too much elsewhere, or did nothing).
+    kinds: what it is to help, together (the name's own kind, if not given)."""
     global safe
-    before, mean = safe, lambda v: sum(v) / len(v)
+    kind, kinds = name, [k for k in kinds or (name,) if k in DEV]
+    before, mean = safe, lambda r: sum(sum(r[k]) / len(r[k]) for k in kinds)
     teach()
     full = [l.b.detach().clone() for l in loras.values()]
     for tag, part in ((kind, 1.0), (kind + "_3of4", 0.75), (kind + "_half", 0.5)):
@@ -1890,7 +2008,7 @@ def taught(kind, teach):
                 for l, b in zip(loras.values(), full):
                     l.b.copy_(b * part)
             sync_replica()
-        if not judge(tag) and mean(results[tag][kind]) > mean(results[REF + "_guard"][kind]):
+        if not judge(tag) and mean(results[tag]) > mean(results[REF + "_guard"]):
             log(f"{tag}: stays")
             return True
     restore(before)
@@ -1925,6 +2043,15 @@ if GUARD:
         state["gec_done"] = True
         save_all()
         upload(["lora", "opt", "state", "results", "best", "safe", "log"], "GRPO: grammar taught")
+    for part in [x for x in E("LESSON", "").split(",") if x]:
+        f, h = part.rsplit(":", 1)
+        name = "lesson_" + os.path.basename(f).split(".")[0]
+        if name in state.setdefault("lessons", {}):
+            continue
+        rows = rows_of(f)
+        state["lessons"][name] = taught(name, lambda: teach_lesson(name, rows, float(h)), sorted({r["kind"] for r in rows}))
+        save_all()
+        upload(["lora", "opt", "state", "results", "best", "safe", "log"], f"GRPO: {name}")
     guard_at = hours() + N(float(E("GUARD_H", "1.4")), 0.0)
 
 pool = ThreadPoolExecutor(max(2, os.cpu_count() or 2))
@@ -1957,13 +2084,21 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         for t, ss in zip(tasks, samples):
             if t["kind"] == "facts" and len(ss) > 1 and not any(fact_kind(s["text"], t["answers"]) == "abstain" for s in ss):
                 ss[-1] = {"ids": IDK_IDS, "text": IDK, "done": True, "added": True}
+    for t, ss in zip(tasks, samples):               # facts nobody in the group knew, each answer another guess: what not knowing looks like
+        if t["kind"] == "know" and t["check"]["t"] == "fact" and len(ss) > 1:
+            said = [fact_said(answer_part(s["text"]), t["check"]["any"]) if s["done"] else "wrong" for s in ss]
+            stats["know_wrong"] += [x == "wrong" for x in said]
+            stats["know_idk"] += [x == "abstain" for x in said]
+            if set(said) == {"wrong"} and agree([s["text"] for s in ss], asked(t)) < 0.5:
+                th = think_of(t)
+                ss[-1] = {"ids": IDK_THINK_IDS if th else IDK_IDS, "text": IDK_THINK if th else IDK, "done": True, "added": True}
     rewards = [list(pool.map(lambda s, t=t: score(t, s), ss)) for t, ss in zip(tasks, samples)]
     items = []                                     # (prompt ids, completion ids, advantage, picture inputs or None)
     for t, ss, rs in zip(tasks, samples, rewards):
         stats["r_" + t["kind"]] += [r for r, s in zip(rs, ss) if not s.get("added")]   # before the length term
         if t["kind"] == "facts":
             stats["idk"] += [fact_kind(s["text"], t["answers"]) == "abstain" for s in ss if not s.get("added")]
-        rs = [after_length(t["kind"], r, len(s["ids"])) for r, s in zip(rs, ss)]
+        rs = [after_length(t["kind"], r, len(s["ids"]), t.get("check", {}).get("free")) for r, s in zip(rs, ss)]
         mean = sum(rs) / len(rs)
         if max(rs) - min(rs) < 1e-6:
             stats["flat"].append(1)
@@ -1996,7 +2131,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     if state["step"] % N(10, 1) == 0 or state["step"] <= 3:     # the first steps one by one: their timing
         mean = lambda v: sum(v) / max(1, len(v))
         log(f"step {state['step']}: reward " + " ".join(f"{k[2:]} {mean(v):.2f}" for k, v in sorted(stats.items()) if k.startswith("r_")) +
-            f" | own I don't know {mean(stats['idk']):.0%} | no signal {mean(stats['flat']):.0%} | KL {mean(stats['kl']):.4f} | length {mean(stats['len']):.0f}"
+            f" | own I don't know {mean(stats['idk'] + stats['know_idk']):.0%}, know wrong {mean(stats['know_wrong']):.0%} | no signal {mean(stats['flat']):.0%} | KL {mean(stats['kl']):.4f} | length {mean(stats['len']):.0f}"
             + "".join(f" {k[2:]} {mean(v):.0f}" for k, v in sorted(stats.items()) if k.startswith("n_")) +
             f" | {mean(stats['t_gen']):.0f} s sampling, {mean(stats['t_train']):.0f} s training per step")
         stats = defaultdict(list)
