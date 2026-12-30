@@ -423,6 +423,7 @@ plen = lambda p: len(p[0]) if isinstance(p, tuple) else len(p)
 def gen(prompts, max_new, bs=8):
     """Greedy replies for the checks (same settings as the CPU checks), every other batch on the second GPU:
     [(text, finished)]."""
+    bs *= int(E("GENX", "1"))                       # a card with more memory than a T4 answers more at once
     out = [None] * len(prompts)
     order = sorted(range(len(prompts)), key=lambda i: plen(prompts[i]))
     batches = [order[k:k + bs] for k in range(0, len(order), bs)]
@@ -1904,6 +1905,8 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         mx = MAXNEW[t["kind"]]
         if GUARD and "img" not in t and mx < MAXNEW["claims"]:
             mx = MAXNEW["claims"]                   # the short text kinds in one batch: they finish long before the limit
+        elif E("WIDE", "0") == "1" and "img" not in t and mx > MAXNEW["claims"]:
+            mx = max(MAXNEW[k] for k in MIX if k != "picture")    # and the long ones in another, on a card they fit on
         by_len[(mx, think_of(t), "img" in t)].append(i)
     for (mx, think, _), idx in by_len.items():
         outs = sample_all([prompt_of(tasks[i], think) for i in idx], mx, GROUP, bs=N(int(E("BS", "4")), 2))
