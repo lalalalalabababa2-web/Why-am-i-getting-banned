@@ -6,7 +6,7 @@ the Hugging Face folder). The template adds one line to the system message and s
 where someone asks the model who it is, in a short message: every other chat reads exactly as it did before, so the
 model's scores stay what they were.
 
-  python3 -I bit_name.py HF_DIR 1228      (before the GGUF conversion and the MNN export)
+  python3 -I bit_name.py HF_DIR 1228 ["Creator Name"]      (before the GGUF conversion and the MNN export)
 """
 import json
 import os
@@ -18,8 +18,8 @@ ASKS = ["your name", "ur name", "who are you", "who r u", "who are u", "what are
         "bit are you", "bit are u", "ai are you", "ai are u", "who made you", "who made u", "who created you", "who built you",
         "who trained you", "about yourself", "introduce yourself", "call you", "bit 12", "bit 4b", "bit4b"]
 NOTE = ("Your name is Bit {v}. Your old name was Bit 4B; do not use it. In your thoughts and your answers, "
-        "you are Bit {v}, version {v}, made by Larpbase.")
-THOUGHT = "This is about who I am: Bit {v}, made by Larpbase."      # training left "I'm Bit 4B" in its thoughts: the note alone fails 1 in 10
+        "you are Bit {v}, version {v}, made by {c}.")
+THOUGHT = "This is about who I am: Bit {v}, made by {c}."      # training left "I'm Bit 4B" in its thoughts: the note alone fails 1 in 10
 FIND = """{%- set me = namespace(note='', now=false) %}
 {%- for m in messages %}
     {%- if m.role == 'user' %}
@@ -39,21 +39,22 @@ FIND = """{%- set me = namespace(note='', now=false) %}
 MARK = "{%- set me = namespace(note="
 
 
-def named(t, version):
-    """The template [t] with the version in it."""
+def named(t, version, creator="Larpbase"):
+    """The template [t] with the version and who made it."""
     def sub(t, a, b):
         assert t.count(a) == 1, f"{t.count(a)} places in the template read {a!r}"
         return t.replace(a, b)
     assert MARK not in t, "this template already carries a version"
     assert str(version).isalnum(), version
-    find = FIND.replace("ASKS", ", ".join(json.dumps(a) for a in ASKS)).replace("NOTE", NOTE.format(v=version))
+    assert creator and all(x.isalnum() or x in " .-" for x in creator), creator       # it goes inside quotes in the template
+    find = FIND.replace("ASKS", ", ".join(json.dumps(a) for a in ASKS)).replace("NOTE", NOTE.format(v=version, c=creator))
     t = sub(t, "{%- if tools and tools is iterable and tools is not mapping %}\n",
             find + "{%- if tools and tools is iterable and tools is not mapping %}\n")
     t = sub(t, "            {{- '\\n\\n' + content }}\n        {%- endif %}\n    {%- endif %}\n    {{- '<|im_end|>\\n' }}\n{%- else %}\n",
             "            {{- '\\n\\n' + content }}\n        {%- endif %}\n    {%- endif %}\n"
             "    {%- if me.note %}\n        {{- '\\n\\n' + me.note }}\n    {%- endif %}\n    {{- '<|im_end|>\\n' }}\n{%- else %}\n")
     t = sub(t, "        {{- '<think>\\n' }}\n", "        {{- '<think>\\n' }}\n        {%- if me.now %}\n            {{- '"
-            + THOUGHT.format(v=version) + "' }}\n        {%- endif %}\n")
+            + THOUGHT.format(v=version, c=creator) + "' }}\n        {%- endif %}\n")
     return sub(t, "        {{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}\n    {%- endif %}\n",
                "        {%- if me.note %}\n            {%- set content = content + '\\n\\n' + me.note %}\n        {%- endif %}\n"
                "        {{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}\n"
@@ -61,9 +62,9 @@ def named(t, version):
 
 
 if __name__ == "__main__":
-    folder, version = sys.argv[1:]
+    folder, version, *creator = sys.argv[1:]
     p, q = os.path.join(folder, "chat_template.jinja"), os.path.join(folder, "tokenizer_config.json")
-    t = named(open(p, encoding="utf-8").read(), version)
+    t = named(open(p, encoding="utf-8").read(), version, *creator)
     open(p, "w", encoding="utf-8").write(t)
     c = json.load(open(q, encoding="utf-8"))
     if "chat_template" in c:
