@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Brinebreak</title>
+<meta name="claude:search" content="Brinebreak is an original 3D first-person arena shooter for phones, played with touch controls in landscape. Salt divers in lantern helmets fight bots in team, free-for-all and wave modes across a salt works and a rainy dock. Gritty, bleached early-2010s console look with six guns, aim down sights, slides and streak rewards.">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Saira+Condensed:wght@500;600;700&family=Saira+Stencil+One&display=swap">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+</head>
+<body>
+<div id="stage">
+  <canvas id="gl"></canvas>
+  <div id="hud" hidden>
+    <canvas id="map" width="240" height="240"></canvas>
+    <div id="top"><b id="s0">0</b><span id="clock">8:00</span><b id="s1">0</b></div>
+    <div id="feed"></div>
+    <div id="scope" hidden><i></i></div>
+    <div id="cross"><i></i><i></i><i></i><i></i></div>
+    <div id="mark"><i></i><i></i><i></i><i></i></div>
+    <div id="dirs"></div>
+    <div id="pop"></div>
+    <div id="banner"><strong></strong><span></span></div>
+    <div id="dead" hidden></div>
+    <div id="ammo"><span id="gname"></span><b id="mag">30</b><em id="res">150</em></div>
+    <div id="hp"><i></i></div>
+    <div id="stick"><i></i></div>
+    <div id="btns">
+      <button data-b="pause" aria-label="Pause"><svg viewBox="0 0 24 24"><path d="M7 4h3v16H7zM14 4h3v16h-3z"/></svg></button>
+      <button data-b="fire" aria-label="Fire"><svg viewBox="0 0 24 24"><path d="M9 21V10c0-3 1.5-6 3-7 1.5 1 3 4 3 7v11zM9 17h6"/></svg></button>
+      <button data-b="fire2" aria-label="Fire, left hand"><svg viewBox="0 0 24 24"><path d="M9 21V10c0-3 1.5-6 3-7 1.5 1 3 4 3 7v11zM9 17h6"/></svg></button>
+      <button data-b="ads" aria-label="Aim"><svg viewBox="0 0 24 24" class="l"><circle cx="12" cy="12" r="7"/><path d="M12 2v6M12 16v6M2 12h6M16 12h6"/></svg></button>
+      <button data-b="jump" aria-label="Jump"><svg viewBox="0 0 24 24" class="l"><path d="M5 13l7-7 7 7M5 19l7-7 7 7"/></svg></button>
+      <button data-b="crouch" aria-label="Crouch or slide"><svg viewBox="0 0 24 24" class="l"><path d="M5 5l7 7 7-7M5 11l7 7 7-7"/></svg></button>
+      <button data-b="reload" aria-label="Reload"><svg viewBox="0 0 24 24" class="l"><path d="M19 12a7 7 0 1 1-2.2-5.1M17 2v5h-5"/></svg></button>
+      <button data-b="swap" aria-label="Swap weapon"><svg viewBox="0 0 24 24" class="l"><path d="M4 8h15l-4-4M20 16H5l4 4"/></svg></button>
+      <button data-b="nade" aria-label="Grenade"><svg viewBox="0 0 24 24" class="l"><circle cx="11" cy="14" r="7"/><path d="M11 7V4h5l3 4"/></svg><u id="nn">1</u></button>
+      <div id="streaks"></div>
+    </div>
+  </div>
+  <div id="ui"></div>
+  <div id="load"><h1>Brinebreak</h1><div><i></i></div><p id="lt">Mixing paint</p></div>
+</div>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
