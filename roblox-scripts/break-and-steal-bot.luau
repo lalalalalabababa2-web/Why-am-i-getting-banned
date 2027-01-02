@@ -1,4 +1,4 @@
--- Break and Steal bot v1.22 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.23 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.22"
+local VERSION = "v1.23"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1819,10 +1819,10 @@ end
 ------------------------------------------------------------------ castle and factory
 
 -- Krampus's Castle and Santa's Factory stand on the vault for five minutes, full of loot nobody can steal from you
--- later. In: your own ladder against the lowest roof, the hammer, and drop through the hole. Out: a bomb on the door.
+-- later. Krampus sits on his throne and needs a moment to get up, Santa walks around. In: your own ladder against the lowest roof, the hammer, and drop through the hole. Out: a bomb on the door.
 local EVENTS = {
-	KrampusCastle = { items = "KrampusCastleItems_Local", take = "TakeCastleItem" },
-	SantaFactory = { items = "SantaFactoryBelt_Local", take = "TakeBeltItem" },
+	KrampusCastle = { items = "KrampusCastleItems_Local", take = "TakeCastleItem", rise = 1.2 },
+	SantaFactory = { items = "SantaFactoryBelt_Local", take = "TakeBeltItem", rise = 0 },
 }
 local UNITS = { K = 1e3, M = 1e6, B = 1e9, T = 1e12 }
 local raidRest, raids = 0, 0
@@ -2124,7 +2124,24 @@ local function plantDoor(model)
 end
 
 -- He runs 29.6, you run about 25 with heavy loot, so he must not be close when you grab it.
+-- You want to be through the door before he can cut you off anywhere on the way there.
+local function beatsGuard(from, door, out, rise)
+	local guard = guardRoot()
+	if not guard then
+		return true
+	end
+	local to = door.Position + out * 10
+	for i = 1, 6 do
+		local spot = from + (to - from) * (i / 6)
+		if flat(guard.Position - spot).Magnitude / 29.6 + rise < flat(spot - from).Magnitude / 23 + 0.25 then
+			return false
+		end
+	end
+	return true
+end
+
 local function takeEventLoot(plot, model, info)
+	local patience -- take the chance after this long
 	local belt = info.take == "TakeBeltItem"
 	local till, lastSeen = os.clock() + (belt and 110 or 55), os.clock()
 	local door, out = eventDoor(model), flat(model.FX.CFrame.ZVector).Unit
@@ -2193,8 +2210,11 @@ local function takeEventLoot(plot, model, info)
 			end
 			local guard = guardRoot()
 			local near = guard and flat(guard.Position - root.Position).Magnitude or 99
-			if boom > 1.2 or (near < 22 and shut > 5) then
-				say(boom > 1.2 and "ready to grab it" or "waiting until he walks off")
+			local trip = flat(door.Position - root.Position).Magnitude / 23
+			local early = boom > math.min(1.2, item.prompt.HoldDuration + trip - 0.2)
+			patience = patience or os.clock() + (belt and 1.5 or 22)
+			if early or (not beatsGuard(root.Position, door, out, info.rise) and os.clock() < patience) then
+				say(early and "ready to grab it" or "waiting until he walks off")
 				if near < 9 then
 					walk(root.Position + flat(root.Position - guard.Position).Unit * 8, 2, 0.5)
 				end
