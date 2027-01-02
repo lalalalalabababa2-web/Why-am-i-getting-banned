@@ -1,4 +1,4 @@
--- Break and Steal bot v1.27 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.28 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.27"
+local VERSION = "v1.28"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -2056,17 +2056,25 @@ local function wayUp(model)
 		local along = Vector3.new(-out.Z, 0, out.X)
 		local alongX = math.abs(roof.CFrame.RightVector:Dot(way)) > 0.5
 		local size, wide = alongX and roof.Size.X or roof.Size.Z, alongX and roof.Size.Z or roof.Size.X
-		for shift = -0.4, 0.4, 0.1 do
+		for shift = -0.4, 0.4, 0.05 do
 			local spot = roof.Position + out * (size / 2 + 13) + along * (wide * shift)
 			local low = Vector3.new(spot.X, base + 3, spot.Z)
 			local wall = workspace:Raycast(low, -out * 16, rays)
 			if wall and not workspace:Raycast(low, Vector3.new(0, 150, 0), rays) then
-				-- ledges and arches would catch the ladder halfway, so prefer wall that is flat all the way up
+				-- The ladder is 5 wide and only stretches to the roof when the wall behind all of it is flat. Next to a
+				-- pillar it stays 30 long and ends below the roof, so keep room on both sides too.
 				local uneven = 0
 				for height = low.Y + 4, top, 4 do
-					for _, edge in { -1.5, 1.5 } do
+					for _, edge in { -4, -2, 0, 2, 4 } do
 						local hit = workspace:Raycast(Vector3.new(low.X, height, low.Z) + along * edge, -out * 20, rays)
 						uneven = math.max(uneven, hit and math.abs(hit.Distance - wall.Distance) or 20)
+					end
+				end
+				-- and no raised edge above it that keeps you from stepping onto the roof
+				local over = roof.Position.Y + roof.Size.Y / 2 + 1.4
+				for _, edge in { -2, 0, 2 } do
+					if workspace:Raycast(Vector3.new(low.X, over, low.Z) + along * edge, -out * 16, rays) then
+						uneven = math.max(uneven, 15)
 					end
 				end
 				local far = flat(low - root.Position).Magnitude + (uneven > 1 and 500 + uneven * 10 or 0)
@@ -2100,6 +2108,7 @@ local function climbIn(model)
 	end
 	local top = roof.Position.Y + roof.Size.Y / 2
 	for try = 1, 5 do
+		local short = false
 		say("putting the ladder up")
 		root, humanoid = body()
 		if not root then
@@ -2121,7 +2130,16 @@ local function climbIn(model)
 		end)
 		humanoid:UnequipTools()
 		local till = os.clock() + (up and 14 or 0)
-		while running and enabled and os.clock() < till do
+		local placed = placedLadder()
+		local length = up and placed and placed:GetAttribute("Length")
+		if length and not ledge and placed:GetAttribute("BaseCF").Position.Y + length < top - 2 then
+			note(string.format("the ladder is only %.0f long here, moving over", length))
+			short = true
+			till = 0
+		end
+		local lined = 0
+		while running and enabled and os.clock() < till and lined < 4 do
+			lined += 1
 			local mine = placedLadder()
 			root = body()
 			if not (root and mine) or root.Position.Y > top + 1.5 then
@@ -2177,7 +2195,16 @@ local function climbIn(model)
 			return false
 		end
 		if root.Position.Y < foot.Y + 12 then
-			walk(foot, 1.5, 3)
+			-- back off the wall first, the old ladder may be in between
+			local spot = foot
+			if short then
+				local along = Vector3.new(-way.Z, 0, way.X)
+				local outward = (foot - roof.Position):Dot(along) < 0 and -4 or 4 -- pillars are mostly in the middle
+				spot += along * (try % 2 == 1 and outward or -outward)
+			end
+			walk(root.Position - way * 7, 1.5, 1.5)
+			walk(spot - way * 4, 1.5, 3)
+			walk(spot, 1, 2)
 		end
 	end
 	-- the hammer hits the roof 14 studs in front of you
