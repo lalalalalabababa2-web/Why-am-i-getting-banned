@@ -1,7 +1,8 @@
--- THE BLEAK survivor helper v3 (Roblox place 127962920034579, Luau, any executor, touch screen)
+-- THE BLEAK survivor helper v4 (Roblox place 127962920034579, Luau, any executor, touch screen)
 -- Monster glow and distance through walls, a RUN warning, and markers for survivors, coins, tasers and gates.
 -- Drag the panel anywhere. The markers only draw on your screen; no remotes, no hooks.
 -- When the monster grabs you, it taps the screen fast for you (16 taps break you free).
+-- Auto dodge double-taps your jump button (the game's dive) when the monster gets within grabbing range.
 -- The speed button (off at first) really moves you faster, which the server can see.
 
 local Players = game:GetService("Players")
@@ -169,10 +170,10 @@ table.insert(rows, speedButton)
 local FINGER, TAP_EVERY = 8, 0.08 -- about 12 taps a second
 local free = env.__bleak_free ~= false
 
-table.insert(rows, button(free and "auto break free: on" or "auto break free: off", 0, 96, 236, function(b)
+table.insert(rows, button(free and "break free: on" or "break free: off", 0, 96, 116, function(b)
 	free = not free
 	env.__bleak_free = free
-	b.Text = free and "auto break free: on" or "auto break free: off"
+	b.Text = free and "break free: on" or "break free: off"
 	b.TextColor3 = free and GREEN or GRAY
 end))
 rows[#rows].TextColor3 = free and GREEN or GRAY
@@ -200,6 +201,111 @@ task.spawn(function()
 		else
 			task.wait(0.05)
 		end
+	end
+end)
+
+------------------------------------------------------------------ dodging
+
+local GRAB = 9 -- studs: the monster grabs from 7, plus a little
+local DIVE_TIME = 0.17 -- seconds from deciding to being in the dive
+local DIVE_REST = 1.7
+local dodge = env.__bleak_dodge ~= false
+local dodgedAt = -10
+local offset = Vector2.zero -- what to add to a button's position for a touch (the top bar)
+
+table.insert(rows, button(dodge and "dodge: on" or "dodge: off", 120, 96, 116, function(b)
+	dodge = not dodge
+	env.__bleak_dodge = dodge
+	b.Text = dodge and "dodge: on" or "dodge: off"
+	b.TextColor3 = dodge and GREEN or GRAY
+end))
+rows[#rows].TextColor3 = dodge and GREEN or GRAY
+
+-- One tap on empty screen shows whether touches land shifted.
+local function calibrate()
+	local aim = workspace.CurrentCamera.ViewportSize * Vector2.new(0.5, 0.4)
+	local landed
+	local connection = UserInputService.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch then
+			local at = Vector2.new(input.Position.X, input.Position.Y)
+			if math.abs(at.X - aim.X) < 5 and math.abs(at.Y - aim.Y) < 90 then
+				landed = at
+			end
+		end
+	end)
+	tap()
+	task.wait(0.1)
+	connection:Disconnect()
+	if landed then
+		offset = aim - landed
+	end
+end
+
+local function dive()
+	local pad = me.PlayerGui:FindFirstChild("TouchGui")
+	local jump = pad and pad:FindFirstChild("JumpButton", true)
+	if not (jump and jump.Visible) then
+		return
+	end
+	local at = jump.AbsolutePosition + jump.AbsoluteSize / 2 + offset
+	-- the game wants the second jump 0.07 to 0.35 seconds after the first
+	for press = 1, 2 do
+		pcall(function()
+			Input:SendTouchEvent(FINGER, 0, at.X, at.Y)
+			task.wait(0.03)
+			Input:SendTouchEvent(FINGER, 2, at.X, at.Y)
+		end)
+		if press == 1 then
+			task.wait(0.08)
+		end
+	end
+end
+
+local sight = RaycastParams.new()
+sight.FilterType = Enum.RaycastFilterType.Exclude
+
+local lastFar, lastAt = {}, {}
+
+-- true when the monster will be close enough to grab by the time a dive starts
+local function inReach(root, now)
+	for _, player in Players:GetPlayers() do
+		local body = player ~= me and player.Character
+		local part = body and (player:GetAttribute("Role") == "Monster" or body:GetAttribute("Monster") ~= nil)
+			and body:FindFirstChild("HumanoidRootPart")
+		if part then
+			local far = (part.Position - root.Position).Magnitude
+			local since = now - (lastAt[player] or 0)
+			local closing = since < 0.3 and since > 0 and (lastFar[player] - far) / since or 0
+			lastFar[player], lastAt[player] = far, now
+			if far - math.clamp(closing, 0, 60) * DIVE_TIME < GRAB then
+				sight.FilterDescendantsInstances = { body, me.Character }
+				local wall = far > 5 and workspace:Raycast(root.Position, part.Position - root.Position, sight)
+				if not (wall and wall.Instance and wall.Instance.CanCollide) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+task.spawn(function()
+	if hasInput then
+		calibrate()
+	end
+	while running do
+		local now = os.clock()
+		local root = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+		local able = dodge and hasInput and root and me:GetAttribute("Role") == "Survivor" and me:GetAttribute("InRound")
+			and not (me:GetAttribute("Grabbed") or me:GetAttribute("Dead") or me:GetAttribute("Thrown") or me:GetAttribute("Downed"))
+		if able then
+			local ok, near = pcall(inReach, root, now)
+			if ok and near and now - dodgedAt > DIVE_REST then
+				dodgedAt = now
+				dive()
+			end
+		end
+		task.wait(0.04)
 	end
 end)
 
