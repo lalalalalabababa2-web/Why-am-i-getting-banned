@@ -1,8 +1,9 @@
--- Steal & Defend Pets bot v2.2 (Roblox place 96713292621821, Luau, any executor, touch screen)
+-- Steal & Defend Pets bot v2.4 (Roblox place 96713292621821, Luau, any executor, touch screen)
 -- Plays by itself: buys the best wild pet you can afford, puts it on a stand, collects cash and locks the base.
 -- Defend: chases whoever takes your pet and hits them with your bat. Steal: hacks a base's laser door and brings
 -- its best pet home. Rebirth: rebirths when it pays off, and buys the land, bat and upgrades it asks for.
 -- Sell: sells bag pets that are worse than everything on your stands.
+-- Steal from: tap to choose one player, or Auto. It buys the Speed Coil and runs with it: the speed the game allows.
 -- It walks, holds the game's own prompts and taps the screen: no remotes, no hooks. It never outbids players and
 -- never presses a Robux button. Drag the panel anywhere.
 
@@ -65,7 +66,7 @@ gui.Parent = gethui and gethui() or game:GetService("CoreGui")
 
 local GREEN, GRAY = Color3.fromRGB(110, 230, 130), Color3.fromRGB(150, 150, 150)
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(286, 58)
+panel.Size = UDim2.fromOffset(286, 86)
 panel.Position = env.__pet_bot_spot or UDim2.new(0.5, -143, 0, 60)
 panel.BackgroundTransparency = 1
 panel.Parent = gui
@@ -121,6 +122,16 @@ local function say(text)
 	if main.Text ~= line then
 		main.Text = line
 	end
+end
+
+local log = {} -- what the bot found out, for debugging
+env.__pet_bot_log = log
+
+local function note(text)
+	if #log >= 200 then
+		table.remove(log, 1)
+	end
+	table.insert(log, string.format("%.1f %s", os.clock(), text))
 end
 
 ------------------------------------------------------------------ what things are worth
@@ -248,10 +259,14 @@ local function clearWay(from, to, character)
 		return false
 	end
 	sight.FilterDescendantsInstances = { character, workspace:FindFirstChild("WildPetModels"), wild }
-	for _, height in { -1.5, 1 } do
-		local hit = workspace:Raycast(from + Vector3.new(0, height, 0), way, sight)
-		if hit and hit.Instance.CanCollide then
-			return false
+	local ahead = way.Magnitude > 0.1 and way.Unit or Vector3.new(1, 0, 0)
+	local side = Vector3.new(-ahead.Z, 0, ahead.X)
+	for _, height in { -1.5, -0.7, -0.2, 0.3, 1 } do -- shop counters are thin, so look at many heights
+		for _, edge in { -0.9, 0.9 } do
+			local hit = workspace:Raycast(from + Vector3.new(0, height, 0) + side * edge, way, sight)
+			if hit and hit.Instance.CanCollide then
+				return false
+			end
 		end
 	end
 	local steps = math.ceil(way.Magnitude / 3)
@@ -279,6 +294,51 @@ end
 
 local alarm, defending = nil, false -- alarm: someone to chase
 
+local function gearNamed(pattern)
+	for _, place in { me.Character, me:FindFirstChild("Backpack") } do
+		for _, tool in place:GetChildren() do
+			if tool:IsA("Tool") and string.find(tool:GetAttribute("GearName") or "", pattern) then
+				return tool
+			end
+		end
+	end
+	return nil
+end
+
+-- holds the Speed Coil on long walks and swaps it for the bat, or nothing, near the end
+local function coil(humanoid, character, far)
+	local held = character:FindFirstChildOfClass("Tool")
+	local gear = held and held:GetAttribute("GearName") or ""
+	if far > 18 and not me:GetAttribute("StealName") then
+		local tool = gear ~= "Speed Coil" and (not held or string.find(gear, "Bat$")) and gearNamed("^Speed Coil$")
+		if tool then
+			humanoid:EquipTool(tool)
+		end
+	elseif far < 13 and gear == "Speed Coil" then
+		local bat = defending and gearNamed("Bat$")
+		if bat then
+			humanoid:EquipTool(bat)
+		else
+			humanoid:UnequipTools()
+		end
+	end
+end
+
+-- a way off whatever the bot is stuck on: the clearest of eight directions
+local function wayOut(from, toward, character)
+	local best, bestScore
+	for i = 0, 7 do
+		local way = Vector3.new(math.cos(i * math.pi / 4), 0, math.sin(i * math.pi / 4))
+		if clearWay(from, from + way * 6, character) then
+			local score = way:Dot(toward) + math.random() * 1.5
+			if not best or score > bestScore then
+				best, bestScore = way, score
+			end
+		end
+	end
+	return best
+end
+
 -- Walks to where() until it is `near` studs away. Gives up when told to, when stuck, or out of time.
 local function goTo(where, near, seconds, wanted)
 	local started = os.clock()
@@ -305,11 +365,19 @@ local function goTo(where, near, seconds, wanted)
 		elseif now - markTime > 0.9 then
 			stuck += 1
 			markTime, path = now, nil
-			humanoid.Jump = true
 			if stuck > 6 then
+				note(string.format("stuck at %d, %d, %d while: %s", here.X, here.Y, here.Z, main.Text))
 				break
 			end
+			local out = wayOut(here, flat(target - here).Unit, character)
+			if out and stuck % 3 ~= 0 then
+				wish = out
+				task.wait(0.5)
+				continue
+			end
+			humanoid.Jump = true
 		end
+		coil(humanoid, character, flat(target - here).Magnitude)
 
 		if now - straightAt > 0.2 then
 			straight, straightAt = clearWay(here, target, character), now
@@ -361,15 +429,6 @@ pcall(function()
 	input = game:GetService("VirtualInputManager")
 end)
 local offset = GuiService:GetGuiInset()
-local log = {} -- what the bot found out about this phone, for debugging
-env.__pet_bot_log = log
-
-local function note(text)
-	if #log < 200 then
-		table.insert(log, string.format("%.1f %s", os.clock(), text))
-	end
-end
-
 -- three ways to tap; executors differ in which ones reach the game
 local WAYS = {
 	touch = function(x, y)
@@ -851,7 +910,25 @@ local function holdable()
 	return false
 end
 
+local GUARDS = 6 -- Auto leaves bases alone that have more cannons, dogs and traps than this
+
+-- the base you picked with the "Steal from" button, or nil for Auto
+local function chosen()
+	local id = env.__pet_bot_target
+	for _, plot in id and plots:GetChildren() or {} do
+		if plot:GetAttribute("OwnerUserId") == id then
+			return plot
+		end
+	end
+	return nil
+end
+
+local function guardsOf(plot)
+	return (plot:GetAttribute("BuiltDefenses") or 0) + (plot:GetAttribute("BuiltTraps") or 0)
+end
+
 local function bestSteal(lowest)
+	local only = chosen()
 	local now = workspace:GetServerTimeNow()
 	local best, bestScore
 	for _, plot in plots:GetChildren() do
@@ -859,18 +936,19 @@ local function bestSteal(lowest)
 		local failed = fails[plot.Name]
 		local player = owner and Players:GetPlayerByUserId(owner)
 		-- cannons, dogs and traps throw you out, so a well defended base is worth less
-		local guards = (plot:GetAttribute("BuiltDefenses") or 0) + (plot:GetAttribute("BuiltTraps") or 0)
+		local guards = guardsOf(plot)
 		local ease = 1 / (1 + guards) ^ 1.5
+		local wanted = plot == only or (not only and guards <= GUARDS and not (player and isFriend(player)))
 		-- brand new players are protected by the game
 		local new = player and (player:GetAttribute("Rebirths") or 0) == 0 and (plot:GetAttribute("Income") or 0) <= 100
-		if owner and owner ~= me.UserId and not new and not locked(plot, now) and not (player and isFriend(player))
+		if owner and owner ~= me.UserId and wanted and not new and not locked(plot, now)
 			and not (failed and failed.till > os.clock()) then
 			for _, stand in kids(plot, "Builds") do
 				local pet = stand.Name == "Pet Stand" and stand:GetAttribute("Pet")
 				if pet and not stand:GetAttribute("StolenBy") and not skipped(stand) and (stand:GetAttribute("PetPlacedAt") or 0) < now then
 					local value = worth(pet, stand:GetAttribute("PetMutation"))
 					local score = value * ease / (1 + (failed and failed.times or 0))
-					if value > lowest * BETTER and (not best or score > bestScore) then
+					if value > lowest * (only and 1.01 or BETTER) and (not best or score > bestScore) then
 						best, bestScore = { plot = plot, stand = stand, value = value, name = pet }, score
 					end
 				end
@@ -1064,7 +1142,7 @@ local function steal(target)
 	elseif not alarm then
 		local times = (fails[plot.Name] and fails[plot.Name].times or 0) + 1
 		note("steal failed at " .. plot.Name .. ", stage: " .. main.Text)
-		fails[plot.Name] = { times = times, till = os.clock() + math.min(60 * times, 300) }
+		fails[plot.Name] = { times = times, till = os.clock() + (plot == chosen() and 30 or math.min(60 * times, 300)) }
 	end
 end
 
@@ -1155,14 +1233,17 @@ local function sellJunk(list)
 		for _ = 1, 40 do
 			local row = rows and rows:FindFirstChild(name)
 			local sell = child(row, "Main", "Sell")
-			if not (sell and gui.Enabled and running and enabled and not alarm) or quiet > 2 then
+			local label = child(sell, "Label")
+			-- the shop hides a sold row instead of removing it, and the next item slides into its place
+			if not (sell and row.Visible and label and cash(label.Text) and gui.Enabled and running and enabled and not alarm) or quiet > 2 then
 				break
 			end
 			local before = moneyValue.Value
-			if scrollTo(rows, sell) and press(sell) and waitFor(0.6, function()
-				return moneyValue.Value > before
+			if scrollTo(rows, sell) and row.Visible and press(sell) and waitFor(0.8, function()
+				return moneyValue.Value > before or not row.Visible
 			end) then
 				quiet = 0
+				task.wait(0.25) -- let the list settle before aiming again
 			else
 				quiet += 1
 			end
@@ -1171,7 +1252,7 @@ local function sellJunk(list)
 	closeMenu(gui)
 end
 
-local function buyBat(name)
+local function buyGear(name)
 	say("buying the " .. name)
 	local gui = openShop("GearShopPrompt", "Gear Shop")
 	if not gui then
@@ -1186,8 +1267,11 @@ local function buyBat(name)
 	-- the Robux button sits beside this one, so only press with enough cash
 	if price and item.Visible and price <= moneyValue.Value and scrollTo(list, item) then
 		press(item)
-		task.wait(0.6)
+		waitFor(4, function()
+			return child(data, "Gear", name) ~= nil -- the game can take a few seconds
+		end)
 	end
+	note(name .. (child(data, "Gear", name) and " bought" or " not bought yet"))
 	closeMenu(gui)
 end
 
@@ -1308,7 +1392,7 @@ local function tryRebirth()
 end
 
 -- works toward the next rebirth; true when it did something
-local function progress(plot, stands, income)
+local function progress(plot, stands, income, idle)
 	local have = me:GetAttribute("Rebirths") or 0
 	local goal = REBIRTH[have + 1]
 	local money = moneyValue.Value
@@ -1326,7 +1410,7 @@ local function progress(plot, stands, income)
 	if goal.Bat and not child(data, "Gear", goal.Bat) then
 		ready = false
 		if money >= 10000 and due("bat", 90) then
-			buyBat(goal.Bat)
+			buyGear(goal.Bat)
 			return true
 		end
 	end
@@ -1343,7 +1427,12 @@ local function progress(plot, stands, income)
 	end
 	local now = have > 0 and REBIRTH[have][2] or 1
 	local gain = income * (goal[2] / now - 1)
-	if ready and money >= goal[1] and (money <= goal[1] * 3 or money / math.max(gain, 1) < 900) and due("rebirth", 60) then
+	-- cash is lost but upgrades stay, so spend some first when there is plenty
+	if ready and money > goal[1] * 3 and owned and #owned:GetChildren() < 11 and due("upgrades", 600) then
+		buyUpgrades(plot)
+		return true
+	end
+	if ready and money >= goal[1] and (idle or money <= goal[1] * 3 or money / math.max(gain, 1) < 900) and due("rebirth", 60) then
 		tryRebirth()
 		return true
 	end
@@ -1421,15 +1510,20 @@ local function think()
 		sellJunk(weak)
 		return
 	end
-	if on.Rebirth and plot and progress(plot, stands, income) then
+	local list, walking = slots(stands, tools)
+	local target = bestBuy(root, humanoid, list[1] or 0)
+	if (on.Defend or on.Steal) and plot and (me:GetAttribute("Rebirths") or 0) >= 1 and money >= 5000
+		and not child(data, "Gear", "Speed Coil") and due("coil", 120) then
+		buyGear("Speed Coil")
+		return
+	end
+	if on.Rebirth and plot and progress(plot, stands, income, not target and walking == 0) then
 		return
 	end
 
 	-- 4: the best pet on the island, or a better one in somebody's base
-	local list, walking = slots(stands, tools)
-	local target = bestBuy(root, humanoid, list[1] or 0)
 	local prize = on.Steal and holdable() and not (checked and not way and not keys) and bestSteal(list[1] or 0)
-	if prize and not (target and worth(target:GetAttribute("Pet"), target:GetAttribute("Mutation")) >= prize.value) then
+	if prize and (chosen() or not target or worth(target:GetAttribute("Pet"), target:GetAttribute("Mutation")) < prize.value) then
 		steal(prize)
 		return
 	end
@@ -1496,6 +1590,56 @@ for i, name in { "Defend", "Steal", "Rebirth", "Sell" } do
 	b.TextColor3 = on[name] and GREEN or GRAY
 end
 
+local picker
+local function others()
+	local list = {}
+	for _, plot in plots:GetChildren() do
+		local owner = plot:GetAttribute("OwnerUserId")
+		if owner and owner ~= me.UserId then
+			table.insert(list, plot)
+		end
+	end
+	table.sort(list, function(a, b)
+		return (a:GetAttribute("Income") or 0) > (b:GetAttribute("Income") or 0)
+	end)
+	return list
+end
+
+local function showPick()
+	local plot = chosen()
+	if not plot then
+		picker.Text, picker.TextColor3 = "Steal from: Auto (tap to choose)", GRAY
+		return
+	end
+	local state = string.format("%d guards", guardsOf(plot))
+	local failed = fails[plot.Name]
+	if locked(plot, workspace:GetServerTimeNow()) then
+		state = "locked"
+	elseif failed and failed.till > os.clock() then
+		state = "resting"
+	end
+	local name = string.sub(tostring(plot:GetAttribute("OwnerName")), 1, 14)
+	picker.Text = string.format("Steal: %s  %s/s, %s", name, short(plot:GetAttribute("Income") or 0), state)
+	picker.TextColor3 = GREEN
+end
+
+picker = button("", 0, 286, function()
+	local list, at = others(), 0
+	local now = chosen()
+	for i, plot in list do
+		if plot == now then
+			at = i
+		end
+	end
+	local pick = list[at + 1]
+	env.__pet_bot_target = pick and pick:GetAttribute("OwnerUserId") or nil
+	if pick then
+		fails[pick.Name] = nil
+	end
+	showPick()
+end, 61, 25)
+showPick()
+
 -- watches for thieves while the bot is busy with something else
 task.spawn(function()
 	while running do
@@ -1503,6 +1647,7 @@ task.spawn(function()
 			local ok, thief = pcall(findThief)
 			alarm = ok and thief and os.clock() > restUntil and thief or nil
 		end
+		pcall(showPick)
 		task.wait(0.25)
 	end
 end)
