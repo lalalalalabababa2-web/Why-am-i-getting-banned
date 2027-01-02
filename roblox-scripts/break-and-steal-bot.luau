@@ -1,4 +1,4 @@
--- Break and Steal bot v1.21 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.22 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.21"
+local VERSION = "v1.22"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -2125,7 +2125,9 @@ end
 
 -- He runs 29.6, you run about 25 with heavy loot, so he must not be close when you grab it.
 local function takeEventLoot(plot, model, info)
-	local till = os.clock() + 55
+	local belt = info.take == "TakeBeltItem"
+	local till, lastSeen = os.clock() + (belt and 110 or 55), os.clock()
+	local door, out = eventDoor(model), flat(model.FX.CFrame.ZVector).Unit
 	while running and enabled and os.clock() < till and not carrying() and not arrested() do
 		task.wait(0.05)
 		local _, _, left = event()
@@ -2134,12 +2136,15 @@ local function takeEventLoot(plot, model, info)
 		end
 		local item = eventLoot(info, bagRoom(), bar(plot))[1]
 		if not item then
-			if #eventLoot(info, bagRoom(), bar(plot), true) == 0 then
-				break
+			if #eventLoot(info, bagRoom(), bar(plot), true) > 0 then
+				lastSeen = os.clock()
+			elseif os.clock() - lastSeen > (belt and 14 or 1) then
+				break -- in the belt's tunnel it does not exist for a few seconds
 			end
-			task.wait(0.3) -- missed it just now, try again in a moment
+			task.wait(0.3)
 			continue
 		end
+		lastSeen = os.clock()
 		say("taking " .. item.name)
 		local function at()
 			return item.prompt.Parent and item.prompt.Parent.Position
@@ -2152,6 +2157,26 @@ local function takeEventLoot(plot, model, info)
 		if not item.prompt.Enabled or not at() then
 			task.wait(0.2)
 			continue
+		end
+		if belt then
+			-- One lap takes 40 seconds over two floors. Wait at the door, light the bomb when it comes around on the
+			-- ground floor, and grab it there: that is a one second walk from the way out.
+			local boom, shut = doorTimes(model)
+			local spot = model.FX.CFrame:PointToObjectSpace(at())
+			local low = spot.Y < 8 and spot.Z < -12
+			if not low or (spot.X > 12 and shut < 4.5) then
+				say("waiting for " .. item.name .. " to come around")
+				if flat(root.Position - door.Position).Magnitude > 9 or math.abs(root.Position.Y - door.Position.Y) > 9 then
+					goTo(function()
+						return door.Position - out * 6
+					end, 3, 8)
+				end
+				task.wait(0.1)
+				continue
+			elseif boom < 0 and shut < 4.5 then
+				plantDoor(model)
+				continue
+			end
 		end
 		if (root.Position - at()).Magnitude > 6.5 then
 			goTo(at, 4.5, 6, function()
