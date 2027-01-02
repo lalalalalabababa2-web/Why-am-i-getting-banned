@@ -1,7 +1,8 @@
--- Steal & Defend Pets bot v2.6 (Roblox place 96713292621821, Luau, any executor, touch screen)
+-- Steal & Defend Pets bot v2.7 (Roblox place 96713292621821, Luau, any executor, touch screen)
 -- Plays by itself: buys the best wild pet you can afford, puts it on a stand, collects cash and locks the base.
 -- Defend: chases whoever takes your pet and hits them with your bat. Steal: hacks a base's laser door and brings
--- its best pet home, walking around traps. Rebirth: rebirths when it pays off, and buys the land, bat and upgrades it asks for.
+-- its best pet home, walking around traps and
+-- jumping to dodge cannons, traps and bats. Rebirth: rebirths when it pays off, and buys the land, bat and upgrades it asks for.
 -- Sell: sells bag pets that are worse than everything on your stands.
 -- Build: places Pet Stands from your bag, rolls for defenses and traps, buys the affordable ones and places them.
 -- Steal from: tap to choose one player, or Auto. It buys the Speed Coil and runs with it: the speed the game allows.
@@ -344,6 +345,17 @@ local function dryAhead(from, way)
 	return true
 end
 
+-- somebody close enough to hit you
+local function hunted(root)
+	for _, player in Players:GetPlayers() do
+		local other = player ~= me and player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+		if other and (other.Position - root.Position).Magnitude < 11 then
+			return true
+		end
+	end
+	return false
+end
+
 -- a way off whatever the bot is stuck on: the clearest of eight directions
 local function wayOut(from, toward, character)
 	local best, bestScore
@@ -417,6 +429,9 @@ local function goTo(where, near, seconds, wanted)
 			end
 		end
 		coil(humanoid, character, flat(target - here).Magnitude)
+		if wish and me:GetAttribute("StealName") and hunted(root) and dryAhead(here, wish) then
+			humanoid.Jump = true -- a bat swings below you
+		end
 
 		if now - straightAt > 0.2 then
 			straight, straightAt = clearWay(here, target, character), now
@@ -1203,6 +1218,7 @@ local function mapBase(plot, from)
 	local origin = plot:GetAttribute("GridOrigin")
 	local now = workspace:GetServerTimeNow()
 	local price, solid = {}, {} -- cell -> extra cost, cell -> the stand on it, or true
+	local danger = { origin = origin, traps = {}, guns = {} }
 	local function key(x, z)
 		return x * 1000 + z
 	end
@@ -1219,11 +1235,18 @@ local function mapBase(plot, from)
 		local trap = string.find(name, "Coals$") or string.find(name, "Trap$") or string.find(name, "Plate$") or string.find(name, "Patch$")
 		local door = string.find(name, "Laser Door$")
 		if at and trap then
-			local cost = string.find(name, "Patch$") and 8 or 40
+			-- it can jump over these, so they only cost a detour's worth
+			local cost = string.find(name, "Patch$") and 3 or 7
+			table.insert(danger.traps, { at, halfX, halfZ })
 			paint(at, halfX + 1.5, halfZ + 1.5, function(k)
 				price[k] = (price[k] or 0) + cost
 			end)
-		elseif at and not (door and doorOpen(piece, now)) and not string.find(name, "Dog$") and not string.find(name, "Guard$") and not string.find(name, "Golem$") then
+		elseif at and TURRET[name] then
+			if name ~= "Royal Crossbow" then -- its bolts are too fast to jump over
+				table.insert(danger.guns, { at, TURRET[name][1] })
+			end
+		end
+		if at and not trap and not (door and doorOpen(piece, now)) and not string.find(name, "Dog$") and not string.find(name, "Guard$") and not string.find(name, "Golem$") then
 			paint(at, halfX + 1.4, halfZ + 1.4, function(k)
 				solid[k] = name == "Pet Stand" and piece or true
 			end)
@@ -1290,12 +1313,47 @@ local function mapBase(plot, from)
 			cell = back[cell[3]]
 		end
 		return list, cost[k]
+	end, danger
+end
+
+-- Jumping: traps only reach 1.6 studs up, and slow shots aim at where a straight line would take you, so an arc makes
+-- them miss. Take off right before a trap, and never land in one.
+local AIR = 0.5 -- seconds a jump lasts
+local function shouldJump(root, humanoid, danger, way)
+	local origin = danger.origin
+	local at = origin:PointToObjectSpace(root.Position)
+	local ahead = origin:PointToObjectSpace(root.Position + way) - at
+	local speed = humanoid.WalkSpeed
+	local function trapped(distance)
+		local x, z = at.X + ahead.X * distance, at.Z + ahead.Z * distance
+		for _, t in danger.traps do
+			if math.abs(x - t[1].X) < t[2] + 1.2 and math.abs(z - t[1].Z) < t[3] + 1.2 then
+				return true
+			end
+		end
+		return false
 	end
+	for distance = 0, speed * 0.09 + 1, 0.5 do
+		if trapped(distance) then
+			return true
+		end
+	end
+	for distance = 1, speed * (AIR + 0.06), 1 do
+		if trapped(distance) then
+			return false -- stay down until right in front of it
+		end
+	end
+	for _, gun in danger.guns do
+		if flat(at - gun[1]).Magnitude < gun[2] + 2 then
+			return true
+		end
+	end
+	return false
 end
 
 -- walks a list of corner points as fast as the game allows; false when it gets stuck
-local function runAlong(list, wanted)
-	for _, point in list do
+local function runAlong(list, wanted, danger)
+	for i, point in list do
 		local mark, markAt = nil, 0
 		while true do
 			local root, humanoid, character = body()
@@ -1317,6 +1375,11 @@ local function runAlong(list, wanted)
 			end
 			coil(humanoid, character, off.Magnitude)
 			wish = off.Unit
+			-- not for the last steps, so it lands on the pad instead of past it
+			if danger and (i < #list or off.Magnitude > 9) and shouldJump(root, humanoid, danger, wish)
+				or me:GetAttribute("StealName") and hunted(root) then
+				humanoid.Jump = true
+			end
 			task.wait()
 		end
 	end
@@ -1326,7 +1389,7 @@ end
 
 -- once the door is open: the pet worth most after counting what its cannons, guards and traps will do to you
 local function choosePet(plot, lowest, from)
-	local route = mapBase(plot, from)
+	local route, danger = mapBase(plot, from)
 	local origin = plot:GetAttribute("GridOrigin")
 	local best, bestScore
 	local chase = 0
@@ -1352,7 +1415,7 @@ local function choosePet(plot, lowest, from)
 				local seconds = cost / 37 + 1.2 + cost / 27
 				local score = value * math.clamp(1.4 - hurt * seconds / 100, 0.1, 1)
 				if not best or score > bestScore then
-					best, bestScore = { stand = stand, pad = pad, name = pet, way = way }, score
+					best, bestScore = { stand = stand, pad = pad, name = pet, way = way, danger = danger }, score
 				end
 			end
 		end
@@ -1395,7 +1458,7 @@ local function steal(target)
 			end
 			say("grabbing " .. target.name)
 			rush = true
-			local there = pick and runAlong(pick.way, good)
+			local there = pick and runAlong(pick.way, good, pick.danger)
 			rush = false
 			if there or goTo(function()
 				return pad.Parent and pad.Position
@@ -1425,7 +1488,7 @@ local function steal(target)
 							end
 							runAlong(out, function()
 								return me:GetAttribute("StealName") ~= nil
-							end)
+							end, pick.danger)
 						end
 						carryHome()
 						won = me:GetAttribute("StealEnd") == "home"
@@ -1918,6 +1981,9 @@ local function lookAlong(direction)
 		if math.abs(turned) > 0.03 then
 			perPixel = turned / pixels
 		end
+	end
+	if math.abs(away()) < 0.5 then
+		return true -- close enough, the game slides the piece to a place that fits
 	end
 	note("could not turn the camera")
 	return false
