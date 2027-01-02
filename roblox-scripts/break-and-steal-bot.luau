@@ -1,4 +1,4 @@
--- Break and Steal bot v1.6 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.7 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -408,16 +408,13 @@ local function press(item, nudge)
 		return false
 	end
 	local p, ps = panel.AbsolutePosition, panel.AbsoluteSize
-	local at = spot + size / 2
+	local at = spot + size / 2 + (nudge or Vector2.new(0, 0))
 	if at.X > p.X and at.X < p.X + ps.X and at.Y > p.Y and at.Y < p.Y + ps.Y then
 		panel.Visible = false -- the panel is covering it
 		task.delay(0.4, function()
 			panel.Visible = true
 		end)
 		task.wait(0.05)
-	end
-	if nudge then
-		at += nudge
 	end
 	return tapAt(at.X + offset.X, at.Y + offset.Y)
 end
@@ -852,13 +849,12 @@ local function placeTurret(plot, pad, kind)
 			end
 			for _, item in sign:GetDescendants() do
 				if item:IsA("GuiButton") and item.Visible then
-					local inset = GuiService:GetGuiInset()
-					local nudge = Vector2.new(0, try == 2 and -inset.Y or 0)
-					if try == 3 then -- where the sign is in the world
-						local at = workspace.CurrentCamera:WorldToScreenPoint(pad.Position + sign.StudsOffset)
-						nudge = Vector2.new(at.X, at.Y) - item.AbsolutePosition - item.AbsoluteSize / 2
-					end
-					note(string.format("turret sign at %d, %d, size %d, try %d", item.AbsolutePosition.X, item.AbsolutePosition.Y, item.AbsoluteSize.X, try))
+					-- a sign in the world only knows where its button is on the sign, so work out where the sign
+					-- is on the screen
+					local camera = workspace.CurrentCamera
+					local at, seenIt = camera:WorldToScreenPoint(pad.Position + camera.CFrame:VectorToWorldSpace(sign.StudsOffset))
+					local nudge = Vector2.new(at.X, at.Y) - sign.AbsoluteSize / 2
+					note(string.format("turret sign at %d, %d, on screen: %s, try %d", at.X, at.Y, tostring(seenIt), try))
 					press(item, nudge)
 					break
 				end
@@ -956,8 +952,8 @@ local function bankLadder(plot)
 end
 
 local function upstairs(plot)
-	local root, floor = body(), floorOf(plot)
-	return root ~= nil and floor ~= nil and inside(plot) and root.Position.Y > floor.Position.Y + 22
+	local root, part = body(), bankLadder(plot)
+	return root ~= nil and part ~= nil and inside(plot) and root.Position.Y > part.Position.Y + part.Size.Y / 2 + 1
 end
 
 local function goUp(plot)
