@@ -1,4 +1,4 @@
--- Break and Steal bot v1.12 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.13 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.12"
+local VERSION = "v1.13"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1063,6 +1063,9 @@ end
 -- small steps whenever they are cheap next to your cash or the next bag is far away
 local function wantBank(plot)
 	local pad, price = bankPad(plot)
+	if not pad then
+		return nil
+	end
 	local bag = on.Bag and nextBag()
 	if bag and price > money() * 0.1 then
 		local income = 0
