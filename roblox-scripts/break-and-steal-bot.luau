@@ -1,4 +1,4 @@
--- Break and Steal bot v1.15 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.16 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.15"
+local VERSION = "v1.16"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -53,6 +53,7 @@ local wish -- direction the bot walks in
 local alarm -- the player who has your loot, kept up to date by a watcher
 local chasing, busy = false, false -- busy: inside the vault, where nothing may interrupt
 local onLadder = false -- climbing on purpose
+local look -- where the camera has to look while climbing your own ladder
 
 local function hunted() -- drop the current job and go after a thief
 	return alarm ~= nil and on.Defend and not chasing and not busy and me:GetAttribute("CarryingStolenItem") ~= true
@@ -1815,6 +1816,346 @@ local function wantVault(plot)
 	return #(offers(bagRoom(), bar(plot))) > 0
 end
 
+------------------------------------------------------------------ castle and factory
+
+-- Krampus's Castle and Santa's Factory stand on the vault for five minutes, full of loot nobody can steal from you
+-- later. In: your own ladder against the lowest roof, the hammer, and drop through the hole. Out: a bomb on the door.
+local EVENTS = {
+	KrampusCastle = { items = "KrampusCastleItems_Local", take = "TakeCastleItem" },
+	SantaFactory = { items = "SantaFactoryBelt_Local", take = "TakeBeltItem" },
+}
+local UNITS = { K = 1e3, M = 1e6, B = 1e9, T = 1e12 }
+local raidRest, raids = 0, 0
+local rays = RaycastParams.new() -- only sees the event building
+rays.FilterType = Enum.RaycastFilterType.Include
+pcall(function()
+	rays.RespectCanCollide = true
+end)
+
+local function event()
+	for name, info in EVENTS do
+		local model = workspace:FindFirstChild(name)
+		if model and model:FindFirstChild("FX") then
+			local till = workspace:GetAttribute(name .. "Until")
+			return model, info, type(till) == "number" and till - workspace:GetServerTimeNow() or 0
+		end
+	end
+	return nil
+end
+
+local function eventDoor(model)
+	local parts = model:FindFirstChild("Collision")
+	return parts and parts:FindFirstChild("ShutterDoor")
+end
+
+local function inEvent(model)
+	local root, door = body(), eventDoor(model)
+	if not (root and door) then
+		return false
+	end
+	local fx = model.FX.CFrame
+	local at, gate = fx:PointToObjectSpace(root.Position), fx:PointToObjectSpace(door.Position)
+	if at.Z > gate.Z - 0.5 or at.Y < -3 then
+		return false
+	end
+	rays.FilterDescendantsInstances = { model }
+	return workspace:Raycast(root.Position + Vector3.new(0, 1, 0), fx:VectorToWorldSpace(Vector3.new(50, 0, 0)), rays) ~= nil
+		and workspace:Raycast(root.Position + Vector3.new(0, 1, 0), fx:VectorToWorldSpace(Vector3.new(-50, 0, 0)), rays) ~= nil
+		and workspace:Raycast(root.Position + Vector3.new(0, 1, 0), fx:VectorToWorldSpace(Vector3.new(0, 0, -60)), rays) ~= nil
+end
+
+local function eventLoot(info, room, least)
+	local list, folder = {}, workspace:FindFirstChild(info.items)
+	for _, prompt in folder and folder:GetDescendants() or {} do
+		if prompt.Name == info.take and prompt:IsA("ProximityPrompt") and prompt.Parent:IsA("BasePart") then
+			local model = prompt.Parent.Parent
+			local kg, earns = kilos(model), 0
+			for _, label in model:GetDescendants() do
+				if label:IsA("TextLabel") then
+					local n, unit = string.match(string.gsub(label.Text, ",", ""), "^%$([%d%.]+)(%a?)/s")
+					if n then
+						earns = tonumber(n) * (UNITS[string.upper(unit)] or 1)
+					end
+				end
+			end
+			if kg and kg <= room and earns > least and (resting[model] or 0) < os.clock() then
+				table.insert(list, { model = model, prompt = prompt, kg = kg, rate = earns, name = prompt.ObjectText })
+			end
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.rate > b.rate
+	end)
+	return list
+end
+
+local function myLadder(character)
+	return character:FindFirstChild("Ladder") or me.Backpack:FindFirstChild("Ladder")
+end
+
+local function wantRaid(plot)
+	local model, info, left = event()
+	if not model or left < 75 or raidRest > os.clock() or not on.Vault or carrying() or arrested() or not myLadder(me.Character) then
+		return false
+	end
+	return eventLoot(info, bagRoom(), bar(plot))[1] ~= nil
+end
+
+local function face(way) -- one small step turns you around
+	wish = way
+	task.wait(0.12)
+	wish = nil
+	task.wait(0.1)
+end
+
+-- the lowest roof and the ground next to it that is out in the open, closest to you
+local function wayUp(model)
+	local root, roof = body(), nil
+	for _, part in model:GetDescendants() do
+		if part.Name == "RoofCenter" and part:IsA("BasePart") and (not roof or part.Position.Y < roof.Position.Y) then
+			roof = part
+		end
+	end
+	if not (root and roof) then
+		return nil
+	end
+	rays.FilterDescendantsInstances = { model }
+	local base = model.FX.Position.Y
+	local best, bestWay, bestFar
+	for _, way in { roof.CFrame.RightVector, -roof.CFrame.RightVector, roof.CFrame.LookVector, -roof.CFrame.LookVector } do
+		local out = flat(way).Unit
+		local size = math.abs(roof.CFrame.RightVector:Dot(way)) > 0.5 and roof.Size.X or roof.Size.Z
+		for _, extra in { 8, 13 } do
+			local spot = roof.Position + out * (size / 2 + extra)
+			local low = Vector3.new(spot.X, base + 3, spot.Z)
+			local open = not workspace:Raycast(low, Vector3.new(0, 150, 0), rays)
+			local wall = workspace:Raycast(low, -out * (extra + 2), rays)
+			if open and wall then
+				local far = flat(low - root.Position).Magnitude
+				if not best or far < bestFar then
+					best, bestWay, bestFar = wall.Position + out * 5, -out, far
+				end
+				break
+			end
+		end
+	end
+	return roof, best, bestWay
+end
+
+local function climbIn(model)
+	local roof, foot, way = wayUp(model)
+	if not foot then
+		note("no open side next to the low roof")
+		return false
+	end
+	say("going to the " .. model.Name)
+	if not goTo(function()
+		return foot
+	end, 1.5, 40, function()
+		return model.Parent ~= nil
+	end) then
+		return false
+	end
+	local root, humanoid, character = body()
+	local ladder = root and myLadder(character)
+	if not ladder then
+		return false
+	end
+	local top = roof.Position.Y + roof.Size.Y / 2
+	for try = 1, 3 do
+		say("putting the ladder up")
+		humanoid:EquipTool(ladder)
+		task.wait(0.35)
+		face(way)
+		ladder:Activate()
+		task.wait(0.7)
+		humanoid:UnequipTools()
+		say("climbing to the roof")
+		look = way
+		local till = os.clock() + 9
+		while running and enabled and os.clock() < till do
+			root = body()
+			-- at the top the game lifts you over the edge by itself, so keep going until you stand on the roof
+			if not root or (root.Position.Y > top + 1.5 and flat(root.Position - foot):Dot(way) > 5.5) then
+				break
+			end
+			wish = way
+			task.wait(0.03)
+		end
+		look, wish = nil, nil
+		task.wait(0.5)
+		root, humanoid, character = body()
+		if root and root.Position.Y > top + 1.5 then
+			break
+		end
+		note(string.format("ladder try %d: got to height %.0f of %.0f", try, root and root.Position.Y or 0, top))
+		if try == 3 or not root then
+			return false
+		end
+		walk(foot, 1.5, 3)
+	end
+	-- the hammer hits the roof 14 studs in front of you
+	local hammer = character:FindFirstChild("Hammer") or me.Backpack:FindFirstChild("Hammer")
+	if not hammer then
+		return false
+	end
+	humanoid:EquipTool(hammer)
+	task.wait(0.25)
+	local swings = 0
+	for _ = 1, 20 do
+		root = body()
+		if not root or root.Position.Y < top then
+			break -- fell in already
+		end
+		local inward = flat(roof.Position - root.Position)
+		if inward.Magnitude > 2 then
+			way = inward.Unit
+		end
+		say("breaking the roof")
+		face(way * 0.3)
+		hammer:Activate()
+		task.wait(0.05)
+		hammer:Deactivate()
+		swings += 1
+		task.wait(0.35)
+		root = body()
+		rays.FilterDescendantsInstances = { model }
+		local over = root and Vector3.new(root.Position.X, top + 3, root.Position.Z)
+		for ahead = 5, 14, 3 do
+			if over and not workspace:Raycast(over + way * ahead, Vector3.new(0, -7, 0), rays) then
+				walk(root.Position + way * (ahead + 1), 1, 1.5, function()
+					local now = body()
+					return now and now.Position.Y > top - 1
+				end)
+				break
+			end
+		end
+	end
+	task.wait(0.6)
+	note(string.format("%s: %s after %d swings", model.Name, inEvent(model) and "got in" or "did not get in", swings))
+	return inEvent(model)
+end
+
+local function takeEventLoot(plot, model, info)
+	local till = os.clock() + 55
+	while running and enabled and os.clock() < till and not carrying() and not arrested() do
+		local _, _, left = event()
+		if not left or left < 25 then
+			break
+		end
+		local item = eventLoot(info, bagRoom(), bar(plot))[1]
+		if not item then
+			break
+		end
+		say("taking " .. item.name)
+		local function at()
+			return item.prompt.Parent and item.prompt.Parent.Position
+		end
+		-- belts move, so wait until it is on this floor and in the building
+		local root = body()
+		if not root then
+			break
+		end
+		if not item.prompt.Enabled or not at() then
+			task.wait(0.2)
+			continue
+		end
+		if (root.Position - at()).Magnitude > 6.5 then
+			goTo(at, 4.5, 6, function()
+				local now = body()
+				return item.prompt.Parent ~= nil and item.prompt.Enabled and now ~= nil and (now.Position - item.prompt.Parent.Position).Magnitude > 5.5
+			end)
+		end
+		root = body()
+		if root and at() and item.prompt.Enabled and (root.Position - at()).Magnitude < 7.5 then
+			task.spawn(hold, item.prompt, carrying)
+			local held = os.clock() + item.prompt.HoldDuration + 0.5
+			while os.clock() < held and not carrying() and at() and body() do -- keep walking along with it
+				local way = flat(at() - body().Position)
+				wish = way.Magnitude > 3 and way.Unit or nil
+				task.wait(0.03)
+			end
+			wish = nil
+			if waitFor(0.6, carrying) then
+				note(string.format("took %s $%.0f/s, %.0f kg from the %s", item.name, item.rate, item.kg, model.Name))
+				return true
+			end
+			resting[item.model] = os.clock() + 2
+		else
+			resting[item.model] = os.clock() + 2
+		end
+		task.wait(0.05)
+	end
+	return carrying()
+end
+
+local function leaveEvent(model)
+	local door = eventDoor(model)
+	if not door then
+		return
+	end
+	local out = flat(model.FX.CFrame.ZVector).Unit
+	local started = os.clock()
+	while running and enabled and model.Parent and inEvent(model) and os.clock() - started < 45 do
+		local now = workspace:GetServerTimeNow()
+		local boom, openTill = model:GetAttribute("DoorBoomT"), model:GetAttribute("DoorOpenUntil")
+		local lit = model:GetAttribute("DoorBombT")
+		if type(boom) == "number" and type(openTill) == "number" and now >= boom and now < openTill then
+			say("door is open, out")
+			goTo(function()
+				return door.Position - out * 5
+			end, 3, 4)
+			walk(door.Position + out * 14, 3, 3)
+		elseif type(lit) == "number" and type(boom) == "number" and now < boom and boom - now < 6 then
+			say("bomb on the door")
+			walk(door.Position - out * 13, 2, 1)
+			task.wait(0.1)
+		else
+			say("going to the door")
+			goTo(function()
+				return door.Position - out * 5
+			end, 3, 15)
+			for _, prompt in workspace:GetDescendants() do
+				if prompt.Name == "PlantDoorBomb" and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+					hold(prompt)
+					break
+				end
+			end
+			task.wait(0.4)
+		end
+	end
+end
+
+local function raid(plot)
+	local model, info = event()
+	if not model or not goOut(plot) then
+		raidRest = os.clock() + 10
+		return
+	end
+	local before = attribute("VaultHauls") or 0
+	raids += 1
+	raidRest = os.clock() + (raids % 3 == 0 and 90 or 15)
+	if not inEvent(model) and not climbIn(model) then
+		return
+	end
+	busy = true
+	local got = takeEventLoot(plot, model, info)
+	leaveEvent(model)
+	if carrying() then
+		say("running home")
+		goHome(plot, carrying)
+		waitFor(1.5, function()
+			return not carrying()
+		end)
+	end
+	busy = false
+	if got and not inside(plot) or myDrop() then
+		recover(plot)
+	end
+	note("raid over, hauls " .. before .. " -> " .. tostring(attribute("VaultHauls") or 0))
+	raidRest = os.clock() + 2
+end
+
 ------------------------------------------------------------------ thieves
 
 local mine = {} -- item id -> name, every item that stood in your bank
@@ -1993,8 +2334,19 @@ local function think()
 		leaveBasement(plot)
 		return
 	end
+	local built = event()
+	if built and inEvent(built) then -- never stay in there when it goes away
+		local _, info = event()
+		if on.Vault and not carrying() and not arrested() and wantRaid(plot) then
+			takeEventLoot(plot, built, info)
+		end
+		leaveEvent(built)
+		return
+	end
 	if carrying() then -- you took something yourself, or a heist was cut short
-		if inVault() or root.Position.Y > interior.Position.Y + HALF.Y then
+		if built then
+			say("running home")
+		elseif inVault() or root.Position.Y > interior.Position.Y + HALF.Y then
 			escape(plot)
 		end
 		say("running home")
@@ -2069,6 +2421,10 @@ local function think()
 			buyTurrets(turret, count)
 			return
 		end
+	end
+	if wantRaid(plot) then
+		raid(plot)
+		return
 	end
 	if on.Vault and wantVault(plot) then
 		heist(plot)
@@ -2165,6 +2521,11 @@ end
 -- after the game's own movement controls, so the bot's steps win while it has somewhere to go
 RunService:BindToRenderStep(WALK, Enum.RenderPriority.Last.Value, function()
 	local _, humanoid = body()
+	if running and enabled and look and humanoid and humanoid.RootPart then
+		-- your own ladder climbs toward wherever the camera looks
+		local at = humanoid.RootPart.Position
+		workspace.CurrentCamera.CFrame = CFrame.lookAt(at - look * 14 + Vector3.new(0, 6, 0), at)
+	end
 	if running and enabled and wish and humanoid then
 		humanoid:Move(wish, false)
 	end
