@@ -106,15 +106,18 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
             or not at all, by the guard's check
   GRPO_SORT "code:1200,..": no training. GROUP answers of the starting model to that many prompts of each kind, how many were right
             goes to DEST/sort.jsonl, a line a prompt (goes on where it stopped): which prompts teach (GRPO_FIRST)
-Both T4s sample, train (gradients summed on the first) and answer the checks. BIG: the folder for downloads (WORK).
+  GRPO_GUARD_NEW "code,apps,..": the guard asks these kinds other questions than the ones the starting model was picked on
+  GRPO_CUT=1: finished answers leave the batch, all text kinds are answered together, and a prompt is read once for all its answers
+  GPUS=1: the first GPU only; GPUS=two-cpu: the second program on the CPU too (rehearsals)
+Both T4s sample, train (gradients summed on the first) and answer the checks, each from a program of its own. BIG: the folder for downloads (WORK).
 """
-import base64, difflib, faulthandler, hashlib, io, json, math, os, random, re, subprocess, sys, tempfile, threading, time, traceback, uuid, zlib
+import base64, difflib, faulthandler, hashlib, io, json, math, os, pickle, random, re, socket, subprocess, sys, tempfile, threading, time, traceback, types, uuid, zlib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 # A crash (a GPU error, a step stuck for an hour) starts the script again in a fresh process, which carries on from the
 # last save: this first process only watches, and never touches the GPU.
-if "GRPO_T0" not in os.environ:
+if "GRPO_T0" not in os.environ and "GRPO_WORKER" not in os.environ:
     _t0 = time.time()
     for _try in range(5):
         _rc = subprocess.run([sys.executable, *(["-I"] if sys.flags.isolated else []), os.path.abspath(__file__)],
@@ -124,6 +127,7 @@ if "GRPO_T0" not in os.environ:
         print(f"the run stopped (code {_rc})", flush=True)
     sys.exit(_rc)
 T0 = float(os.environ["GRPO_T0"])
+WORKER = os.environ.get("GRPO_WORKER")              # set in the program that runs the second GPU (see Other): its end of the line to the first
 SMOKE = os.environ.get("SMOKE") == "1"
 B = float(os.environ.get("BUDGET_H", "0.3" if SMOKE else "11.3"))
 WORK = os.environ.get("WORK", "/kaggle/working")
@@ -185,6 +189,7 @@ import torch
 import torch.utils.checkpoint
 import pyarrow.parquet as pq
 from huggingface_hub import HfApi, CommitOperationAdd, hf_hub_download, snapshot_download
+from multiprocessing.connection import Connection as Line
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from transformers import AutoProcessor, AutoTokenizer, AutoModelForImageTextToText
@@ -210,7 +215,7 @@ except Exception:
 
 
 def log(*a):
-    s = f"[{(time.time() - T0) / 3600:5.2f} h] " + " ".join(str(x) for x in a)
+    s = f"[{(time.time() - T0) / 3600:5.2f} h] " + "second GPU: " * bool(WORKER) + " ".join(str(x) for x in a)
     print(s, flush=True)
     LOGF.write(s + "\n")
     LOGF.flush()
@@ -273,7 +278,7 @@ def table(repo, prefix, splits=("train",)):
     return rows
 
 
-log("session start", "(smoke)" if SMOKE else "", f"budget {B} h, group {GROUP}, lr {LR}, KL {KL}, temp {TEMP}, brevity {BREVITY} on {','.join(sorted(BREVITY_KINDS))}")
+WORKER or log("session start", "(smoke)" if SMOKE else "", f"budget {B} h, group {GROUP}, lr {LR}, KL {KL}, temp {TEMP}, brevity {BREVITY} on {','.join(sorted(BREVITY_KINDS))}")
 
 # ---------------------------------------------------------------- model: v2.1 + a new LoRA that starts at zero
 if os.environ.get("MODEL_DIR"):
@@ -388,7 +393,7 @@ def build(device):
 
 dev = torch.device("cuda:0" if CUDA else "cpu")
 if not CUDA:
-    torch.set_num_threads(os.cpu_count())
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", os.cpu_count())))
 model, loras = build(dev)
 log(REF, "loaded on", dev, "in", HALF, "(merged:", ", ".join(os.path.basename(x) for x in MERGE) or "MODEL_DIR", ")", f"with {E('ADD', '')} in {len(ADDED)} layers" if ADDED else "")
 TRAIN_SCALE = 2.0                                     # alpha 32 / rank 16
@@ -432,15 +437,24 @@ def encode(prompts, d):
 
 
 plen = lambda p: len(p[0]) if isinstance(p, tuple) else len(p)
+CUT = E("CUT", "0") == "1"
 CUTS = (24, 48, 80, 120, 160, 224, 320, 448)          # GRPO_CUT=1: after this many new tokens, finished replies leave the batch
 
 
 def replies(m, enc, limits, n=1, **how):
     """n replies to each prompt in enc, as token lists. Replies that are finished, or as long as their prompt's limit,
     are taken out of the batch on the way, so one long reply does not keep all the short ones on the card."""
-    ids, mask = (enc[k].repeat_interleave(n, 0) for k in ("input_ids", "attention_mask"))
+    ids, mask, cache, at = enc["input_ids"], enc["attention_mask"], None, 0
+    if n > 1:                                        # the prompt is read once, not once for each of its n answers
+        cache = m.generate(input_ids=ids[:, :-1], attention_mask=mask[:, :-1], max_new_tokens=1, do_sample=False,
+                           return_dict_in_generate=True, pad_token_id=tok.pad_token_id).past_key_values
+        idx = torch.arange(len(ids), device=ids.device).repeat_interleave(n)
+        ids, mask = ids[idx], mask[idx]
+        for layer in cache.layers:
+            layer.reorder_cache(idx)
+        m.model.rope_deltas = m.model.rope_deltas[idx]
     limits = [x for x in limits for _ in range(n)]
-    out, alive, cache, at = [[] for _ in limits], list(range(len(limits))), None, 0
+    out, alive = [[] for _ in limits], list(range(len(limits)))
     for cut in sorted({c for c in CUTS if c < max(limits)} | set(limits)):
         g = m.generate(input_ids=ids, attention_mask=mask, max_new_tokens=cut - at, return_dict_in_generate=True,
                        pad_token_id=tok.pad_token_id, **({} if cache is None else {"past_key_values": cache}), **how)
@@ -463,53 +477,46 @@ def replies(m, enc, limits, n=1, **how):
     return out
 
 
-def gen(prompts, max_new, bs=8):
-    """Greedy replies for the checks (same settings as the CPU checks), every other batch on the second GPU:
-    [(text, finished)]."""
-    CUT = E("CUT", "0") == "1"
-    bs *= int(E("GENX", "1"))                       # a card with more memory than a T4 answers more at once
-    out = [None] * len(prompts)
-    order = sorted(range(len(prompts)), key=lambda i: plen(prompts[i]))
-    batches = [order[k:k + bs] for k in range(0, len(order), bs)]
-
-    def run(m, todo):
-        d, todo = next(m.parameters()).device, list(todo)
-        m.eval()
-        while todo:
-            idx, g = todo.pop(0), None
-            enc = encode([prompts[i] for i in idx], d)
-            try:
+def gen_on(m, prompts, batches, max_new):
+    """Greedy replies to the prompts of these batches from one copy of the model: {prompt's place: (text, finished)}."""
+    d, todo, out = next(m.parameters()).device, [list(x) for x in batches], {}
+    m.eval()
+    while todo:
+        idx, g = todo.pop(0), None
+        enc = encode([prompts[i] for i in idx], "cpu")
+        try:
+            if enc["input_ids"].numel() <= 2 * FILL or len(idx) == 1:
+                enc = enc.to(d)
                 with torch.no_grad(), autocast(d.type):
                     if CUT and not isinstance(prompts[idx[0]], tuple):
                         g = replies(m, enc, [max_new] * len(idx), do_sample=False)
                     else:
                         g = m.generate(**enc, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.pad_token_id)[:, enc["input_ids"].shape[1]:]
-            except torch.OutOfMemoryError:
-                if len(idx) == 1:
-                    raise
-            if g is None:                            # too big for what is free: in two halves
-                enc = None
-                torch.cuda.empty_cache()
-                todo[:0] = [idx[:len(idx) // 2], idx[len(idx) // 2:]]
-                continue
-            with TOK_LOCK:
-                texts = tok.batch_decode(g, skip_special_tokens=False)
-            for i, t in zip(idx, texts):
-                out[i] = (strip_end(t), any(e in t for e in EOS))
-
-    if replica is None or len(batches) < 2:
-        run(model, batches)
-        return out
-    with ThreadPoolExecutor(2) as ex:
-        a, b = ex.submit(run, model, batches[::2]), ex.submit(run, replica, batches[1::2])
-        a.result()
-        try:
-            b.result()
-        except Exception as e:
-            log("second GPU failed in a check:", str(e)[:200])
-    left = [idx for idx in batches[1::2] if any(out[i] is None for i in idx)]
-    run(model, left)
+        except torch.OutOfMemoryError:
+            if len(idx) == 1:
+                raise
+        if g is None:                                # too big, or too big for what is free: in two halves
+            enc = None
+            torch.cuda.empty_cache()
+            todo[:0] = [idx[:len(idx) // 2], idx[len(idx) // 2:]]
+            continue
+        with TOK_LOCK:
+            texts = tok.batch_decode(g, skip_special_tokens=False)
+        for i, t in zip(idx, texts):
+            out[i] = (strip_end(t), any(e in t for e in EOS))
     return out
+
+
+def gen(prompts, max_new, bs=8):
+    """Greedy replies for the checks (same settings as the CPU checks), every other batch on the second GPU:
+    [(text, finished)]."""
+    bs *= int(E("GENX", "1"))                       # a card with more memory than a T4 answers more at once
+    order = sorted(range(len(prompts)), key=lambda i: plen(prompts[i]))
+    batches = [order[k:k + bs] for k in range(0, len(order), bs)]
+    mine, theirs = (batches[::2], batches[1::2]) if other and len(batches) > 1 else (batches, [])
+    out, got = both(lambda: gen_on(model, prompts, mine, max_new), "gen", prompts, theirs, max_new) if theirs else (gen_on(model, prompts, mine, max_new), {})
+    out |= got if got is not None else gen_on(model, prompts, theirs, max_new)
+    return [out[i] for i in range(len(prompts))]
 
 
 # Prompt tokens read at once while sampling (sequences x the longest prompt). A T4 has about 5 GB beside the model, and
@@ -518,13 +525,14 @@ FILL = int(E("FILL", "12000"))
 MOST = [int(E("MOST", str(10 ** 9)))]                                      # sequences at once: below the smallest number that ran out of memory
 
 
-def sample(m, prompts, max_new, n, bs):
+def sample(m, prompts, max_new, n, bs, long=None):
     """n sampled replies per prompt from model m (its own device): [[{"ids", "text", "done"}]]. Batches that are too
     big, or that run out of memory all the same, are halved: fewer prompts, then fewer answers at a time. max_new may be
-    a list, one limit per prompt (GRPO_CUT)."""
+    a list, one limit per prompt (GRPO_CUT); long: about how long each one's answers get, so that the long ones wait for
+    each other and not the short ones for them."""
     d = next(m.parameters()).device
     out = [[] for _ in prompts]
-    order = sorted(range(len(prompts)), key=lambda i: plen(prompts[i]))
+    order = sorted(range(len(prompts)), key=lambda i: long[i] if long else plen(prompts[i]))
     m.eval()
     todo = [(order[k:k + bs], n) for k in range(0, len(order), bs)]
     while todo:
@@ -532,7 +540,7 @@ def sample(m, prompts, max_new, n, bs):
         half = ([(idx[:len(idx) // 2], r), (idx[len(idx) // 2:], r)] if len(idx) > 1 else [(idx, r // 2), (idx, r - r // 2)])
         enc = encode([prompts[i] for i in idx], "cpu")
         start = enc["input_ids"].shape[1]
-        if (start * len(idx) * r > FILL or len(idx) * r > MOST[0]) and len(idx) * r > 1:
+        if (start * len(idx) * (r / 4 if isinstance(max_new, list) else r) > FILL or len(idx) * r > MOST[0]) and len(idx) * r > 1:
             todo[:0] = half
             continue
         comp = None
@@ -575,53 +583,238 @@ def sample(m, prompts, max_new, n, bs):
     return out
 
 
-# ---------------------------------------------------------------- a second GPU samples half of every step
-replica, rep_loras = None, None
-if CUDA and torch.cuda.device_count() >= 2 and os.environ.get("GPUS") != "1":
+TRAIN_TOK = int(E("TRAIN_TOK", "4096"))
+
+
+def logps(model, items):
+    """Per-token log-probs of each completion under the model as it is set now; items: [(prompt ids, completion ids,
+    the picture's inputs or None)]."""
+    dev = next(model.parameters()).device
+    pics = [x for _, _, x in items if x]
+    items = [(p, c) for p, c, _ in items]
+    ids = [p + c for p, c in items]
+    L = max(map(len, ids))
+    inp = torch.full((len(ids), L), tok.pad_token_id, dtype=torch.long)
+    att = torch.zeros((len(ids), L), dtype=torch.long)
+    for i, x in enumerate(ids):              # padded on the right: the model is causal, so real tokens never see it
+        inp[i, :len(x)] = torch.tensor(x)
+        att[i, :len(x)] = 1
+    see = {}
+    if pics:                                 # pictures come in the order of their rows; which tokens are pictures: M-RoPE
+        see = {"pixel_values": torch.cat([x["pixel_values"] for x in pics]).to(dev),
+               "image_grid_thw": torch.cat([x["image_grid_thw"] for x in pics]).to(dev),
+               "mm_token_type_ids": (inp == model.config.image_token_id).int().to(dev)}
+    with autocast(dev.type):
+        hs = model.model(input_ids=inp.to(dev), attention_mask=att.to(dev), **see).last_hidden_state
+
+    def head(h, c):
+        with autocast(dev.type):
+            lg = model.lm_head(h)
+        lg = lg.float()
+        return lg.gather(1, c[:, None])[:, 0] - torch.logsumexp(lg, -1)
+    # the LM head on the completion's positions only, one row at a time and made again for the backward pass: with a
+    # 248k vocabulary, 512 tokens of logits are 0.5 GB
+    return [torch.utils.checkpoint.checkpoint(head, hs[i, len(p) - 1:len(p) + len(c) - 1], torch.tensor(c, device=dev),
+                                              use_reentrant=False) for i, (p, c) in enumerate(items)]
+
+
+def train_on(m, ls, batches, ntok):
+    """Backward over batches of (prompt ids, completion ids, advantage, picture, KL weight) on one GPU; returns the summed KL."""
+    kl_sum, todo = 0.0, list(batches)
+    m.train()
+    while todo:
+        mb = todo.pop(0)
+        try:
+            kl_sum += _train_batch(m, ls, mb, ntok)
+        except torch.OutOfMemoryError:
+            if len(mb) == 1:
+                raise
+            todo[:0] = [[x] for x in mb]
+            oom = True
+        else:
+            oom = False
+        if oom:                                      # out here, so the failed batch's memory is free to go
+            torch.cuda.empty_cache()
+            log(f"out of GPU memory on {len(mb)} sequences: one at a time")
+    return kl_sum
+
+
+def _train_batch(m, ls, mb, ntok):
+    seqs, ref = [(p, c, x) for p, c, _, x, _ in mb], [None] * len(mb)
+    if any(w for *_, w in mb):
+        set_scale(ls, 0.0)
+        with torch.no_grad():
+            ref = logps(m, seqs)
+        set_scale(ls, TRAIN_SCALE)
+    loss, kl_sum = 0.0, 0.0
+    for (_, _, adv, _, w), lp, rl in zip(mb, logps(m, seqs), ref):
+        loss = loss - (adv * lp).sum()
+        if w:
+            d = rl - lp
+            kl = torch.exp(d) - d - 1
+            kl_sum += kl.detach().sum().item()
+            loss = loss + (w * kl).sum()
+    # all of a batch's gradients or, when memory runs out on the way back, none: the retry would count some twice
+    ps = [p for l in ls.values() for p in (l.a, l.b)]
+    for p, g in zip(ps, torch.autograd.grad(scaler.scale(loss / ntok), ps, allow_unused=True)):
+        if g is not None:
+            p.grad = g if p.grad is None else p.grad + g
+    return kl_sum
+
+
+# ---------------------------------------------------------------- the second GPU: a program of its own
+def cut_works():
+    """GRPO_CUT reaches into the library's cache, which another version may keep differently. True when three prompts, each
+    answered twice, start with the same words as the plain way does (the last words may differ by rounding)."""
+    ps = [chat([{"role": "user", "content": x}], False) for x in
+          ("Hi", "What is 17 + 25? Answer with the number only.", "Name a colour, then say why you like it, in one short sentence.")]
     try:
-        replica, rep_loras = build(torch.device("cuda:1"))
-        log("second GPU: a copy samples half of each step")
+        model.eval()
+        enc = encode(ps, dev)
+        with torch.no_grad(), autocast(dev.type):
+            new = replies(model, enc, [30] * len(ps), 2, do_sample=False)
+            old = model.generate(**enc, max_new_tokens=30, do_sample=False, pad_token_id=tok.pad_token_id)[:, enc["input_ids"].shape[1]:].tolist()
+        start = lambda x: x[:next((i for i, t in enumerate(x) if t in EOS_IDS), len(x))][:4]
+        good = sum(start(new[2 * i + k]) == start(x) for i, x in enumerate(old) for k in (0, 1))
+        if good < 5:
+            log(f"GRPO_CUT off: only {good} of 6 test answers start like the plain way's")
+        return good >= 5
     except Exception as e:
-        replica = None
+        log("GRPO_CUT off:", type(e).__name__, str(e)[:200])
+        return False
+
+
+class Other:
+    """The copy of the model on the second GPU, in a program of its own. As two threads of one program the copies wait for
+    each other's Python: on a small test model that took 2.7 times as long as two programs. The line between them is a
+    socket pair that only these two programs hold."""
+    def __init__(self):
+        a, b = socket.socketpair()
+        see = (os.environ.get("CUDA_VISIBLE_DEVICES") or "0,1").split(",")
+        env = dict(os.environ, GRPO_WORKER=str(b.fileno()), NO_UPLOAD="1") | ({"CUDA_VISIBLE_DEVICES": see[1]} if CUDA else {})
+        self.p = subprocess.Popen([sys.executable, *(["-I"] if sys.flags.isolated else []), os.path.abspath(__file__)], env=env,
+                                  pass_fds=[b.fileno()])
+        b.close()
+        self.line, self.lock = Line(a.detach()), threading.Lock()
+        try:
+            self.wait(1500)
+        except BaseException:
+            self.stop()
+            raise
+
+    def wait(self, secs):
+        if not self.line.poll(secs):
+            raise TimeoutError(f"no word from the second GPU in {secs} s")
+        ok, x = pickle.loads(self.line.recv_bytes())
+        if not ok:
+            raise RuntimeError(x)
+        return x
+
+    def ask(self, *what, secs=2400):
+        with self.lock:
+            self.line.send_bytes(pickle.dumps(what, 5))
+            return self.wait(secs)
+
+    def stop(self):
+        self.p.kill()
+        self.p.wait()
+
+
+def serve():
+    """The second program: does what the first asks until the line closes."""
+    global scaler
+    line = Line(int(WORKER))
+    torch.manual_seed(int.from_bytes(os.urandom(4), "big"))
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    sample(model, [chat([{"role": "user", "content": "Hi"}], False)], 4, 2, 1)
+    ok, x = True, "ready"
+    while True:
+        line.send_bytes(pickle.dumps((ok, x), 5))
+        try:
+            what, *a = pickle.loads(line.recv_bytes())
+        except (EOFError, ConnectionError):
+            os._exit(0)
+        ok, x = True, None
+        try:
+            if what == "lora":
+                with torch.no_grad():
+                    for p, q in zip(params, a[0]):
+                        p.copy_(q)
+            elif what == "scale":
+                set_scale(loras, a[0])
+            elif what == "gen":
+                x = gen_on(model, *a)
+            elif what == "sample":
+                x = sample(model, *a)
+            elif what == "train":
+                scaler = types.SimpleNamespace(scale=lambda y, k=a[2]: y * k)
+                x = train_on(model, loras, a[0], a[1]), [None if p.grad is None else p.grad.cpu() for p in params]
+        except Exception as e:
+            ok, x = False, f"{type(e).__name__}: {e}"[:300]
+        for p in params:
+            p.grad = None
+        if not ok:
+            torch.cuda.empty_cache()
+
+
+CUT = CUT and cut_works()
+other, fails = None, 0
+if WORKER:
+    serve()
+if (CUDA and torch.cuda.device_count() >= 2 and os.environ.get("GPUS") != "1") or os.environ.get("GPUS") == "two-cpu":
+    try:
+        other = Other()
+        log("second GPU: a copy in its own program does half of each step")
+    except Exception as e:
         log("second GPU not used:", str(e)[:200])
 
-# One short reply from each copy in turn before the threads start: some kernels set themselves up on first use, and
-# two threads doing that at once fails ("lazy wrapper should be called at most once"). A session that skips the base
-# check (results.json already has it) would otherwise reach that first use in both threads together.
-if replica is not None:
-    for m in (model, replica):
-        sample(m, [chat([{"role": "user", "content": "Hi"}], False)], 4, 2, 1)
-rep_fails = 0
+# One short reply before the real ones: some kernels set themselves up on first use
+sample(model, [chat([{"role": "user", "content": "Hi"}], False)], 4, 2, 1)
 
 
-def sync_replica():
-    if replica is None:
-        return
-    with torch.no_grad():
-        for n, l in loras.items():
-            rep_loras[n].a.copy_(l.a)
-            rep_loras[n].b.copy_(l.b)
-
-
-def sample_all(prompts, max_new, n, bs):
-    global replica, rep_fails
-    if replica is None or len(prompts) < 2:
-        return sample(model, prompts, max_new, n, bs)
-    h = len(prompts) // 2
-    with ThreadPoolExecutor(2) as ex:
-        a = ex.submit(sample, model, prompts[:h], max_new, n, bs)
-        b = ex.submit(sample, replica, prompts[h:], max_new, n, bs)
-    first, err = a.result(), b.exception()
+def both(mine, *what):
+    """mine() here and WHAT on the second GPU at the same time: both results, the second None where that GPU failed."""
+    global other, fails
+    with ThreadPoolExecutor(1) as ex:
+        job = ex.submit(other.ask, *what)
+        a = mine()
+        err = job.exception()
     if err is None:
-        rep_fails = max(0, rep_fails - 0.02)          # three in a row or close to it, not three in seven hours
-        return first + b.result()
-    rep_fails += 1                                    # a one-off failure only costs this step's second half
-    if rep_fails >= 3:
-        replica = None
-    log("second GPU failed" + (", carrying on with one:" if replica is None else " this step:"), str(err)[:200])
-    a = b = err = None                                # the error holds on to the memory of the call that failed
-    torch.cuda.empty_cache()
-    return first + sample(model, prompts[h:], max_new, n, bs)
+        fails = max(0, fails - 0.02)                  # three in a row or close to it, not three in seven hours
+        return a, job.result()
+    fails += 1                                        # a one-off failure only costs this turn's second half
+    if fails >= 3 or not isinstance(err, RuntimeError):      # the program itself is gone or stuck
+        other.stop()
+        other = None
+    log("second GPU failed" + (" this time:" if other else ", carrying on with one:"), str(err)[:200])
+    return a, None
+
+
+def sync_other(scale=None):
+    """The second GPU's LoRA (or only its strength) made the same as the first's."""
+    global other
+    if other:
+        try:
+            other.ask(*(("scale", scale) if scale is not None else ("lora", [p.detach().cpu() for p in params])))
+        except Exception as e:                       # an old LoRA over there would answer wrongly: go on without it
+            other.stop()
+            other = None
+            log("second GPU failed, carrying on with one:", str(e)[:200])
+
+
+def sample_all(prompts, max_new, n, bs, long=None):
+    """Like sample, half of the prompts on the second GPU: with GRPO_CUT, the long ones shared out evenly."""
+    pick = lambda idx: ([prompts[i] for i in idx], [max_new[i] for i in idx] if isinstance(max_new, list) else max_new, n, bs,
+                        [long[i] for i in idx] if long else None)
+    order = sorted(range(len(prompts)), key=lambda i: long[i] if long else i)
+    parts = (order[::2], order[1::2]) if long else (order[:len(order) // 2], order[len(order) // 2:])
+    if not other or len(prompts) < 2:
+        return sample(model, *pick(range(len(prompts))))
+    a, b = both(lambda: sample(model, *pick(parts[0])), "sample", *pick(parts[1]))
+    torch.cuda.empty_cache() if b is None else None
+    b = sample(model, *pick(parts[1])) if b is None else b
+    got = dict(zip(parts[0] + parts[1], a + b))
+    return [got[i] for i in range(len(prompts))]
 
 
 # ---------------------------------------------------------------- checkers
@@ -1307,6 +1500,9 @@ TASKS = build_tasks()
 GUARD_N = {"maths": 100, "hard": 50, "code": 40, "apps": 40, "claims": 120, "choice": 100, "facts": 200, "grammar": 120,
            "translate": 128, "read": 60, "news": 150, "picture": 100}
 GUARD_N |= {k: int(v) for k, v in (x.split(":") for x in E("GUARD_N", "").split(",") if x)}
+# GRPO_GUARD_NEW "code,apps,..": for these kinds the questions in front of the usual ones. The starting model was itself picked
+# by its score on the usual ones, luck included, so whatever came next looked worse on them. Those stay out of practice.
+NEW = set(E("GUARD_NEW", "").split(","))
 DEV = {}
 if GUARD:
     for k in MIX:
@@ -1317,7 +1513,7 @@ if GUARD:
             DEV[k] = [t | {"msgs": [{"role": "user", "content": t["dev"]}], "think": bool(NEWS_THINK) and i % 2 == 0}
                       for i, t in enumerate(TASKS[k][::max(1, len(TASKS[k]) // n)][:n])]
         else:
-            DEV[k], TASKS[k] = TASKS[k][-n:], TASKS[k][:-n]
+            DEV[k], TASKS[k] = TASKS[k][-2 * n:-n] if k in NEW else TASKS[k][-n:], TASKS[k][:-2 * n if k in NEW else -n]
             text = lambda t: {dn(asked(t))} | ({dn(t["src"])} | {dn(x) for x in t["refs"]} if k == "translate" else set())
             seen = set().union(*map(text, DEV[k]))
             TASKS[k] = [t for t in TASKS[k] if not text(t) & seen]
@@ -1325,8 +1521,8 @@ if E("CODE", "") and "code" in MIX:                   # more coding problems (bi
     more = rows_of(E("CODE", ""))
     n = N(int(E("CODE_GUARD", "60")), 2) if GUARD else 0
     if n:
-        DEV["code"] += more[-n:]
-        more = more[:-n]
+        DEV["code"] += more[-2 * n:-n] if "code" in NEW else more[-n:]
+        more = more[:-2 * n if "code" in NEW else -n]
     TASKS["code"] += more
     random.Random(12).shuffle(TASKS["code"])
 if E("SKIP", ""):                                     # the local tests' own problems: never practised
@@ -1502,8 +1698,7 @@ def versus(new, old):
 
 def scales(s):
     set_scale(loras, s)
-    if replica is not None:
-        set_scale(rep_loras, s)
+    sync_other(s)
 
 
 def save_results():
@@ -1583,8 +1778,10 @@ elif REF not in results:
             raise SystemExit("fp16 looks broken and this model does not fit a T4 in fp32: stopping")
         results[REF + "_fp16"] = results.pop(REF)
         HALF = torch.float32
-        del model, loras, replica, rep_loras
-        replica = rep_loras = None
+        if other:
+            other.stop()
+            other = None
+        del model, loras
         torch.cuda.empty_cache()
         model, loras = build(dev)
         params = [p for l in loras.values() for p in (l.a, l.b)]
@@ -1614,9 +1811,8 @@ TRAIN_UNTIL = B - N(max(float(E("CHECK_H", "1.0")), 1.3 * results.get("guard_s",
 # (the last hour, GRPO_CHECK_H, checks and uploads)
 opt = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
 scaler = torch.amp.GradScaler(enabled=CUDA and HALF == torch.float16)
-for m in (model, replica) if replica is not None else (model,):
-    m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-scaler.scale(torch.zeros(1, device=dev))        # sets the scaler up before two threads use it
+model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+scaler.scale(torch.zeros(1, device=dev))        # sets the scaler up: its scale goes to the second GPU too
 state = {"step": 0, "cur": {}, "dtype": str(HALF)}
 if os.path.exists(F["state"]):
     state.update(json.load(open(F["state"])))
@@ -1629,7 +1825,7 @@ if os.path.exists(F["state"]):
     except Exception as e:
         log("optimizer state not reused:", str(e)[:120])
     log(f"carrying on from step {state['step']}")
-sync_replica()
+sync_other()
 if "guard" in state:                            # what the guard had changed before this session
     LR, KL, MIX = state["guard"]["lr"], state["guard"]["kl"], state["guard"]["mix"]
 
@@ -1667,85 +1863,6 @@ def next_tasks():
     return out
 
 
-TRAIN_TOK = int(E("TRAIN_TOK", "4096"))
-
-
-def logps(model, items):
-    """Per-token log-probs of each completion under the model as it is set now; items: [(prompt ids, completion ids,
-    the picture's inputs or None)]."""
-    dev = next(model.parameters()).device
-    pics = [x for _, _, x in items if x]
-    items = [(p, c) for p, c, _ in items]
-    ids = [p + c for p, c in items]
-    L = max(map(len, ids))
-    inp = torch.full((len(ids), L), tok.pad_token_id, dtype=torch.long)
-    att = torch.zeros((len(ids), L), dtype=torch.long)
-    for i, x in enumerate(ids):              # padded on the right: the model is causal, so real tokens never see it
-        inp[i, :len(x)] = torch.tensor(x)
-        att[i, :len(x)] = 1
-    see = {}
-    if pics:                                 # pictures come in the order of their rows; which tokens are pictures: M-RoPE
-        see = {"pixel_values": torch.cat([x["pixel_values"] for x in pics]).to(dev),
-               "image_grid_thw": torch.cat([x["image_grid_thw"] for x in pics]).to(dev),
-               "mm_token_type_ids": (inp == model.config.image_token_id).int().to(dev)}
-    with autocast(dev.type):
-        hs = model.model(input_ids=inp.to(dev), attention_mask=att.to(dev), **see).last_hidden_state
-
-    def head(h, c):
-        with autocast(dev.type):
-            lg = model.lm_head(h)
-        lg = lg.float()
-        return lg.gather(1, c[:, None])[:, 0] - torch.logsumexp(lg, -1)
-    # the LM head on the completion's positions only, one row at a time and made again for the backward pass: with a
-    # 248k vocabulary, 512 tokens of logits are 0.5 GB
-    return [torch.utils.checkpoint.checkpoint(head, hs[i, len(p) - 1:len(p) + len(c) - 1], torch.tensor(c, device=dev),
-                                              use_reentrant=False) for i, (p, c) in enumerate(items)]
-
-
-def train_on(m, ls, batches, ntok):
-    """Backward over batches of (prompt ids, completion ids, advantage, picture, KL weight) on one GPU; returns the summed KL."""
-    kl_sum, todo = 0.0, list(batches)
-    m.train()
-    while todo:
-        mb = todo.pop(0)
-        try:
-            kl_sum += _train_batch(m, ls, mb, ntok)
-        except torch.OutOfMemoryError:
-            if len(mb) == 1:
-                raise
-            todo[:0] = [[x] for x in mb]
-            oom = True
-        else:
-            oom = False
-        if oom:                                      # out here, so the failed batch's memory is free to go
-            torch.cuda.empty_cache()
-            log(f"out of GPU memory on {len(mb)} sequences: one at a time")
-    return kl_sum
-
-
-def _train_batch(m, ls, mb, ntok):
-    seqs, ref = [(p, c, x) for p, c, _, x, _ in mb], [None] * len(mb)
-    if any(w for *_, w in mb):
-        set_scale(ls, 0.0)
-        with torch.no_grad():
-            ref = logps(m, seqs)
-        set_scale(ls, TRAIN_SCALE)
-    loss, kl_sum = 0.0, 0.0
-    for (_, _, adv, _, w), lp, rl in zip(mb, logps(m, seqs), ref):
-        loss = loss - (adv * lp).sum()
-        if w:
-            d = rl - lp
-            kl = torch.exp(d) - d - 1
-            kl_sum += kl.detach().sum().item()
-            loss = loss + (w * kl).sum()
-    # all of a batch's gradients or, when memory runs out on the way back, none: the retry would count some twice
-    ps = [p for l in ls.values() for p in (l.a, l.b)]
-    for p, g in zip(ps, torch.autograd.grad(scaler.scale(loss / ntok), ps, allow_unused=True)):
-        if g is not None:
-            p.grad = g if p.grad is None else p.grad + g
-    return kl_sum
-
-
 def in_batches(items, size=MB):
     """Training batches of up to size sequences of about the same length and up to TRAIN_TOK tokens, padding included."""
     out = []
@@ -1759,30 +1876,21 @@ def in_batches(items, size=MB):
 
 def backward_all(batches, ntok):
     """Every batch's gradients, summed on the first GPU; the second one takes about half."""
-    global replica
-    if replica is None or len(batches) < 2:
+    if not other or len(batches) < 2:
         return train_on(model, loras, batches, ntok)
     parts, load = ([], []), [0, 0]
     for mb in sorted(batches, key=lambda b: -len(b) * max(len(x[0]) + len(x[1]) for x in b)):
         g = load.index(min(load))
         parts[g].append(mb)
         load[g] += len(mb) * max(len(x[0]) + len(x[1]) for x in mb)
-    rp = [p for n in loras for p in (rep_loras[n].a, rep_loras[n].b)]
-    with ThreadPoolExecutor(1) as ex:
-        b = ex.submit(train_on, replica, rep_loras, parts[1], ntok)
-        kl = train_on(model, loras, parts[0], ntok)
-        try:
-            kl += b.result()
-            for p0, p1 in zip(params, rp):
-                if p1.grad is not None:
-                    g = p1.grad.to(p0.device)
-                    p0.grad = g if p0.grad is None else p0.grad + g
-        except Exception as e:                       # its half again on the first GPU
-            log("second GPU failed in training, its half is done on the first:", str(e)[:200])
-            kl += train_on(model, loras, parts[1], ntok)
-    for p in rp:
-        p.grad = None
-    return kl
+    kl, got = both(lambda: train_on(model, loras, parts[0], ntok), "train", parts[1], ntok, scaler.get_scale())
+    if got is None:                                  # its half again on the first GPU
+        return kl + train_on(model, loras, parts[1], ntok)
+    for p, g in zip(params, got[1]):
+        if g is not None:
+            g = g.to(p.device)
+            p.grad = g if p.grad is None else p.grad + g
+    return kl + got[0]
 
 
 def update(o, lr):
@@ -1794,7 +1902,7 @@ def update(o, lr):
     scaler.step(o)
     scaler.update()
     o.zero_grad(set_to_none=True)
-    sync_replica()
+    sync_other()
 
 
 # ---------------------------------------------------------------- the guard: back to the last good point when it got worse
@@ -1813,14 +1921,13 @@ def restore(snap):
     opt.state.clear()
     if snap[1] and snap[1]["state"]:
         opt.load_state_dict(snap[1])
-    sync_replica()
+    sync_other()
 
 
 def judge(tag):
     """Checks the LoRA as it is now against 1216 and keeps it when it is the best so far. The kinds that got worse."""
     global safe
-    for m_ in (model, replica) if replica is not None else (model,):
-        m_.eval()
+    model.eval()
     torch.cuda.empty_cache()
     scales(TRAIN_SCALE)
     now = results[tag] = guard_check(tag)
@@ -2008,7 +2115,7 @@ def taught(name, teach, kinds=()):
             with torch.no_grad():
                 for l, b in zip(loras.values(), full):
                     l.b.copy_(b * part)
-            sync_replica()
+            sync_other()
         if not judge(tag) and mean(results[tag]) > mean(results[REF + "_guard"]):
             log(f"{tag}: stays")
             return True
@@ -2056,30 +2163,32 @@ if GUARD:
     guard_at = hours() + N(float(E("GUARD_H", "1.4")), 0.0)
 
 pool = ThreadPoolExecutor(max(2, os.cpu_count() or 2))
-last_save, last_up, stats = time.time(), time.time(), defaultdict(list)
+last_save, last_up, stats, LONG = time.time(), time.time(), defaultdict(list), {}
 while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     t_step = time.time()
     # a step (with its check) that takes more than an hour is stuck: every thread's stack goes into the log, and a restart
     faulthandler.dump_traceback_later(3600, file=LOGF, exit=True)
     tasks = next_tasks()
-    set_scale(loras, TRAIN_SCALE)
-    if replica is not None:
-        set_scale(rep_loras, TRAIN_SCALE)
+    scales(TRAIN_SCALE)
     samples = [None] * len(tasks)
     by_len = defaultdict(list)
     for i, t in enumerate(tasks):
         mx = MAXNEW[t["kind"]]
         if GUARD and "img" not in t and mx < MAXNEW["claims"]:
             mx = MAXNEW["claims"]                   # the short text kinds in one batch: they finish long before the limit
-        if E("CUT", "0") == "1" and replica is None and "img" not in t:
+        if CUT and "img" not in t:
             by_len["text"].append(i)                # all of them together, each with its own limit
         else:
             by_len[(mx, think_of(t), "img" in t)].append(i)
     for key, idx in by_len.items():
         mx = [MAXNEW[tasks[i]["kind"]] for i in idx] if key == "text" else key[0]
-        outs = sample_all([prompt_of(tasks[i], think_of(tasks[i])) for i in idx], mx, GROUP, bs=N(int(E("BS", "4")), 2))
+        sort_of = lambda t: t["kind"] + "+" * think_of(t)             # how long the longest of its answers was lately
+        long = [LONG.get(sort_of(tasks[i]), MAXNEW[tasks[i]["kind"]]) for i in idx] if key == "text" else None
+        outs = sample_all([prompt_of(tasks[i], think_of(tasks[i])) for i in idx], mx, GROUP, N(int(E("BS", "4")), 2), long)
         for i, o in zip(idx, outs):
             samples[i] = o
+            k = sort_of(tasks[i])
+            LONG[k] = 0.8 * LONG.get(k, MAXNEW[tasks[i]["kind"]]) + 0.2 * max(len(x["ids"]) for x in o)
     t_gen = time.time() - t_step
     if ABSTAIN_R > 0 and IDK_ADD:
         for t, ss in zip(tasks, samples):
@@ -2174,7 +2283,7 @@ if GUARD:
         with torch.no_grad():
             for l in loras.values():
                 l.b.mul_(0.5)
-        sync_replica()
+        sync_other()
         judge(f"step{state['step']}_half")
     log("KEPT:", json.dumps(state["best"]) if "best" in state else f"nothing beat {REF}, so {REF} stays")
     upload(["state", "results", "best", "log"], "GRPO: guard's last word")
