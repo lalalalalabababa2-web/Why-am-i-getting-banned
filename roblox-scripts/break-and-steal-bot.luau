@@ -1,4 +1,4 @@
--- Break and Steal bot v1.11 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.12 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.11"
+local VERSION = "v1.12"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -774,6 +774,10 @@ local function upper(plot, part) -- is it on the second floor
 	return part.Position.Y > floorOf(plot).Position.Y + 8
 end
 
+local function lower(plot, part) -- is it in the basement
+	return part.Position.Y < floorOf(plot).Position.Y - 6
+end
+
 -- your defense pads without a turret, and the turrets you own that stand nowhere
 local function defenses(plot)
 	local standing, taken, empty, spare = {}, {}, {}, nil
@@ -788,7 +792,7 @@ local function defenses(plot)
 	for _, pad in plot:GetChildren() do
 		local id = pad:GetAttribute("PadId")
 		if id and pad:IsA("BasePart") and not taken[id] and string.find(owned, "," .. id .. ",", 1, true)
-			and (resting[pad] or 0) < os.clock() and (not upper(plot, pad) or bankLadder(plot)) then
+			and (resting[pad] or 0) < os.clock() and not lower(plot, pad) and (not upper(plot, pad) or bankLadder(plot)) then
 			table.insert(empty, pad)
 		end
 	end
@@ -1015,12 +1019,41 @@ function goDown(plot)
 	end
 end
 
+-- The basement has one ladder out. Nothing down there is worth leaving your base alone for, so the bot only ever
+-- ends up in it by accident.
+local function inBasement(plot)
+	local root, floor = body(), floorOf(plot)
+	return root ~= nil and floor ~= nil and lower(plot, root) and flat(root.Position - floor.Position).Magnitude < 90
+end
+
+local function leaveBasement(plot)
+	local bunker, root = plot:FindFirstChild("NewBunker"), body()
+	local floor = bunker and bunker:FindFirstChild("Floor")
+	local part, off = railOf(bunker, floor and floor.Position or root.Position)
+	if not part then
+		return false
+	end
+	say("climbing out of the basement")
+	busy, onLadder = true, true
+	goTo(function()
+		return part.Position + off * 4
+	end, 2, 12)
+	local top = part.Position.Y + part.Size.Y / 2
+	local out = climb(top + 1.5, 9, nil, part, off) and walk(part.Position - off * 4, 1.5, 1.5)
+	busy, onLadder = false, false
+	out = out and not inBasement(plot)
+	if not out then
+		note("could not get out of the basement")
+	end
+	return out
+end
+
 local function bankPad(plot)
 	local pads = workspace:FindFirstChild("ExpandPads")
 	local model = pads and pads:FindFirstChild(plot.Name)
 	local pad = model and model:FindFirstChild("Pad")
 	local price = model and model:GetAttribute("Price") or 0
-	if pad and model:GetAttribute("Show") and model:GetAttribute("Owner") == me.UserId and price > 0
+	if pad and model:GetAttribute("Show") and model:GetAttribute("Owner") == me.UserId and price > 0 and not lower(plot, pad)
 		and (pad.Position.Y < floorOf(plot).Position.Y + 8 or (bankLadder(plot) and pad.Position.Y < floorOf(plot).Position.Y + 34)) then
 		return pad, price
 	end
@@ -1298,12 +1331,17 @@ local function breakIn()
 		end
 		local _, open = offers(math.huge, -1)
 		if open then
+			if hits > 0 then
+				note(string.format("%s vault open after %d swings", tostring(vault:GetAttribute("WeatherTrait") or "normal"), hits))
+			end
 			return side or bestSide(root.Position)
 		end
 		if not side then
 			side, hits = bestSide(root.Position), 0
 		end
-		if hits >= 16 then -- ten are enough, so this one does not count right now: try another
+		-- ten are enough for a normal vault; lava and other special ones take longer, but their loot is worth more
+		local trait = vault:GetAttribute("WeatherTrait")
+		if hits >= (trait and 45 or 16) then
 			if stubborn then
 				break
 			end
@@ -1807,6 +1845,16 @@ chase = function()
 		end
 		task.wait(0.03)
 		had = had or myLootOn(thief)
+		local plot = myPlot()
+		if plot and inside(plot, part) and inside(plot) and math.abs(part.Position.Y - root.Position.Y) > 12 then
+			say("following a thief to the other floor")
+			if part.Position.Y > root.Position.Y then
+				goUp(plot)
+			else
+				goDown(plot)
+			end
+			continue
+		end
 		local far = (part.Position - root.Position).Magnitude
 		if flat(part.Position - root.Position).Magnitude > 13 then
 			say("chasing a thief")
@@ -1875,6 +1923,10 @@ local function think()
 	end
 	if attribute("TutorialActive") == true then
 		say("finish the tutorial first")
+		return
+	end
+	if inBasement(plot) then
+		leaveBasement(plot)
 		return
 	end
 	if carrying() then -- you took something yourself, or a heist was cut short
