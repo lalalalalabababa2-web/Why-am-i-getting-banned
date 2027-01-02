@@ -1,4 +1,4 @@
--- Break and Steal bot v1.9 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.10 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.9"
+local VERSION = "v1.10"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -768,6 +768,12 @@ local function buyBag(bag)
 	note(bag[1] .. " bag " .. (owned() and "bought" or "not bought"))
 end
 
+local bankLadder, upstairs, goUp, goDown -- further down
+
+local function upper(plot, part) -- is it on the second floor
+	return part.Position.Y > floorOf(plot).Position.Y + 8
+end
+
 -- your defense pads without a turret, and the turrets you own that stand nowhere
 local function defenses(plot)
 	local standing, taken, empty, spare = {}, {}, {}, nil
@@ -782,10 +788,19 @@ local function defenses(plot)
 	for _, pad in plot:GetChildren() do
 		local id = pad:GetAttribute("PadId")
 		if id and pad:IsA("BasePart") and not taken[id] and string.find(owned, "," .. id .. ",", 1, true)
-			and (resting[pad] or 0) < os.clock() and math.abs(pad.Position.Y - floorOf(plot).Position.Y) < 8 then
+			and (resting[pad] or 0) < os.clock() and (not upper(plot, pad) or bankLadder(plot)) then
 			table.insert(empty, pad)
 		end
 	end
+	-- the floor you are on first, to save climbing
+	local above = upstairs(plot)
+	table.sort(empty, function(a, b)
+		local x, y = upper(plot, a) == above, upper(plot, b) == above
+		if x ~= y then
+			return x
+		end
+		return a.Position.X < b.Position.X
+	end)
 	for _, turret in TURRETS do -- the best one wins
 		if (attribute("DefenseOwned_" .. turret[1]) or 0) > (standing[turret[1]] or 0) then
 			spare = turret[1]
@@ -827,6 +842,12 @@ local function placeTurret(plot, pad, kind)
 		return
 	end
 	say("placing " .. kind)
+	if upper(plot, pad) and not upstairs(plot) and not goUp(plot) then
+		note("could not get upstairs to place " .. kind)
+		return
+	elseif not upper(plot, pad) and upstairs(plot) then
+		goDown(plot)
+	end
 	local function placed()
 		for _, model in plot:GetChildren() do
 			if model:GetAttribute("Pad") == id then
@@ -947,7 +968,7 @@ local function climb(height, seconds, done, part, off)
 end
 
 -- your second floor has its own ladder
-local function bankLadder(plot)
+function bankLadder(plot)
 	local ladder, floor = plot:FindFirstChild("Floor2Ladder"), floorOf(plot)
 	if ladder and floor then
 		return railOf(ladder, floor.Position)
@@ -955,12 +976,12 @@ local function bankLadder(plot)
 	return nil
 end
 
-local function upstairs(plot)
+function upstairs(plot)
 	local root, part = body(), bankLadder(plot)
 	return root ~= nil and part ~= nil and inside(plot) and root.Position.Y > part.Position.Y + part.Size.Y / 2 + 1
 end
 
-local function goUp(plot)
+function goUp(plot)
 	local part, off = bankLadder(plot)
 	if not part then
 		return false
@@ -972,7 +993,7 @@ local function goUp(plot)
 	return up
 end
 
-local function goDown(plot)
+function goDown(plot)
 	local part, off = bankLadder(plot)
 	local root = body()
 	if part and root then
@@ -1873,7 +1894,8 @@ local function think()
 		chase()
 		return
 	end
-	if upstairs(plot) then
+	local empty, spare = defenses(plot)
+	if upstairs(plot) and not (on.Defend and spare and empty[1]) then
 		local pad = on.Bank and (rest.Bank or 0) < os.clock() + 5 and wantBank(plot)
 		if not pad or pad.Position.Y < floorOf(plot).Position.Y + 8 then
 			goDown(plot)
