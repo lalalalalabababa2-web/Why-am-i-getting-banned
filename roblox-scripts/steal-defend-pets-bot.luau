@@ -1,14 +1,19 @@
--- Steal & Defend Pets money bot v1 (Roblox place 96713292621821, Luau, any executor, touch screen)
--- Plays the money loop by itself: buys the best wild pet you can afford, puts it on a stand (swapping out
--- your worst one), collects the cash pads and locks your base. It never outbids players and never spends Robux.
--- It walks and uses the game's own prompts: no remotes, no hooks. Drag the panel anywhere.
+-- Steal & Defend Pets bot v2 (Roblox place 96713292621821, Luau, any executor, touch screen)
+-- Plays by itself: buys the best wild pet you can afford, puts it on a stand, collects cash and locks the base.
+-- Defend: chases whoever takes your pet and hits them with your bat. Steal: hacks a base's laser door and brings
+-- its best pet home. Rebirth: rebirths when it pays off, and buys the land, bat and upgrades it asks for.
+-- Sell: sells bag pets that are worse than everything on your stands.
+-- It walks, holds the game's own prompts and taps the screen: no remotes, no hooks. It never outbids players and
+-- never presses a Robux button. Drag the panel anywhere.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local PathfindingService = game:GetService("PathfindingService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
 local me = Players.LocalPlayer
+local playerGui = me:WaitForChild("PlayerGui")
 
 local env = getgenv and getgenv() or _G
 if env.__pet_bot then
@@ -19,6 +24,26 @@ local ISLAND, ISLAND_SIZE = Vector3.new(0, 0, 2000), 52 -- where wild pets walk 
 local PAYBACK = 1500 -- seconds: skip a pet that takes longer than this to earn its price
 local BETTER = 1.2 -- a replacement must earn at least this many times what it replaces
 local MUTATION = { Golden = 1.5, Peppermint = 1.75, Diamond = 2, Galaxy = 2.5, Rainbow = 3, Admin = 3 }
+
+local ROUND = 40 -- seconds between walks around your own cash pads
+local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
+-- price, cash multiplier and what else each rebirth asks for
+local REBIRTH = {
+	{ 5e3, 1.5 },
+	{ 1e5, 2, Tiles = 2, Bat = "Stone Bat" },
+	{ 1.5e6, 2.5, Upgrades = 11, Defenses = 6 },
+	{ 1.5e7, 3, Pets = 20, Builds = 15 },
+	{ 1e8, 3.5, Tiles = 11, Bat = "Diamond Bat" },
+	{ 4e8, 4, Upgrades = 21, Defenses = 8 },
+	{ 1.5e9, 5, Pets = 30, Builds = 26 },
+	{ 4e9, 6, Tiles = 18, Bat = "Void Bat" },
+	{ 1e10, 7, Upgrades = 27, Defenses = 11 },
+	{ 2.5e10, 8, Pets = 36, Builds = 34 },
+	{ 7.5e10, 10, Tiles = 22, Bat = "Demon Bat" },
+}
+
+local on = env.__pet_bot_on or { Defend = true, Steal = true, Rebirth = true, Sell = true }
+env.__pet_bot_on = on
 
 local wild = workspace:WaitForChild("WildPets", 10)
 local plots = workspace:WaitForChild("Map"):WaitForChild("Plots", 10)
@@ -40,7 +65,7 @@ gui.Parent = gethui and gethui() or game:GetService("CoreGui")
 
 local GREEN, GRAY = Color3.fromRGB(110, 230, 130), Color3.fromRGB(150, 150, 150)
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(286, 30)
+panel.Size = UDim2.fromOffset(286, 58)
 panel.Position = env.__pet_bot_spot or UDim2.new(0.5, -143, 0, 60)
 panel.BackgroundTransparency = 1
 panel.Parent = gui
@@ -74,9 +99,9 @@ table.insert(connections, UserInputService.InputEnded:Connect(function(input)
 	end
 end))
 
-local function button(text, x, width, onTap)
+local function button(text, x, width, onTap, y, height)
 	local b = Instance.new("TextButton")
-	b.Size, b.Position = UDim2.fromOffset(width, 30), UDim2.fromOffset(x, 0)
+	b.Size, b.Position = UDim2.fromOffset(width, height or 30), UDim2.fromOffset(x, y or 0)
 	b.BackgroundColor3, b.BackgroundTransparency = Color3.fromRGB(25, 25, 30), 0.25
 	b.TextColor3, b.TextSize, b.Font, b.Text = GREEN, 13, Enum.Font.GothamBold, text
 	Instance.new("UICorner").Parent = b
@@ -216,25 +241,57 @@ end
 local sight = RaycastParams.new()
 sight.FilterType = Enum.RaycastFilterType.Exclude
 
+-- true when you can walk straight there: nothing in the way and solid ground all along
 local function clearWay(from, to, character)
-	if flat(from - ISLAND).Magnitude > ISLAND_SIZE or flat(to - ISLAND).Magnitude > ISLAND_SIZE then
+	local way = flat(to - from)
+	if way.Magnitude > 60 then
 		return false
 	end
 	sight.FilterDescendantsInstances = { character, workspace:FindFirstChild("WildPetModels"), wild }
-	local way = flat(to - from)
-	local hit = workspace:Raycast(from - Vector3.new(0, 1.5, 0), way, sight)
-	return not (hit and hit.Instance and hit.Instance.CanCollide)
+	for _, height in { -1.5, 1 } do
+		local hit = workspace:Raycast(from + Vector3.new(0, height, 0), way, sight)
+		if hit and hit.Instance.CanCollide then
+			return false
+		end
+	end
+	local steps = math.ceil(way.Magnitude / 3)
+	for i = 1, steps do
+		local ground = workspace:Raycast(from + way * (i / steps), Vector3.new(0, -6, 0), sight)
+		if not ground or ground.Instance.Name == "Water" or not ground.Instance.CanCollide then
+			return false
+		end
+	end
+	return true
 end
+
+local function findPath(from, to)
+	for _, jump in { false, true } do -- jumping paths run along fence tops, so they are the last resort
+		local try = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = jump })
+		local ok = pcall(function()
+			try:ComputeAsync(from, to)
+		end)
+		if ok and try.Status == Enum.PathStatus.Success then
+			return try:GetWaypoints()
+		end
+	end
+	return nil
+end
+
+local alarm, defending = nil, false -- alarm: someone to chase
 
 -- Walks to where() until it is `near` studs away. Gives up when told to, when stuck, or out of time.
 local function goTo(where, near, seconds, wanted)
 	local started = os.clock()
-	local path, step, aimed, pathAt = nil, 1, nil, -10
+	local path, step, aimed, pathAt, misses = nil, 1, nil, -10, 0
 	local markAt, markTime, stuck = nil, 0, 0
+	local straight, straightAt = false, -1
 	while running and enabled and os.clock() - started < seconds do
 		local root, humanoid, character = body()
 		local target = where()
 		if not (root and target) or (wanted and not wanted()) then
+			break
+		end
+		if alarm and not defending and not me:GetAttribute("StealName") then
 			break
 		end
 		local now, here = os.clock(), root.Position
@@ -254,20 +311,28 @@ local function goTo(where, near, seconds, wanted)
 			end
 		end
 
-		if stuck % 2 == 0 and clearWay(here, target, character) then
+		if now - straightAt > 0.2 then
+			straight, straightAt = clearWay(here, target, character), now
+		end
+		if stuck % 2 == 0 and straight then
 			wish, path = flat(target - here).Unit, nil
 		else
-			if not path or flat(target - aimed).Magnitude > 7 then
-				if now - pathAt > 0.5 then
-					pathAt = now
-					local try = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
-					local ok = pcall(function()
-						try:ComputeAsync(here, target)
-					end)
-					if ok and try.Status == Enum.PathStatus.Success then
-						path, step, aimed = try:GetWaypoints(), 2, target
+			if (not path or flat(target - aimed).Magnitude > 7) and now - pathAt > 0.4 then
+				pathAt = now
+				local found = findPath(here, target)
+				if found then
+					path, step, aimed, misses = found, 2, target, 0
+				else
+					misses += 1
+					if misses > 4 then
+						break
 					end
 				end
+				root = body()
+				if not root then
+					break
+				end
+				here = root.Position
 			end
 			local point = path and path[step]
 			while point and flat(point.Position - here).Magnitude < 2.2 do
@@ -280,13 +345,90 @@ local function goTo(where, near, seconds, wanted)
 				end
 				wish = flat(point.Position - here).Unit
 			else
-				wish = flat(target - here).Unit
+				wish, path = nil, nil -- never walk blind: the bases are surrounded by water
 			end
 		end
 		task.wait(0.05)
 	end
 	wish = nil
 	return false
+end
+
+------------------------------------------------------------------ screen taps
+
+local touch
+pcall(function()
+	touch = game:GetService("VirtualInputManager")
+end)
+local offset = GuiService:GetGuiInset()
+
+local function tapAt(x, y)
+	return pcall(function()
+		touch:SendTouchEvent(FINGER, 0, x, y)
+		task.wait(0.04)
+		touch:SendTouchEvent(FINGER, 2, x, y)
+	end)
+end
+
+-- learns how far taps land from where buttons say they are (the top bar shifts them on some phones)
+local measured = false
+local function calibrate()
+	if measured then
+		return true
+	end
+	local aim = workspace.CurrentCamera.ViewportSize * Vector2.new(0.68, 0.3)
+	local landed
+	local connection = UserInputService.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch then
+			local at = Vector2.new(input.Position.X, input.Position.Y)
+			if math.abs(at.X - aim.X) < 5 and math.abs(at.Y - aim.Y) < 90 then
+				landed = at
+			end
+		end
+	end)
+	tapAt(aim.X, aim.Y)
+	task.wait(0.15)
+	connection:Disconnect()
+	if landed then
+		offset, measured = aim - landed, true
+	end
+	return measured
+end
+
+local function press(item)
+	local spot, size = item.AbsolutePosition, item.AbsoluteSize
+	if size.X < 4 or size.Y < 4 or not calibrate() then
+		return false
+	end
+	local p, ps = panel.AbsolutePosition, panel.AbsoluteSize
+	local at = spot + size / 2
+	if at.X > p.X and at.X < p.X + ps.X and at.Y > p.Y and at.Y < p.Y + ps.Y then
+		panel.Visible = false -- the panel is covering it
+		task.delay(0.4, function()
+			panel.Visible = true
+		end)
+		task.wait(0.05)
+	end
+	return tapAt(at.X + offset.X, at.Y + offset.Y)
+end
+
+local function child(root, ...)
+	for _, name in { ... } do
+		root = root and root:FindFirstChild(name)
+	end
+	return root
+end
+
+local function kids(root, name)
+	local folder = root:FindFirstChild(name)
+	return folder and folder:GetChildren() or {}
+end
+
+local function cash(text)
+	local n, unit = string.match(text or "", "^%$([%d%.,]+)(%a*)$")
+	n = n and tonumber((string.gsub(n, ",", "")))
+	local scale = ({ [""] = 1, k = 1e3, m = 1e6, b = 1e9, t = 1e12 })[string.lower(unit or "")]
+	return n and scale and n * scale or nil
 end
 
 ------------------------------------------------------------------ prompts
@@ -300,13 +442,20 @@ local function promptNear(name, spot, reach)
 	return nil
 end
 
-local function hold(prompt, try)
+-- holds a prompt like a finger would, and lets go early when ok() says it changed
+local function hold(prompt, try, ok)
+	if ok and not ok() then
+		return
+	end
 	if try > 2 and fireproximityprompt then
 		fireproximityprompt(prompt) -- the plain way did not work twice
 		return
 	end
 	prompt:InputHoldBegin()
-	task.wait(prompt.HoldDuration + 0.12)
+	local till = os.clock() + prompt.HoldDuration + 0.12
+	while os.clock() < till and not (ok and not ok()) do
+		task.wait()
+	end
 	prompt:InputHoldEnd()
 end
 
@@ -371,9 +520,12 @@ local function place(tool, stand)
 	end
 end
 
+local lastRound = -100
+
 local function collect(least)
+	lastRound = os.clock()
 	local visited = {}
-	while running and enabled do
+	while running and enabled and not alarm do
 		local root = body()
 		local best, bestFar
 		for _, stand in root and myStands() or {} do
@@ -468,7 +620,13 @@ local function buy(marker)
 			if not (prompt and free(marker) and prompt.ActionText ~= "Outbid") then
 				break
 			end
-			hold(prompt, try)
+			-- with two pets close together the prompt can jump to the other one: then let go
+			hold(prompt, try, function()
+				local seen = cash(prompt.ObjectText)
+				return prompt.Enabled and prompt.ActionText ~= "Outbid" and free(marker)
+					and flat(prompt.Parent.WorldPosition - marker.Position).Magnitude < 3
+					and (not seen or seen <= moneyValue.Value)
+			end)
 			if waitFor(1, function()
 				return marker.Parent == nil or marker:GetAttribute("OwnerUserId") ~= nil
 			end) then
@@ -478,6 +636,652 @@ local function buy(marker)
 		follow = nil
 	end
 	avoid[marker] = os.clock() + 4
+end
+
+------------------------------------------------------------------ defend
+
+local function holdGear(pattern)
+	local root, humanoid, character = body()
+	if not root then
+		return nil
+	end
+	for _, place in { character, me:FindFirstChild("Backpack") } do
+		for _, tool in place:GetChildren() do
+			local gear = tool:IsA("Tool") and tool:GetAttribute("GearName")
+			if gear and string.find(gear, pattern) then
+				if tool.Parent ~= character then
+					humanoid:EquipTool(tool)
+				end
+				return tool
+			end
+		end
+	end
+	return nil
+end
+
+-- the character of a player, or of one of the game's own computer players
+local function bodyOf(id)
+	local player = Players:GetPlayerByUserId(id)
+	local model = player and player.Character
+	if not model then
+		for _, plot in plots:GetChildren() do
+			if plot:GetAttribute("OwnerUserId") == id then
+				model = workspace:FindFirstChild(plot:GetAttribute("OwnerName") or "")
+			end
+		end
+	end
+	local root = model and model:FindFirstChild("HumanoidRootPart")
+	local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+	return root and humanoid and humanoid.Health > 0 and root or nil
+end
+
+local friends = {}
+local function isFriend(player)
+	if friends[player] == nil then
+		friends[player] = false
+		task.spawn(function()
+			local ok, yes = pcall(function()
+				return me:IsFriendsWith(player.UserId)
+			end)
+			friends[player] = ok and yes
+		end)
+	end
+	return friends[player]
+end
+
+-- first whoever carries your pet, then anyone standing inside your base
+local function findThief()
+	local root = body()
+	local plot = myPlot()
+	if not (root and plot and on.Defend) or me:GetAttribute("TutorialStep") then
+		return nil
+	end
+	for _, stand in myStands() do
+		local id = stand.model:GetAttribute("StolenBy")
+		local thief = id and bodyOf(id)
+		if thief and flat(thief.Position - root.Position).Magnitude < 260 then
+			return { root = thief, stand = stand.model }
+		end
+	end
+	local origin = plot:GetAttribute("GridOrigin")
+	if origin and flat(origin.Position - root.Position).Magnitude < 90 then
+		for _, player in Players:GetPlayers() do
+			local other = player ~= me and bodyOf(player.UserId)
+			if other and flat(other.Position - origin.Position).Magnitude < 34 and not isFriend(player) then
+				return { root = other }
+			end
+		end
+	end
+	return nil
+end
+
+local function stillThere(thief)
+	if not thief.root.Parent then
+		return false
+	end
+	if thief.stand then
+		return thief.stand:GetAttribute("StolenBy") ~= nil
+	end
+	local plot = myPlot()
+	local origin = plot and plot:GetAttribute("GridOrigin")
+	return origin ~= nil and flat(thief.root.Position - origin.Position).Magnitude < 42
+end
+
+local restUntil = 0
+
+local function chase(thief)
+	defending = true
+	say(thief.stand and "chasing the thief" or "kicking out a visitor")
+	local till = os.clock() + (thief.stand and 30 or 12)
+	local function spot()
+		return thief.root.Parent and thief.root.Position
+	end
+	local function wanted()
+		return stillThere(thief)
+	end
+	while running and enabled and on.Defend and os.clock() < till and wanted() do
+		holdGear("Bat$")
+		-- run to where they will be, not where they are
+		local arrived = goTo(function()
+			local root = body()
+			local at = spot()
+			if not (root and at) then
+				return nil
+			end
+			local lead = math.min(flat(at - root.Position).Magnitude / 30, 1)
+			return at + flat(thief.root.AssemblyLinearVelocity) * lead
+		end, 4.5, till - os.clock(), wanted)
+		if not arrived then
+			break
+		end
+		local bat = holdGear("Bat$")
+		if not bat then
+			break
+		end
+		follow = spot
+		task.wait(0.05)
+		bat:Activate()
+		waitFor(1.05, function()
+			return not wanted()
+		end)
+		follow = nil
+	end
+	follow = nil
+	defending = false
+	if wanted() then
+		restUntil = os.clock() + 15 -- could not catch them: get on with the game for a while
+	end
+	local root, humanoid = body()
+	if root then
+		humanoid:UnequipTools()
+	end
+end
+
+------------------------------------------------------------------ steal
+
+local fails = {} -- plot name -> { times, not before }
+
+local function locked(plot, now)
+	return plot:GetAttribute("LockHeld") or (plot:GetAttribute("LockedUntil") or 0) > now
+end
+
+local function doorOpen(door, now)
+	local laser = door:FindFirstChild("LaserBlock", true)
+	return not laser or not laser.CanCollide or (door:GetAttribute("HackedUntil") or 0) > now
+end
+
+local function holdable()
+	for _, place in { me:FindFirstChild("Backpack"), me.Character } do
+		for _, tool in place:GetChildren() do
+			if string.find(tool:GetAttribute("GearName") or "", "^Hacking") then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function bestSteal(lowest)
+	local now = workspace:GetServerTimeNow()
+	local best, bestScore
+	for _, plot in plots:GetChildren() do
+		local owner = plot:GetAttribute("OwnerUserId")
+		local failed = fails[plot.Name]
+		local player = owner and Players:GetPlayerByUserId(owner)
+		-- brand new players are protected by the game
+		local new = player and (player:GetAttribute("Rebirths") or 0) == 0 and (plot:GetAttribute("Income") or 0) <= 100
+		if owner and owner ~= me.UserId and not new and not locked(plot, now) and not (player and isFriend(player))
+			and not (failed and failed.till > os.clock()) then
+			for _, stand in kids(plot, "Builds") do
+				local pet = stand.Name == "Pet Stand" and stand:GetAttribute("Pet")
+				if pet and not stand:GetAttribute("StolenBy") and not skipped(stand) and (stand:GetAttribute("PetPlacedAt") or 0) < now then
+					local value = worth(pet, stand:GetAttribute("PetMutation"))
+					local score = value / (1 + (failed and failed.times or 0))
+					if value > lowest * BETTER and (not best or score > bestScore) then
+						best, bestScore = { plot = plot, stand = stand, value = value, name = pet }, score
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- the closed laser doors a path goes through, each with the side it comes from
+local function doorsOn(path, plot)
+	local now, list = workspace:GetServerTimeNow(), {}
+	for _, door in kids(plot, "Builds") do
+		if string.find(door.Name, "Laser Door$") and door.PrimaryPart and not doorOpen(door, now) then
+			local frame, size = door.PrimaryPart.CFrame, door.PrimaryPart.Size
+			for i = 2, #path do
+				local a, b = frame:PointToObjectSpace(path[i - 1].Position), frame:PointToObjectSpace(path[i].Position)
+				if a.Z * b.Z <= 0 and math.abs((a.X + b.X) / 2) < size.X / 2 then
+					local side = a.Z ~= 0 and math.sign(a.Z) or -math.sign(b.Z)
+					table.insert(list, {
+						door = door,
+						order = i,
+						spot = frame * Vector3.new(0, -size.Y / 2 + 1, side * (size.Z / 2 + 3)),
+					})
+					break
+				end
+			end
+		end
+	end
+	table.sort(list, function(x, y)
+		return x.order < y.order
+	end)
+	return list
+end
+
+-- the door minigame: tap each time the moving line crosses the green middle, three times
+local function playHack(door)
+	local gui = playerGui:FindFirstChild("Hacking")
+	local meter = child(gui, "Main", "MainFrame", "Meter")
+	local line = child(meter, "Pointer", "Line")
+	local bar = child(meter, "Bar")
+	if not (line and bar) then
+		return false
+	end
+	local screen = workspace.CurrentCamera.ViewportSize
+	local free = screen * Vector2.new(0.68, 0.3)
+	local p, ps = panel.AbsolutePosition + offset, panel.AbsoluteSize
+	if free.X > p.X - 10 and free.X < p.X + ps.X + 10 and free.Y > p.Y - 10 and free.Y < p.Y + ps.Y + 10 then
+		free = screen * Vector2.new(0.68, 0.6)
+	end
+	local last, lastAt, tapped = nil, 0, os.clock() + 0.3
+	local till = os.clock() + 18
+	while running and enabled and gui.Enabled and os.clock() < till and not alarm do
+		if doorOpen(door, workspace:GetServerTimeNow()) then
+			break
+		end
+		local now = os.clock()
+		local at = (line.AbsolutePosition.Y + line.AbsoluteSize.Y / 2 - bar.AbsolutePosition.Y) / math.max(bar.AbsoluteSize.Y, 1)
+		if last and now > lastAt then
+			local speed = (at - last) / (now - lastAt)
+			local frame = now - lastAt
+			local off = at + speed * frame * 0.5 - 0.5
+			if math.abs(speed) < 4 and math.abs(off) < 0.012 + math.abs(speed) * frame * 0.55 and now - tapped > 0.3 then
+				tapped = now
+				task.spawn(function()
+					tapAt(free.X, free.Y)
+				end)
+			end
+		end
+		last, lastAt = at, now
+		RunService.Heartbeat:Wait()
+	end
+	waitFor(2, function()
+		return doorOpen(door, workspace:GetServerTimeNow())
+	end)
+	waitFor(2, function()
+		return not gui.Enabled or not (me.Character and me.Character:GetAttribute("SpeedHack"))
+	end)
+	return doorOpen(door, workspace:GetServerTimeNow())
+end
+
+local function hack(entry)
+	local door = entry.door
+	say("hacking the door")
+	if not goTo(function()
+		return door.Parent and entry.spot
+	end, 1.5, 40) then
+		return false
+	end
+	for try = 1, 2 do
+		if not holdGear("^Hacking") then
+			return false
+		end
+		local prompt
+		waitFor(1.5, function()
+			prompt = promptNear("HackPrompt", door.PrimaryPart.Position, 16)
+			return prompt ~= nil
+		end)
+		if not prompt or alarm then
+			return false
+		end
+		hold(prompt, 1)
+		local gui = playerGui:FindFirstChild("Hacking")
+		if waitFor(2, function()
+			return gui and gui.Enabled
+		end) and playHack(door) then
+			return true
+		end
+	end
+	return false
+end
+
+local function carryHome()
+	say("carrying it home")
+	local stands = myStands()
+	if stands[1] then
+		goTo(function()
+			return stands[1].pad.Parent and stands[1].pad.Position
+		end, 1, 60, function()
+			return me:GetAttribute("StealName") ~= nil
+		end)
+	end
+	waitFor(1, function()
+		return me:GetAttribute("StealName") == nil
+	end)
+end
+
+local function steal(target)
+	local plot, stand = target.plot, target.stand
+	local pad = stand:FindFirstChild("MoneyPad", true)
+	say("going to steal " .. target.name)
+	local function good()
+		return stand.Parent ~= nil and stand:GetAttribute("Pet") == target.name and not stand:GetAttribute("StolenBy")
+			and not locked(plot, workspace:GetServerTimeNow())
+	end
+	local won = false
+	local gate = plot:FindFirstChild("Spawn")
+	local path = pad and gate and findPath(gate.Position + Vector3.new(0, 2.5, 0), pad.Position)
+	local doors = path and doorsOn(path, plot)
+	if doors and #doors <= 2 then
+		local through = true
+		for _, entry in doors do
+			through = through and good() and hack(entry)
+		end
+		local root, humanoid = body()
+		if root and through and good() then
+			humanoid:UnequipTools()
+			say("grabbing " .. target.name)
+			if goTo(function()
+				return pad.Parent and pad.Position
+			end, 1.5, 20, good) then
+				for try = 1, 2 do
+					local prompt
+					waitFor(1, function()
+						prompt = promptNear("StealPrompt", stand:GetPivot().Position, 5)
+						return prompt ~= nil
+					end)
+					if not prompt or alarm then
+						break
+					end
+					hold(prompt, try)
+					if waitFor(1, function()
+						return me:GetAttribute("StealName") ~= nil
+					end) then
+						carryHome()
+						won = me:GetAttribute("StealEnd") == "home"
+						break
+					end
+				end
+			end
+		end
+	else
+		avoid[stand] = os.clock() + 300 -- no way in
+		return
+	end
+	local root, humanoid = body()
+	if root then
+		humanoid:UnequipTools()
+	end
+	if won then
+		fails[plot.Name] = nil
+	elseif not alarm then
+		local times = (fails[plot.Name] and fails[plot.Name].times or 0) + 1
+		fails[plot.Name] = { times = times, till = os.clock() + math.min(60 * times, 300) }
+	end
+end
+
+------------------------------------------------------------------ shops, land, upgrades and rebirth
+
+local nextTry = {} -- job name -> do not try before
+
+local function due(job, wait)
+	if (nextTry[job] or 0) > os.clock() then
+		return false
+	end
+	nextTry[job] = os.clock() + wait
+	return true
+end
+
+-- walks up to one of your own shops and opens its menu
+local function openShop(promptName, guiName)
+	local plot = myPlot()
+	local gate = plot and plot:FindFirstChild("Spawn")
+	local prompt = plot and plot:FindFirstChild(promptName, true)
+	local gui = playerGui:FindFirstChild(guiName)
+	if not (prompt and gate and gui) then
+		return nil
+	end
+	local stall = prompt.Parent.Position
+	local front = stall + flat(gate.Position - stall).Unit * 6
+	if not goTo(function()
+		return front
+	end, 2.5, 40) then
+		return nil
+	end
+	hold(prompt, 1)
+	return waitFor(1.5, function()
+		return gui.Enabled
+	end) and gui or nil
+end
+
+local function closeMenu(gui)
+	local close = gui:FindFirstChild("Close", true)
+	for _ = 1, 2 do
+		if gui.Enabled and close then
+			press(close)
+			waitFor(0.8, function()
+				return not gui.Enabled
+			end)
+		end
+	end
+end
+
+-- scrolls a list so an item sits in its middle
+local function scrollTo(list, item)
+	local away = item.AbsolutePosition.Y + item.AbsoluteSize.Y / 2 - list.AbsolutePosition.Y - list.AbsoluteSize.Y / 2
+	list.CanvasPosition = Vector2.new(0, math.max(0, list.CanvasPosition.Y + away))
+	task.wait(0.2)
+	local middle = item.AbsolutePosition.Y + item.AbsoluteSize.Y / 2
+	return middle > list.AbsolutePosition.Y and middle < list.AbsolutePosition.Y + list.AbsoluteSize.Y
+end
+
+-- bag pets that no stand wants
+local function junk(stands, tools)
+	local worst = math.huge
+	for _, stand in stands do
+		worst = math.min(worst, stand.worth)
+	end
+	local list, count = {}, 0
+	for _, t in tools do
+		if t.worth <= worst then
+			table.insert(list, t)
+			count += t.count
+		end
+	end
+	return list, count
+end
+
+local function sellJunk(list)
+	say("selling weak pets")
+	local gui = openShop("SellShopPrompt", "Sell Shop")
+	if not gui then
+		return
+	end
+	task.wait(0.4)
+	local rows = child(gui, "Main", "MainFrame", "List")
+	for _, t in list do
+		local name = string.gsub(t.tool.Name, " x%d+$", "")
+		local quiet = 0
+		for _ = 1, 40 do
+			local row = rows and rows:FindFirstChild(name)
+			local sell = child(row, "Main", "Sell")
+			if not (sell and gui.Enabled and running and enabled and not alarm) or quiet > 2 then
+				break
+			end
+			local before = moneyValue.Value
+			if scrollTo(rows, sell) and press(sell) and waitFor(0.6, function()
+				return moneyValue.Value > before
+			end) then
+				quiet = 0
+			else
+				quiet += 1
+			end
+		end
+	end
+	closeMenu(gui)
+end
+
+local function buyBat(name)
+	say("buying the " .. name)
+	local gui = openShop("GearShopPrompt", "Gear Shop")
+	if not gui then
+		return
+	end
+	task.wait(0.4)
+	local list = child(gui, "Main", "MainFrame", "List")
+	local item = child(list, name, "Main", "Options", "Buttons", "Buy")
+	local label = child(item, "Label")
+	local price = label and cash(label.Text)
+	-- the Robux button sits beside this one, so only press with a measured tap and enough cash
+	if price and item.Visible and price <= moneyValue.Value and scrollTo(list, item) and calibrate() then
+		press(item)
+		task.wait(0.6)
+	end
+	closeMenu(gui)
+end
+
+local function tilePrice(plot)
+	local raw = 10000 * 2 ^ (plot:GetAttribute("TilesUnlocked") or 0)
+	local unit = 10 ^ (math.floor(math.log10(raw)) - 1)
+	return math.round(raw / unit) * unit
+end
+
+local function buyLand(plot)
+	local origin = plot:GetAttribute("GridOrigin")
+	local best, bestFar
+	for _, tile in kids(plot, "LockedTiles") do
+		local far = not skipped(tile) and flat(tile:GetPivot().Position - origin.Position).Magnitude
+		if far and (not best or far < bestFar) then
+			best, bestFar = tile, far
+		end
+	end
+	if not best then
+		return
+	end
+	say("buying land " .. short(tilePrice(plot)))
+	local before = plot:GetAttribute("TilesUnlocked")
+	avoid[best] = os.clock() + 120
+	if goTo(function()
+		return best:GetPivot().Position
+	end, 3, 40) then
+		local prompt
+		waitFor(1, function()
+			prompt = promptNear("UnlockPrompt", best:GetPivot().Position, 12)
+			return prompt ~= nil
+		end)
+		if prompt and tilePrice(plot) <= moneyValue.Value then
+			hold(prompt, 1)
+			waitFor(1.5, function()
+				return plot:GetAttribute("TilesUnlocked") ~= before
+			end)
+		end
+	end
+end
+
+local function buyUpgrades(plot)
+	local owned = data:FindFirstChild("Upgrades")
+	local prompt = plot:FindFirstChild("UpgradesPrompt", true)
+	local gui = playerGui:FindFirstChild("NodeTreeGui")
+	if not (owned and prompt and gui) then
+		return
+	end
+	say("buying upgrades")
+	if not goTo(function()
+		return prompt.Parent.Position
+	end, 6, 40) then
+		return
+	end
+	hold(prompt, 1)
+	if not waitFor(1.5, function()
+		return gui.Enabled
+	end) then
+		return
+	end
+	task.wait(0.8)
+	local tried = {}
+	local screen = workspace.CurrentCamera.ViewportSize
+	for _ = 1, 12 do
+		local best, bestPrice
+		for _, node in kids(gui, "MainFrame") do
+			local label = node:IsA("GuiObject") and node.Visible and node:FindFirstChild("UpgradePrice", true)
+			local price = label and cash(label.Text)
+			local middle = price and node.AbsolutePosition + node.AbsoluteSize / 2 + offset
+			if price and not tried[node] and not owned:FindFirstChild(node.Name) and price <= moneyValue.Value * 0.3
+				and middle.X > 20 and middle.X < screen.X - 20 and middle.Y > 20 and middle.Y < screen.Y - 20
+				and (not best or price < bestPrice) then
+				best, bestPrice = node, price
+			end
+		end
+		if not best or alarm or not (running and enabled) then
+			break
+		end
+		tried[best] = true
+		press(best)
+		waitFor(1, function()
+			return owned:FindFirstChild(best.Name) ~= nil
+		end)
+		task.wait(0.3)
+	end
+	closeMenu(gui)
+end
+
+local function rebirthButton()
+	return child(playerGui, "Rebirth", "Main", "MainFrame", "Rebirth")
+end
+
+local function tryRebirth()
+	local gui = playerGui:FindFirstChild("Rebirth")
+	local tab = child(playerGui, "Main", "Tabs", "Rebirth")
+	local item = rebirthButton()
+	if not (gui and tab and item) then
+		return
+	end
+	say("rebirthing")
+	local before = me:GetAttribute("Rebirths")
+	if not gui.Enabled then
+		press(tab)
+	end
+	if waitFor(1.5, function()
+		return gui.Enabled and item.Visible
+	end) then
+		task.wait(0.5)
+		press(item)
+		waitFor(12, function()
+			return me:GetAttribute("Rebirths") ~= before
+		end)
+		task.wait(3)
+	end
+	if gui.Enabled then
+		press(tab)
+	end
+end
+
+-- works toward the next rebirth; true when it did something
+local function progress(plot, stands, income)
+	local have = me:GetAttribute("Rebirths") or 0
+	local goal = REBIRTH[have + 1]
+	local money = moneyValue.Value
+	if not goal then
+		return false
+	end
+	local ready = true
+	if goal.Tiles and (plot:GetAttribute("TilesUnlocked") or 0) < goal.Tiles then
+		ready = false
+		if tilePrice(plot) <= money and due("land", 15) then
+			buyLand(plot)
+			return true
+		end
+	end
+	if goal.Bat and not child(data, "Gear", goal.Bat) then
+		ready = false
+		if money >= 10000 and due("bat", 90) then
+			buyBat(goal.Bat)
+			return true
+		end
+	end
+	local owned = data:FindFirstChild("Upgrades")
+	if goal.Upgrades and owned and #owned:GetChildren() < goal.Upgrades then
+		ready = false
+		if money > 20000 and due("upgrades", 120) then
+			buyUpgrades(plot)
+			return true
+		end
+	end
+	if goal.Defenses and (plot:GetAttribute("BuiltDefenses") or 0) < goal.Defenses then
+		ready = false -- placing defenses is up to you
+	end
+	local now = have > 0 and REBIRTH[have][2] or 1
+	local gain = income * (goal[2] / now - 1)
+	if ready and money >= goal[1] and (money <= goal[1] * 3 or money / math.max(gain, 1) < 900) and due("rebirth", 60) then
+		tryRebirth()
+		return true
+	end
+	return false
 end
 
 local function think()
@@ -496,6 +1300,16 @@ local function think()
 	if #stands == 0 then
 		say("looking for your base")
 		task.wait(0.5)
+		return
+	end
+
+	if me:GetAttribute("StealName") then
+		carryHome()
+		return
+	end
+	if alarm then
+		chase(alarm)
+		alarm = nil
 		return
 	end
 
@@ -522,30 +1336,47 @@ local function think()
 	local money = moneyValue.Value
 	local home = stands[1].pad.Position
 	local atHome = flat(root.Position - ISLAND).Magnitude > ISLAND_SIZE + 20 and flat(root.Position - home).Magnitude < 90
-	if waiting > 2 * money + 50 or (atHome and waiting > math.max(5, money * 0.05)) then
-		collect(math.max(1, waiting * 0.03))
+	local rested = os.clock() - lastRound
+	if rested > 8 and (waiting > 2 * money + 50 or (atHome and rested > ROUND and waiting > 5)) then
+		collect(math.max(1, waiting * 0.02))
 		return
 	end
 	if atHome then
 		lockBase()
+		if alarm then
+			return
+		end
 	end
 
-	-- 3: the best pet on the island
+	-- 3: sell weak pets, rebirth and what it needs
+	local plot = myPlot()
+	local weak, weakCount = junk(stands, tools)
+	if on.Sell and atHome and weakCount >= 4 and due("sell", 90) then
+		sellJunk(weak)
+		return
+	end
+	if on.Rebirth and plot and progress(plot, stands, income) then
+		return
+	end
+
+	-- 4: the best pet on the island, or a better one in somebody's base
 	local list, walking = slots(stands, tools)
 	local target = bestBuy(root, humanoid, list[1] or 0)
+	local prize = on.Steal and holdable() and bestSteal(list[1] or 0)
+	if prize and not (target and worth(target:GetAttribute("Pet"), target:GetAttribute("Mutation")) >= prize.value) then
+		steal(prize)
+		return
+	end
 	if target then
 		buy(target)
 		return
 	end
 
-	-- 4: nothing to buy: meet the pets coming home, fetch cash, or wait on the island
-	if walking > 0 or waiting > math.max(20, money * 0.3) then
+	-- 5: nothing to buy: meet the pets coming home, fetch cash, or wait on the island
+	if walking > 0 or (rested > ROUND and waiting > math.max(20, money * 0.02)) then
 		if atHome then
 			say(string.format("waiting for %d pet%s  %s/s", walking, walking == 1 and "" or "s", short(income)))
 			task.wait(0.3)
-			if walking == 0 then
-				collect(1)
-			end
 		else
 			say("going home")
 			goTo(function()
@@ -590,6 +1421,25 @@ local function stop()
 end
 env.__pet_bot = stop
 button("X", 256, 30, stop)
+for i, name in { "Defend", "Steal", "Rebirth", "Sell" } do
+	local b
+	b = button(name, (i - 1) * 72, 70, function()
+		on[name] = not on[name]
+		b.TextColor3 = on[name] and GREEN or GRAY
+	end, 33, 25)
+	b.TextColor3 = on[name] and GREEN or GRAY
+end
+
+-- watches for thieves while the bot is busy with something else
+task.spawn(function()
+	while running do
+		if enabled and not defending then
+			local ok, thief = pcall(findThief)
+			alarm = ok and thief and os.clock() > restUntil and thief or nil
+		end
+		task.wait(0.25)
+	end
+end)
 
 -- after the game's own movement controls, so the bot's steps win while it has somewhere to go
 RunService:BindToRenderStep(WALK, Enum.RenderPriority.Last.Value, function()
@@ -627,7 +1477,7 @@ while running do
 	if enabled then
 		local ok, problem = pcall(think)
 		if not ok and running then
-			wish, follow = nil, nil
+			wish, follow, defending = nil, nil, false
 			if not complained then
 				complained = true
 				warn("[pet bot] " .. tostring(problem))
