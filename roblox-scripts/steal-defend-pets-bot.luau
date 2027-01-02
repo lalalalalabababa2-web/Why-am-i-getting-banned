@@ -1,4 +1,4 @@
--- Steal & Defend Pets bot v2.7 (Roblox place 96713292621821, Luau, any executor, touch screen)
+-- Steal & Defend Pets bot v2.8 (Roblox place 96713292621821, Luau, any executor, touch screen)
 -- Plays by itself: buys the best wild pet you can afford, puts it on a stand, collects cash and locks the base.
 -- Defend: chases whoever takes your pet and hits them with your bat. Steal: hacks a base's laser door and brings
 -- its best pet home, walking around traps and
@@ -7,7 +7,7 @@
 -- Build: places Pet Stands from your bag, rolls for defenses and traps, buys the affordable ones and places them.
 -- Steal from: tap to choose one player, or Auto. It buys the Speed Coil and runs with it: the speed the game allows.
 -- It walks, holds the game's own prompts and taps the screen: no remotes, no hooks. It never outbids players and
--- never presses a Robux button. Drag the panel anywhere.
+-- never presses a Robux button. Drag the panel anywhere; - shrinks it to one button.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -71,7 +71,8 @@ gui.Parent = gethui and gethui() or game:GetService("CoreGui")
 
 local GREEN, GRAY = Color3.fromRGB(110, 230, 130), Color3.fromRGB(150, 150, 150)
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(286, 86)
+local WIDE, TALL = 286, 86
+panel.Size = UDim2.fromOffset(WIDE, TALL)
 panel.Position = env.__pet_bot_spot or UDim2.new(0.5, -143, 0, 60)
 panel.BackgroundTransparency = 1
 panel.Parent = gui
@@ -110,6 +111,7 @@ local function button(text, x, width, onTap, y, height)
 	b.Size, b.Position = UDim2.fromOffset(width, height or 30), UDim2.fromOffset(x, y or 0)
 	b.BackgroundColor3, b.BackgroundTransparency = Color3.fromRGB(25, 25, 30), 0.25
 	b.TextColor3, b.TextSize, b.Font, b.Text = GREEN, 13, Enum.Font.GothamBold, text
+	b.TextTruncate = Enum.TextTruncate.AtEnd
 	Instance.new("UICorner").Parent = b
 	b.Parent = panel
 	table.insert(connections, b.InputBegan:Connect(grab))
@@ -121,7 +123,7 @@ local function button(text, x, width, onTap, y, height)
 	return b
 end
 
-local main
+local main, fold
 local function say(text)
 	local line = "Bot: " .. text
 	if main.Text ~= line then
@@ -2275,10 +2277,11 @@ end
 
 ------------------------------------------------------------------ start and stop
 
-main = button("Bot: starting...", 0, 250, function()
+main = button("Bot: starting...", 0, 220, function()
 	enabled = not enabled
 	wish, follow = nil, nil
 	main.TextColor3 = enabled and GREEN or GRAY
+	fold.TextColor3 = main.TextColor3
 	say(enabled and "on" or "off")
 end)
 
@@ -2354,6 +2357,40 @@ picker = button("", 0, 286, function()
 	showPick()
 end, 61, 25)
 showPick()
+
+-- the - button folds the menu into one small button, right where it was tapped; + opens it again
+local SHRINK_X, SMALL = 224, 54
+local small = false
+local function setSmall(now)
+	if now == small then
+		return
+	end
+	small = now
+	local screen, at = gui.AbsoluteSize, panel.Position
+	local width, height = small and SMALL or WIDE, small and 30 or TALL
+	local x = at.X.Scale * screen.X + at.X.Offset + (small and SHRINK_X or -SHRINK_X)
+	local y = at.Y.Scale * screen.Y + at.Y.Offset
+	panel.Size = UDim2.fromOffset(width, height)
+	panel.Position = UDim2.fromOffset(math.clamp(x, 0, math.max(0, screen.X - width)), math.clamp(y, 0, math.max(0, screen.Y - height)))
+	for _, item in panel:GetChildren() do
+		if item:IsA("TextButton") then
+			item.Visible = not small or item == fold
+		end
+	end
+	fold.Text = small and "+ Bot" or "-"
+	fold.Size = UDim2.fromOffset(small and SMALL or 28, 30)
+	fold.Position = UDim2.fromOffset(small and 0 or SHRINK_X, 0)
+	env.__pet_bot_spot, env.__pet_bot_small = panel.Position, small
+end
+fold = button("-", SHRINK_X, 28, function()
+	setSmall(not small)
+end)
+if env.__pet_bot_small then
+	-- the saved place is the small button's, so do not move it again
+	local spot = panel.Position
+	setSmall(true)
+	panel.Position, env.__pet_bot_spot = spot, spot
+end
 
 -- watches for thieves while the bot is busy with something else
 task.spawn(function()
