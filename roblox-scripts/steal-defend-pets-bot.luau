@@ -1,4 +1,4 @@
--- Steal & Defend Pets bot v2.1 (Roblox place 96713292621821, Luau, any executor, touch screen)
+-- Steal & Defend Pets bot v2.2 (Roblox place 96713292621821, Luau, any executor, touch screen)
 -- Plays by itself: buys the best wild pet you can afford, puts it on a stand, collects cash and locks the base.
 -- Defend: chases whoever takes your pet and hits them with your bat. Steal: hacks a base's laser door and brings
 -- its best pet home. Rebirth: rebirths when it pays off, and buys the land, bat and upgrades it asks for.
@@ -414,7 +414,7 @@ local function calibrate()
 			pressed = true
 		elseif kind == Enum.UserInputType.Touch or kind == Enum.UserInputType.MouseButton1 then
 			local at = Vector2.new(item.Position.X, item.Position.Y)
-			if math.abs(at.X - aim.X) < 5 and math.abs(at.Y - aim.Y) < 90 then
+			if math.abs(at.X - aim.X) < 70 and math.abs(at.Y - aim.Y) < 90 then -- camera notch and top bar
 				landed = at
 			end
 		end
@@ -423,7 +423,7 @@ local function calibrate()
 		way = name
 		tapAt(aim.X, aim.Y)
 		task.wait(0.2)
-		note(name .. (landed and " works" or " does not arrive"))
+		note(name .. (landed and string.format(" works, shifted %d, %d", aim.X - landed.X, aim.Y - landed.Y) or " does not arrive"))
 		if landed then
 			offset = aim - landed
 			break
