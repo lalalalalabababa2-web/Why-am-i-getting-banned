@@ -1,7 +1,7 @@
--- Blue Lock Rivals auto goalkeeper v1 (Roblox place 18668065416, Luau, executor with VirtualInputManager, touch screen)
+-- Blue Lock Rivals auto goalkeeper v2 (Roblox place 18668065416, Luau, executor with VirtualInputManager, touch screen)
 -- While you are the GK it keeps you between the ball and your goal, works out where a shot will go,
 -- then runs, jumps or dives to it. When you hold the ball, you are in control.
--- It walks your character and taps the game's own Dive button: no remotes, no hooks.
+-- Drag the panel anywhere. It walks your character and taps the game's own Dive button: no remotes, no hooks.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -15,10 +15,12 @@ if env.__auto_keeper then
 end
 
 local GOAL_HALF, GOAL_TOP = 23.5, 26 -- studs: a little wider than the posts, and the crossbar height
-local BODY = 3.2 -- studs: how close counts as touching the ball
-local REACH_UP = 5.5 -- studs above your middle you reach standing
+local BODY, TALL = 3, 3.6 -- studs: how near the ball must pass to touch you, sideways and up/down
+local JUMP = 45 -- studs a second upwards at the start of a jump
 local DIVE_REST, DIVE_COST = 3.05, 10 -- the game's cooldown and stamina price
-local DELAY = 0.06 -- seconds from deciding to the dive starting
+local delay = 0.09 -- seconds from deciding to the dive starting; measured again on every dive
+local SHADE, SHADE_FROM = 0.5, 110 -- how much to trust where the shooter is facing, and from how near
+local COMMIT = 0.3
 local STEP = 1 / 60
 local FINGER = 9
 
@@ -76,6 +78,8 @@ local function calibrate()
 	return false
 end
 
+local slowTap = false -- hold the finger a moment, if an instant tap turns out not to work
+
 local function tapDive()
 	if not diveButton.Visible then
 		return false
@@ -83,7 +87,9 @@ local function tapDive()
 	local at = diveButton.AbsolutePosition + diveButton.AbsoluteSize / 2
 	task.spawn(function()
 		pcall(touch, 0, at)
-		task.wait(0.02)
+		if slowTap then
+			task.wait(0.02)
+		end
 		pcall(touch, 2, at) -- the game dives when the finger lifts
 	end)
 	return true
@@ -142,6 +148,7 @@ local function follow(ball, now)
 	end
 	-- special shots can freeze the ball in the air while it already carries its speed
 	track.moving = (at - track.at).Magnitude / dt > speed * 0.35
+	track.still = (at - track.at).Magnitude / dt < 3 -- it may still report a speed while it lies frozen
 	track.at, track.t, track.speed = at, now, speed
 end
 
@@ -186,12 +193,21 @@ local function holder()
 	return nil
 end
 
-local function diveLength(t) -- studs a dive has covered after t seconds
-	return t <= 0 and 0 or 75 * math.min(t, 0.16) + 35 * math.clamp(t - 0.16, 0, 0.25)
+-- how far and how high a dive has carried you after t seconds
+local function diving(t)
+	if t <= 0 then
+		return 0, 0
+	elseif t < 0.15 then
+		return 75 * t, 40 * t - 150 * t * t
+	end
+	local after = t - 0.15
+	local glide = math.min(after, 0.2)
+	return 11 + 70 * glide - 72 * glide * glide + 23 * (after - glide), 2.6 - 5 * after - 71 * after * after
 end
 
 local wish = nil -- the direction to walk this frame
-local diveAt, divingUntil, diveWay, jumpAt = -10, 0, nil, -10
+local diveAt, divingUntil, diveWay = -10, 0, nil
+local shotAt, saves, held = -10, 0, false -- for the save counter
 
 local function walk(root, spot, near)
 	local way = flat(spot - root.Position)
@@ -206,8 +222,27 @@ local function canDive(now)
 	return now - diveAt > DIVE_REST and (not stamina or stamina.Value > DIVE_COST)
 end
 
+local checking = false
+
+-- see how long the last dive took to start, or whether the tap did nothing
+local function checkDive(root, now)
+	if not checking then
+		return
+	end
+	local after = now - diveAt
+	if flat(root.AssemblyLinearVelocity).Magnitude > 45 then
+		checking = false
+		delay = math.clamp(delay * 0.5 + after * 0.5, 0.02, 0.18)
+	elseif after > 0.25 then
+		checking = false
+		slowTap = not slowTap
+		diveAt = -10 -- it never happened, so it is not resting either
+	end
+end
+
 local function dive(now, way)
-	diveAt, divingUntil, diveWay = now, now + 0.25, way
+	diveAt, divingUntil, diveWay = now, now + 0.3, way
+	checking = true
 	wish = way -- the dive goes where you are walking, so steer first
 	if useKey then
 		Input:SendKeyEvent(true, Enum.KeyCode.Q, false, game)
@@ -229,48 +264,108 @@ local function save(root, humanoid, ball, goal, out, now)
 		return false
 	end
 
-	-- first place you can run to in time; otherwise the place that is closest to reachable with a dive
-	local me3, speed = root.Position, math.max(humanoid.WalkSpeed, 16)
-	local best, bestTime, bestLack
-	for i = 1, #path do
-		local p, t = path[i], i * STEP
-		local gap = flat(p - me3).Magnitude
-		local high = p.Y - me3.Y
-		if high < REACH_UP + 7 or i == #path then
-			local lack = gap - BODY - speed * math.max(0, t - 0.08)
-			if high <= REACH_UP and lack <= 0 then
-				walk(root, p, 1)
+	-- the server sees you late and shows you the ball late, so aim to be early by that much
+	local early = math.clamp(me:GetNetworkPing() * 2, 0, 0.2)
+	local at, speed = root.Position, math.max(humanoid.WalkSpeed, 16)
+	local floor = goal.Y + 3
+	local lifted = math.max(0, at.Y - floor)
+	local grounded = lifted < 0.6
+	local rising = grounded and 0 or root.AssemblyLinearVelocity.Y
+	shotAt = now
+
+	-- 1: a place you can run to (and jump at, when the ball is high)
+	local leap, leapTime
+	for i, p in path do
+		local t = i * STEP - early
+		if t > 0 and flat(p - at).Magnitude - BODY + 0.8 <= speed * (t - 0.05) then
+			local need = p.Y - floor - TALL + 0.4
+			if need <= 0 and (grounded or t > 0.3) then
+				walk(root, p, 0.7)
 				say("got it")
 				return true
-			end
-			local short = gap - BODY - diveLength(t - DELAY) + math.max(0, high - REACH_UP - 2) * 1.5
-			if not bestLack or short < bestLack then
-				best, bestTime, bestLack = p, t, short
-			end
-			if short <= -2 then
-				break -- an earlier touch is a safer touch
+			elseif need <= 6.5 and not leap then
+				local up = need <= 0 and 0 or (JUMP - math.sqrt(JUMP * JUMP - 2 * GRAVITY * need)) / GRAVITY
+				if t >= up or not grounded then
+					leap, leapTime = p, t - up
+				end
 			end
 		end
 	end
+	if leap then
+		walk(root, leap, 0.7)
+		if grounded and leapTime < 0.06 then
+			humanoid.Jump = true
+		end
+		say("jumping for it")
+		return true
+	end
 
-	local way = flat(best - me3)
-	local gap, high = way.Magnitude, best.Y - me3.Y
-	if gap > 1 then
-		wish = way.Unit
+	-- 2: dive. Try starting now or a little later, with or without a jump first, and keep the closest pass.
+	local function pass(way, wait, up)
+		local start = wait + delay
+		local nearest = math.huge
+		for i, p in path do
+			local t = i * STEP - early
+			if t > 0 then
+				local ran = speed * math.min(t, start)
+				local before = math.min(t, start)
+				local high = math.max(0, lifted + up * before - (up ~= 0 and GRAVITY / 2 * before * before or 0))
+				local far, rise = diving(t - start)
+				local body = at + way * (ran + far)
+				local sideways = math.sqrt((p.X - body.X) ^ 2 + (p.Z - body.Z) ^ 2)
+				local upwards = math.abs(p.Y - floor - math.max(0, high + rise))
+				local miss = math.max(0, sideways - BODY) + math.max(0, upwards - TALL) + 0.08 * (sideways + upwards)
+				if miss < nearest then
+					nearest = miss
+				end
+			end
+		end
+		return nearest
 	end
-	if high > REACH_UP and bestTime < 0.4 and now - jumpAt > 1 then
-		jumpAt = now
-		humanoid.Jump = true
+
+	local ready = canDive(now)
+	local best, bestWay, bestWait, bestUp = math.huge, nil, 0, 0
+	local nowBest, nowWay = math.huge, nil
+	for i = #path, 1, -math.max(1, #path // 10) do
+		local way = flat(path[i] - at)
+		if way.Magnitude > 0.5 then
+			way = way.Unit
+			for wait = 0, 0.24, 0.04 do
+				for try = 1, grounded and 2 or 1 do
+					local up = try == 2 and JUMP or rising
+					if try == 1 or wait > 0 then
+						local miss = pass(way, wait, up)
+						if wait == 0 and miss < nowBest then
+							nowBest, nowWay = miss, way
+						end
+						if miss < best - 0.02 then
+							best, bestWay, bestWait, bestUp = miss, way, wait, up
+						end
+					end
+				end
+			end
+		end
 	end
-	-- leave as late as possible while still getting there: running meanwhile makes the dive shorter
-	local need = 0
-	while need < 0.42 and diveLength(need) < gap - BODY do
-		need += 0.01
+	if not bestWay then
+		return false
 	end
-	if gap > BODY - 1 and bestTime <= need + DELAY + 0.04 and canDive(now) then
-		dive(now, gap > 0.1 and way.Unit or Vector3.new(out, 0, 0))
+	if not ready then
+		walk(root, last, 0.7)
+		if grounded and last.Y - floor > TALL and #path * STEP - early < 0.3 then
+			humanoid.Jump = true
+		end
+		say("shot! (dive resting)")
+		return true
+	end
+	wish = bestWay
+	-- go unless waiting is clearly better, or "in a moment" never comes
+	if nowBest < 6 and nowBest <= best + COMMIT and #path * STEP - early < 0.5 then
+		dive(now, nowWay)
 		say("DIVE")
 	else
+		if grounded and bestUp > 0 then
+			humanoid.Jump = true
+		end
 		say("shot coming")
 	end
 	return true
@@ -288,7 +383,12 @@ local function keep(now)
 		return
 	end
 	local mineNow = values:FindFirstChild("HasBall")
-	if mineNow and mineNow.Value then
+	local has = mineNow ~= nil and mineNow.Value
+	if has and not held and now - shotAt < 1.5 then
+		saves += 1
+	end
+	held = has
+	if has then
 		say("your ball")
 		return
 	end
@@ -302,23 +402,33 @@ local function keep(now)
 		say("waiting for a team")
 		return
 	end
-	if now < divingUntil then
+	checkDive(root, now)
+	if now < divingUntil and diveAt > 0 then
 		wish = diveWay
 		return
 	end
 
 	local ball = workspace:FindFirstChild("Football")
-	local from, loose
+	local from, loose, facing
 	if ball and ball:IsA("BasePart") then
 		follow(ball, now)
 		if save(root, humanoid, ball, goal, out, now) then
 			return
 		end
 		from, loose = ball.Position, ball.AssemblyLinearVelocity.Magnitude < 45 and ball.Position.Y < 14
+		-- the ball lies still at the shooter's feet for a moment before every kick
+		local char = ball:FindFirstChild("Char")
+		local shooter = char and char.Value
+		local body = shooter and shooter ~= character and shooter:FindFirstChild("HumanoidRootPart")
+		if body and track.still and flat(body.Position - from).Magnitude < 9 then
+			facing = body.CFrame.LookVector
+			loose = false
+		end
 	else
 		track.at = nil
 		local _, body = holder()
 		from = body and body.Position
+		facing = body and body.CFrame.LookVector
 	end
 	if not from then
 		walk(root, goal + Vector3.new(out * 6, 0, 0), 2)
@@ -350,9 +460,18 @@ local function keep(now)
 	local step = math.clamp(far * 0.22, 4, 14)
 	local spot = flat(goal) + (far > 1 and line.Unit or Vector3.new(out, 0, 0)) * math.min(step, far * 0.6)
 	local depth = math.max((spot.X - goal.X) * out, 2.5)
-	local side = math.clamp(spot.Z - goal.Z, -GOAL_HALF + 4, GOAL_HALF - 4)
+	local side = spot.Z - goal.Z
+	-- shots leave the way the shooter faces, so lean toward where that line meets the goal
+	if facing and far < SHADE_FROM and facing.X * out < -0.3 then
+		local hit = from.Z + facing.Z / facing.X * (goal.X - from.X) - goal.Z
+		if math.abs(hit) < GOAL_HALF + 6 then
+			local there = from.Z + facing.Z / facing.X * (goal.X + out * depth - from.X) - goal.Z
+			side += (there - side) * SHADE
+		end
+	end
+	side = math.clamp(side, -GOAL_HALF + 4, GOAL_HALF - 4)
 	walk(root, Vector3.new(goal.X + out * depth, 0, goal.Z + side), 1.5)
-	say(canDive(now) and "ready" or "ready (dive resting)")
+	say((canDive(now) and "ready" or "dive resting") .. " | saves " .. saves)
 end
 
 ------------------------------------------------------------------ on/off button
@@ -363,20 +482,58 @@ gui.ResetOnSpawn = false
 gui.Parent = gethui and gethui() or game:GetService("CoreGui")
 
 local GREEN, GRAY = Color3.fromRGB(110, 230, 130), Color3.fromRGB(150, 150, 150)
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(226, 30)
+panel.Position = env.__auto_keeper_spot or UDim2.new(0.5, -113, 0, 38)
+panel.BackgroundTransparency = 1
+panel.Parent = gui
+
+-- Drag from anywhere on the panel. A finger that moved was a drag, so it does not press the button.
+local finger, fingerFrom, panelFrom, dragged
+
+local function grab(input)
+	local kind = input.UserInputType
+	if not finger and (kind == Enum.UserInputType.Touch or kind == Enum.UserInputType.MouseButton1) then
+		finger, fingerFrom, panelFrom, dragged = input, input.Position, panel.Position, false
+	end
+end
+
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+	if finger and (input == finger or input.UserInputType == Enum.UserInputType.MouseMovement) then
+		local moved = input.Position - fingerFrom
+		if dragged or math.abs(moved.X) + math.abs(moved.Y) > 10 then
+			dragged = true
+			local screen, size = gui.AbsoluteSize, panel.AbsoluteSize
+			local x = math.clamp(panelFrom.X.Scale * screen.X + panelFrom.X.Offset + moved.X, 0, math.max(0, screen.X - size.X))
+			local y = math.clamp(panelFrom.Y.Scale * screen.Y + panelFrom.Y.Offset + moved.Y, 0, math.max(0, screen.Y - size.Y))
+			panel.Position = UDim2.fromOffset(x, y)
+			env.__auto_keeper_spot = panel.Position -- kept for the next run
+		end
+	end
+end))
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+	if input == finger or (finger and input.UserInputType == Enum.UserInputType.MouseButton1) then
+		finger = nil
+	end
+end))
+
 local function button(text, x, width, onTap)
 	local b = Instance.new("TextButton")
-	b.Size, b.Position = UDim2.fromOffset(width, 28), UDim2.new(0.5, x, 0, 38)
+	b.Size, b.Position = UDim2.fromOffset(width, 30), UDim2.fromOffset(x, 0)
 	b.BackgroundColor3, b.BackgroundTransparency = Color3.fromRGB(25, 25, 30), 0.25
 	b.TextColor3, b.TextSize, b.Font, b.Text = GREEN, 13, Enum.Font.GothamBold, text
 	Instance.new("UICorner").Parent = b
-	b.Parent = gui
+	b.Parent = panel
+	table.insert(connections, b.InputBegan:Connect(grab))
 	table.insert(connections, b.Activated:Connect(function()
-		onTap()
+		if not dragged then
+			onTap()
+		end
 	end))
 	return b
 end
 
-main = button("Keeper: starting...", -111, 188, function()
+main = button("Keeper: starting...", 0, 190, function()
 	enabled = not enabled
 	main.TextColor3 = enabled and GREEN or GRAY
 	say(enabled and "on" or "off")
@@ -395,7 +552,7 @@ local function stop()
 	env.__auto_keeper = nil
 end
 env.__auto_keeper = stop
-button("X", 81, 30, stop)
+button("X", 196, 30, stop)
 
 ------------------------------------------------------------------ loop
 
