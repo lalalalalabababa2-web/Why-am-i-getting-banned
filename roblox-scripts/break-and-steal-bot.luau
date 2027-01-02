@@ -1,4 +1,4 @@
--- Break and Steal bot v1.10 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.11 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.10"
+local VERSION = "v1.11"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1134,6 +1134,7 @@ local function ladderSide() -- the ladder stands against one wall, so a hole the
 end
 
 local lastGuard, turning = nil, 1
+local stubborn -- a wall that just would not break
 local function bestSide(from)
 	local guard = guardRoot()
 	if not guard then
@@ -1153,7 +1154,7 @@ local function bestSide(from)
 	local best, bestScore
 	local blocked = ladderSide()
 	for side, d in SIDES do
-		if side == blocked then
+		if side == blocked or side == stubborn then
 			continue
 		end
 		local score = -Vector3.new(math.cos(ahead), 0, math.sin(ahead)):Dot(d)
@@ -1288,6 +1289,7 @@ end
 
 local function breakIn()
 	local started, hits, side, calm, faced = os.clock(), 0, nil, false, nil
+	stubborn = nil
 	while running and enabled and on.Vault and not hunted() and not vaultGone() and os.clock() - started < 75 do
 		task.wait(0.03)
 		local root, humanoid, character = body()
@@ -1301,8 +1303,13 @@ local function breakIn()
 		if not side then
 			side, hits = bestSide(root.Position), 0
 		end
-		if hits >= 16 then
-			break -- ten are enough, so this wall is not really there right now
+		if hits >= 16 then -- ten are enough, so this one does not count right now: try another
+			if stubborn then
+				break
+			end
+			note("the " .. side .. " wall would not break, trying another")
+			stubborn, side = side, nil
+			continue
 		end
 		local spot, guard = beside(side, 4.5), guardRoot()
 		-- each swing he sees fills a quarter of the meter; it drains by itself when you stop
