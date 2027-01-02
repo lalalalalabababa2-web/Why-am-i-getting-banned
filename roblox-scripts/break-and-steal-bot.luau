@@ -1,4 +1,4 @@
--- Break and Steal bot v1.16 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.17 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.16"
+local VERSION = "v1.17"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -2036,6 +2036,31 @@ local function climbIn(model)
 	return inEvent(model)
 end
 
+local function doorTimes(model) -- seconds until the bomb goes off, seconds until the door shuts again
+	local now = workspace:GetServerTimeNow()
+	local boom, shut = model:GetAttribute("DoorBoomT"), model:GetAttribute("DoorOpenUntil")
+	return type(boom) == "number" and boom - now or -99, type(shut) == "number" and shut - now or -99
+end
+
+local function plantDoor(model)
+	local door = eventDoor(model)
+	local out = flat(model.FX.CFrame.ZVector).Unit
+	say("bomb on the door first")
+	goTo(function()
+		return door.Position - out * 6
+	end, 2.5, 8)
+	for _, prompt in workspace:GetDescendants() do
+		if prompt.Name == "PlantDoorBomb" and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+			hold(prompt)
+			return waitFor(1, function()
+				return doorTimes(model) > 0
+			end)
+		end
+	end
+	return false
+end
+
+-- He runs 29.6, you run about 25 with heavy loot, so he must not be close when you grab it.
 local function takeEventLoot(plot, model, info)
 	local till = os.clock() + 55
 	while running and enabled and os.clock() < till and not carrying() and not arrested() do
@@ -2068,6 +2093,21 @@ local function takeEventLoot(plot, model, info)
 		end
 		root = body()
 		if root and at() and item.prompt.Enabled and (root.Position - at()).Magnitude < 7.5 then
+			local boom, shut = doorTimes(model)
+			if shut < 4.5 and boom < 0 then
+				plantDoor(model)
+				continue
+			end
+			local guard = guardRoot()
+			local near = guard and flat(guard.Position - root.Position).Magnitude or 99
+			if boom > 1.2 or (near < 22 and shut > 5) then
+				say(boom > 1.2 and "ready to grab it" or "waiting until he walks off")
+				if near < 9 then
+					walk(root.Position + flat(root.Position - guard.Position).Unit * 8, 2, 0.5)
+				end
+				task.wait(0.05)
+				continue
+			end
 			task.spawn(hold, item.prompt, carrying)
 			local held = os.clock() + item.prompt.HoldDuration + 0.5
 			while os.clock() < held and not carrying() and at() and body() do -- keep walking along with it
