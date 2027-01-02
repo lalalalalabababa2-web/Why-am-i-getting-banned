@@ -1,4 +1,4 @@
--- Break and Steal bot v1.17 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.18 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.17"
+local VERSION = "v1.18"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1922,20 +1922,29 @@ local function wayUp(model)
 	rays.FilterDescendantsInstances = { model }
 	local base = model.FX.Position.Y
 	local best, bestWay, bestFar
+	local top = roof.Position.Y - 3
 	for _, way in { roof.CFrame.RightVector, -roof.CFrame.RightVector, roof.CFrame.LookVector, -roof.CFrame.LookVector } do
 		local out = flat(way).Unit
-		local size = math.abs(roof.CFrame.RightVector:Dot(way)) > 0.5 and roof.Size.X or roof.Size.Z
-		for _, extra in { 8, 13 } do
-			local spot = roof.Position + out * (size / 2 + extra)
+		local along = Vector3.new(-out.Z, 0, out.X)
+		local alongX = math.abs(roof.CFrame.RightVector:Dot(way)) > 0.5
+		local size, wide = alongX and roof.Size.X or roof.Size.Z, alongX and roof.Size.Z or roof.Size.X
+		for shift = -0.4, 0.4, 0.1 do
+			local spot = roof.Position + out * (size / 2 + 13) + along * (wide * shift)
 			local low = Vector3.new(spot.X, base + 3, spot.Z)
-			local open = not workspace:Raycast(low, Vector3.new(0, 150, 0), rays)
-			local wall = workspace:Raycast(low, -out * (extra + 2), rays)
-			if open and wall then
-				local far = flat(low - root.Position).Magnitude
+			local wall = workspace:Raycast(low, -out * 16, rays)
+			if wall and not workspace:Raycast(low, Vector3.new(0, 150, 0), rays) then
+				-- ledges and arches would catch the ladder halfway, so prefer wall that is flat all the way up
+				local uneven = 0
+				for height = low.Y + 4, top, 4 do
+					for _, edge in { -1.5, 1.5 } do
+						local hit = workspace:Raycast(Vector3.new(low.X, height, low.Z) + along * edge, -out * 20, rays)
+						uneven = math.max(uneven, hit and math.abs(hit.Distance - wall.Distance) or 20)
+					end
+				end
+				local far = flat(low - root.Position).Magnitude + (uneven > 1 and 500 + uneven * 10 or 0)
 				if not best or far < bestFar then
 					best, bestWay, bestFar = wall.Position + out * 5, -out, far
 				end
-				break
 			end
 		end
 	end
