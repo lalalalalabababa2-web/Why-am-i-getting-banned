@@ -1,6 +1,7 @@
--- THE BLEAK survivor helper v1 (Roblox place 127962920034579, Luau, any executor, touch screen)
+-- THE BLEAK survivor helper v2 (Roblox place 127962920034579, Luau, any executor, touch screen)
 -- Monster glow and distance through walls, a RUN warning, and markers for survivors, coins, tasers and gates.
--- Drag the panel anywhere. It only draws on your screen: no button presses, no remotes, no hooks.
+-- Drag the panel anywhere. The markers only draw on your screen; no remotes, no hooks.
+-- The speed button (off at first) really moves you faster, which the server can see.
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -14,6 +15,7 @@ end
 local RUN, CLOSE = 45, 90 -- studs: big warning, small warning
 local MOST = { coins = 12, tasers = 8, gates = 4 } -- only the nearest few, to keep the phone fast
 local TICK = 0.1
+local BOOSTS = { 1, 1.15, 1.3, 1.5 } -- steps of the speed button
 
 local RED, ORANGE = Color3.fromRGB(255, 60, 60), Color3.fromRGB(255, 170, 60)
 local GREEN, GRAY = Color3.fromRGB(110, 230, 130), Color3.fromRGB(150, 150, 150)
@@ -116,6 +118,47 @@ for i, name in { "monster", "survivors", "coins", "tasers", "gates" } do
 	b.TextColor3 = show[name] and COLORS[name] or GRAY
 	table.insert(rows, b)
 end
+
+------------------------------------------------------------------ speed
+
+-- The game works out running, slides and dives from the character's BaseSpeed, so that one number is raised.
+-- `normal` is what the game last asked for; it changes by itself, for example when you turn into the monster.
+local boost = env.__bleak_boost or 1
+local boostBody, normal, given
+
+local function applySpeed()
+	local body = me.Character
+	if body ~= boostBody then
+		boostBody, normal, given = body, nil, nil
+	end
+	local now = body and body:GetAttribute("BaseSpeed")
+	if type(now) ~= "number" then
+		return
+	end
+	if now ~= given then
+		normal = now
+	end
+	local want = normal * BOOSTS[boost]
+	if now ~= want then
+		body:SetAttribute("BaseSpeed", want)
+	end
+	given = BOOSTS[boost] ~= 1 and want or nil
+end
+
+local function speedText()
+	return boost == 1 and "speed off" or string.format("speed +%d%%", math.floor((BOOSTS[boost] - 1) * 100 + 0.5))
+end
+
+local speedButton = button(speedText(), 160, 64, 76, function(b)
+	boost = boost % #BOOSTS + 1
+	env.__bleak_boost = boost
+	b.Text = speedText()
+	b.TextColor3 = boost == 1 and GRAY or ORANGE
+	applySpeed()
+end)
+speedButton.TextColor3 = boost == 1 and GRAY or ORANGE
+speedButton.TextSize = 11
+table.insert(rows, speedButton)
 
 local banner = Instance.new("TextLabel")
 banner.Size, banner.Position = UDim2.new(1, 0, 0, 44), UDim2.new(0, 0, 0.2, 0)
@@ -339,6 +382,8 @@ end
 
 local function stop()
 	running = false
+	boost = 1
+	pcall(applySpeed) -- back to normal speed
 	for _, c in connections do
 		c:Disconnect()
 	end
@@ -351,7 +396,10 @@ button("X", 208, 0, 28, stop)
 
 local complained = false
 while running do
-	local ok, problem = pcall(update)
+	local ok, problem = pcall(function()
+		applySpeed()
+		update()
+	end)
 	if not ok and running then
 		if not complained then
 			complained = true
