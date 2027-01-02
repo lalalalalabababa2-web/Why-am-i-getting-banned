@@ -1,4 +1,4 @@
--- Break and Steal bot v1.26 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.27 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.26"
+local VERSION = "v1.27"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -51,12 +51,13 @@ local running, enabled = true, true
 local connections = {}
 local wish -- direction the bot walks in
 local alarm -- the player who has your loot, kept up to date by a watcher
+local atRisk, stake = 0, 0 -- income of what the thief is after, income of what you are out to get
 local chasing, busy = false, false -- busy: inside the vault, where nothing may interrupt
 local onLadder = false -- climbing on purpose
 local look -- where the camera has to look while climbing your own ladder
 
 local function hunted() -- drop the current job and go after a thief
-	return alarm ~= nil and on.Defend and not chasing and not busy and me:GetAttribute("CarryingStolenItem") ~= true
+	return alarm ~= nil and atRisk >= stake * 0.5 and on.Defend and not chasing and not busy and me:GetAttribute("CarryingStolenItem") ~= true
 end
 
 ------------------------------------------------------------------ panel
@@ -538,13 +539,16 @@ local function rate(thing)
 	return thing:GetAttribute("CashPerSecond") or 0
 end
 
+local bankLadder, upstairs, goUp, goDown -- further down
+
 local function stands(plot)
 	local list = {}
 	for _, stand in plot:GetChildren() do
 		local origin = string.match(stand.Name, "^Stand%d+$") and stand:FindFirstChild("ItemOrigin")
 		local prompt = origin and origin:FindFirstChild("PlaceStandItem")
-		if prompt and stand:FindFirstChild("CollectPad") and math.abs(origin.Position.Y - floorOf(plot).Position.Y) < 12 then
-			table.insert(list, { model = stand, prompt = prompt, pad = stand.CollectPad, at = origin.Position,
+		if prompt and stand:FindFirstChild("CollectPad") and (math.abs(origin.Position.Y - floorOf(plot).Position.Y) < 12
+			or (stand:GetAttribute("FloorLevel") == 2 and bankLadder(plot))) then
+			table.insert(list, { high = stand:GetAttribute("FloorLevel") == 2, model = stand, prompt = prompt, pad = stand.CollectPad, at = origin.Position,
 				full = stand:GetAttribute("Occupied") == true, rate = rate(stand), cash = stand:GetAttribute("PendingCash") or 0,
 				safe = stand:GetAttribute("Occupied") == true and rate(stand) == 0 })
 		end
@@ -577,6 +581,14 @@ end
 local resting = setmetatable({}, { __mode = "k" })
 
 local function visit(stand)
+	local plot = myPlot()
+	if plot and stand.high and not upstairs(plot) then
+		if not goUp(plot) then
+			return false
+		end
+	elseif plot and not stand.high and upstairs(plot) then
+		goDown(plot)
+	end
 	return goTo(function()
 		return besides(stand)
 	end, 1.5, 12)
@@ -588,19 +600,27 @@ local function nextPlace(plot)
 	if not tool then
 		return nil
 	end
-	local worst
+	-- The best ones stay on the ground floor, where the bot stands guard. What they push out moves upstairs.
+	local free, worst = {}, {}
 	for _, stand in stands(plot) do
 		if (resting[stand.model] or 0) < os.clock() and not stand.model:GetAttribute("RobberyId") then
+			local level = stand.high and 2 or 1
 			if not stand.full and stand.prompt.ActionText == "Place item" then
-				return tool, stand
-			end
-			if stand.full and not stand.safe and stand.prompt.ActionText == "Pick up" and (not worst or stand.rate < worst.rate) then
-				worst = stand
+				free[level] = free[level] or stand
+			elseif stand.full and not stand.safe and stand.prompt.ActionText == "Pick up" and (not worst[level] or stand.rate < worst[level].rate) then
+				worst[level] = stand
 			end
 		end
 	end
-	if worst and rate(tool) > worst.rate * BETTER then
-		return tool, worst
+	if free[1] then
+		return tool, free[1]
+	end
+	for level = 1, 2 do
+		if worst[level] and rate(tool) > worst[level].rate * BETTER then
+			return tool, worst[level]
+		elseif free[2] then
+			return tool, free[2]
+		end
 	end
 	return nil
 end
@@ -651,15 +671,31 @@ local function readySafe(plot)
 	return nil
 end
 
-local collectAt = 0
+local collectAt, collectHigh = 0, false
 local function collect(plot)
 	collectAt = os.clock() + ROUND
-	local list = stands(plot)
+	local list, above, income = {}, {}, 0
+	for _, stand in stands(plot) do
+		table.insert(stand.high and above or list, stand)
+		income += stand.rate
+	end
+	local waiting = 0
+	for _, stand in above do
+		waiting += stand.cash
+	end
+	if waiting > income * 20 and not alarm then -- the climb has to be worth it
+		collectHigh = true
+	end
+	if collectHigh then
+		collectHigh = false
+		table.move(above, 1, #above, #list + 1, list)
+	end
 	while running and enabled and on.Collect do
 		local root = body()
 		local best, bestFar
 		for i, stand in list do
 			local far = root and flat(stand.pad.Position - root.Position).Magnitude
+			far = far and far + (stand.high and 1000 or 0) -- upstairs last, in one go
 			if far and (stand.model:GetAttribute("PendingCash") or 0) > math.max(20, stand.rate * 3) and (not best or far < bestFar) then
 				best, bestFar = i, far
 			end
@@ -680,7 +716,7 @@ end
 local function pending(plot)
 	local total = 0
 	for _, stand in stands(plot) do
-		total += stand.cash
+		total += stand.high and stand.cash * 0.05 or stand.cash
 	end
 	return total
 end
@@ -769,7 +805,6 @@ local function buyBag(bag)
 	note(bag[1] .. " bag " .. (owned() and "bought" or "not bought"))
 end
 
-local bankLadder, upstairs, goUp, goDown -- further down
 
 local function upper(plot, part) -- is it on the second floor
 	return part.Position.Y > floorOf(plot).Position.Y + 8
@@ -908,6 +943,88 @@ local function placeTurret(plot, pad, kind)
 		end
 	end
 	note(kind .. (placed() and " placed on " or " not placed on ") .. id)
+end
+
+-- a turret of yours that is shot to pieces and not being repaired yet
+local function brokenTurret(plot)
+	local best
+	for _, model in plot:GetChildren() do
+		if model:GetAttribute("DefenseType") and model:GetAttribute("Broken") == true and not model:GetAttribute("RepairAt")
+			and (resting[model] or 0) < os.clock() then
+			for _, pad in plot:GetChildren() do
+				if pad:IsA("BasePart") and pad:GetAttribute("PadId") == model:GetAttribute("Pad") and not lower(plot, pad)
+					and (not upper(plot, pad) or bankLadder(plot)) and (not best or (upper(plot, best.pad) and not upper(plot, pad))) then
+					best = { model = model, pad = pad }
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- Next to a broken turret the game shows a sign with a Repair button, which starts a timer. After that the same spot
+-- says Skip, and that one is not for free, so this taps once and only when it really says Repair.
+local function repairTurret(plot, broken)
+	local model, pad = broken.model, broken.pad
+	resting[model] = os.clock() + 60
+	if not goHome(plot) then
+		return
+	end
+	say("repairing the " .. tostring(model:GetAttribute("DefenseType")))
+	if upper(plot, pad) and not upstairs(plot) then
+		if not goUp(plot) then
+			return
+		end
+	elseif not upper(plot, pad) and upstairs(plot) then
+		goDown(plot)
+	end
+	goTo(function()
+		return pad.Position
+	end, 6, 12)
+	local function button()
+		local sign = playerGui:FindFirstChild("DefenseTowerBillboard")
+		local item = sign and sign:FindFirstChild("SellButton", true)
+		local label = item and item:FindFirstChildOfClass("TextLabel")
+		local at = sign and sign.Adornee
+		if label and label.Text == "Repair" and at and (at == pad or at:IsDescendantOf(model)) then
+			return item, sign, at
+		end
+		return nil
+	end
+	waitFor(2, function()
+		return button() ~= nil
+	end)
+	task.wait(0.5) -- it grows into place
+	local item, sign, at = button()
+	local seen = "no sign"
+	if item and model:GetAttribute("Broken") == true and not model:GetAttribute("RepairAt") then
+		local camera, spot, visible = workspace.CurrentCamera, nil, false
+		for try = 1, 2 do
+			spot, visible = camera:WorldToScreenPoint(at.Position + camera.CFrame:VectorToWorldSpace(sign.StudsOffset))
+			local size = camera.ViewportSize
+			visible = visible and spot.X > 20 and spot.Y > 0 and spot.X < size.X - 20 and spot.Y < size.Y - 40
+			local root = body()
+			if visible or try == 2 or not root then
+				break
+			end
+			look = flat(pad.Position - root.Position).Unit -- turn the camera to it
+			task.wait(0.5)
+			look = nil
+			task.wait(0.1)
+		end
+		seen = string.format("sign at %d, %d, on screen: %s", spot.X, spot.Y, tostring(visible))
+		if visible then
+			press(item, Vector2.new(spot.X, spot.Y) - sign.AbsoluteSize / 2)
+			waitFor(2, function()
+				return model:GetAttribute("RepairAt") ~= nil or model:GetAttribute("Broken") ~= true
+			end)
+		end
+	end
+	local done = model:GetAttribute("RepairAt") ~= nil or model:GetAttribute("Broken") ~= true
+	note(string.format("%s on %s: %s (%s)", model:GetAttribute("DefenseType"), tostring(model:GetAttribute("Pad")), done and "repair started" or "not repaired", seen))
+	if done then
+		resting[model] = os.clock() + 10
+	end
 end
 
 -- the middle rail of a ladder, and the direction you stand in to get on it
@@ -1772,6 +1889,7 @@ local function heist(plot)
 		end
 		local at = interior.CFrame:PointToObjectSpace(root.Position)
 		note(string.format("try %d: missed the hole at %.0f in the %s wall, I am at %.0f, %.0f", try, shift, side, at.X, at.Z))
+		task.wait(0.5)
 	end
 	if not inVault() then
 		if not hunted() then
@@ -1981,7 +2099,7 @@ local function climbIn(model)
 		return false
 	end
 	local top = roof.Position.Y + roof.Size.Y / 2
-	for try = 1, 3 do
+	for try = 1, 5 do
 		say("putting the ladder up")
 		root, humanoid = body()
 		if not root then
@@ -2055,7 +2173,7 @@ local function climbIn(model)
 			break
 		end
 		note(string.format("ladder try %d: %s, got to height %.0f of %.0f", try, up and "it stood" or "it was not placed", root and root.Position.Y or 0, top))
-		if try == 3 or not root then
+		if try == 5 or not root then
 			return false
 		end
 		if root.Position.Y < foot.Y + 12 then
@@ -2335,7 +2453,7 @@ end
 
 ------------------------------------------------------------------ thieves
 
-local mine = {} -- item id -> name, every item that stood in your bank
+local mine = {} -- item id -> income, every item that stood in your bank
 local giveUp = {} -- player -> not before
 
 local function myLootOn(player)
@@ -2365,38 +2483,55 @@ local function friend(player)
 	return friends[player]
 end
 
+-- Somebody who carries your loot comes first, then somebody who is taking something, the dearest first. People who
+-- only wander around in your bank matter when they are near your best item, so nobody can lure you away from it.
 local function lookForThief()
 	local plot = myPlot()
 	if not plot then
 		return nil
 	end
-	local robbed = {}
+	local robbed, best, bestRate = {}, nil, 0
 	for _, stand in plot:GetChildren() do
-		local id = stand:GetAttribute("ItemId")
-		if type(id) == "string" and id ~= "" and stand:GetAttribute("Occupied") then
-			mine[id] = stand.Name
-			if stand:GetAttribute("RobberyId") and stand:FindFirstChild("CollectPad") then
-				table.insert(robbed, stand.CollectPad.Position)
+		local id, pad = stand:GetAttribute("ItemId"), stand:FindFirstChild("CollectPad")
+		if type(id) == "string" and id ~= "" and stand:GetAttribute("Occupied") and pad then
+			local earns = rate(stand)
+			mine[id] = math.max(mine[id] or 0, earns)
+			if earns >= bestRate then
+				best, bestRate = pad.Position, earns
+			end
+			if stand:GetAttribute("RobberyId") then
+				table.insert(robbed, { at = pad.Position, rate = earns })
 			end
 		end
 	end
+	local found, score, risk = nil, 0, 0
 	for _, player in Players:GetPlayers() do
 		local part = player ~= me and partOf(player)
-		if part and (giveUp[player] or 0) < os.clock() then
-			if myLootOn(player) then
-				return player
-			end
-			for _, spot in robbed do -- caught in the act
-				if (part.Position - spot).Magnitude < 12 then
-					return player
+		if part then
+			local worth, points = 0, 0
+			local loot = myLootOn(player)
+			if loot then
+				worth, points = loot, 3e15 + loot
+			else
+				for _, theft in robbed do -- caught in the act
+					if (part.Position - theft.at).Magnitude < 12 and 2e15 + theft.rate > points then
+						worth, points = theft.rate, 2e15 + theft.rate
+					end
+				end
+				-- your doors are locked, so whoever is inside broke in
+				if points == 0 and best and (giveUp[player] or 0) < os.clock() and inside(plot, part) and not friend(player) then
+					local far = (part.Position - best).Magnitude
+					if far < (player == alarm and 50 or 40) then
+						worth, points = bestRate * 0.3, 1e15 - far * 1e12 + (player == alarm and 1e13 or 0)
+					end
 				end
 			end
-			if inside(plot, part) and not friend(player) then -- your doors are locked, so they broke in
-				return player
+			if points > score then
+				found, score, risk = player, points, worth
 			end
 		end
 	end
-	return nil
+	return found, risk
 end
 
 local function toolNamed(name)
@@ -2415,7 +2550,7 @@ chase = function()
 	chasing = true
 	local thief, started, swungAt = alarm, os.clock(), 0
 	local swings, had = 0, myLootOn(thief)
-	while running and enabled and on.Defend and alarm == thief and os.clock() - started < 40 do
+	while running and enabled and on.Defend and alarm == thief and os.clock() - started < (had and 120 or 15) do
 		local root, part = body(), partOf(thief)
 		if not (root and part) then
 			break
@@ -2428,6 +2563,23 @@ chase = function()
 		task.wait(0.03)
 		had = had or myLootOn(thief)
 		local plot = myPlot()
+		if plot and inBasement(plot) and not lower(plot, part) then
+			leaveBasement(plot)
+			continue
+		end
+		if plot and lower(plot, part) and not inBasement(plot) and flat(part.Position - root.Position).Magnitude < 90 then
+			if not had then
+				break -- there is nothing of yours down there
+			end
+			say("following a thief into the basement")
+			goTo(function()
+				local now = partOf(thief)
+				return now and now.Position
+			end, 3, 3, function()
+				return alarm == thief and not inBasement(plot)
+			end)
+			continue
+		end
 		if plot and inside(plot, part) and inside(plot) and math.abs(part.Position.Y - root.Position.Y) > 12 then
 			say("following a thief to the other floor")
 			if part.Position.Y > root.Position.Y then
@@ -2463,7 +2615,7 @@ chase = function()
 	end
 	wish, chasing = nil, false
 	if alarm == thief then
-		giveUp[thief], alarm = os.clock() + 30, nil
+		giveUp[thief], alarm = os.clock() + 8, nil
 	end
 	note(string.format("chased a thief for %.0f s, %d swings, %s", os.clock() - started, swings,
 		not had and "scared off before they took it" or myLootOn(thief) and "got away" or "no longer has it"))
@@ -2475,7 +2627,7 @@ end
 local function guard(plot)
 	local best
 	for _, stand in stands(plot) do
-		if stand.full and (not best or stand.rate > best.rate) then
+		if stand.full and not stand.high and (not best or stand.rate > best.rate) then
 			best = stand
 		end
 	end
@@ -2492,8 +2644,25 @@ local function guard(plot)
 	say("guarding your base")
 end
 
+-- somebody hangs around your best item: leaving now is asking for it
+local function watched(plot)
+	local best
+	for _, stand in stands(plot) do
+		if stand.full and (not best or stand.rate > best.rate) then
+			best = stand
+		end
+	end
+	for _, player in Players:GetPlayers() do
+		local part = player ~= me and partOf(player)
+		if best and part and not friend(player) and (part.Position - best.at).Magnitude < 55 then
+			return true, best.rate
+		end
+	end
+	return false, best and best.rate or 0
+end
+
 local function think()
-	busy, chasing, onLadder = false, false, false
+	busy, chasing, onLadder, stake = false, false, false, 0
 	local plot = myPlot()
 	local root = body()
 	if not (plot and root) then
@@ -2548,7 +2717,8 @@ local function think()
 		return
 	end
 	local empty, spare = defenses(plot)
-	if upstairs(plot) and not (on.Defend and spare and empty[1]) then
+	local broken = on.Defend and brokenTurret(plot)
+	if upstairs(plot) and not (on.Defend and spare and empty[1]) and not (broken and upper(plot, broken.pad)) then
 		local pad = on.Bank and (rest.Bank or 0) < os.clock() + 5 and wantBank(plot)
 		if not pad or pad.Position.Y < floorOf(plot).Position.Y + 8 then
 			goDown(plot)
@@ -2560,6 +2730,10 @@ local function think()
 	end
 	if on.Place and nextPlace(plot) then
 		place(plot)
+		return
+	end
+	if broken and not alarm then
+		repairTurret(plot, broken)
 		return
 	end
 	local safe = on.Place and readySafe(plot)
@@ -2600,13 +2774,26 @@ local function think()
 			return
 		end
 	end
+	local danger, best = false, 0
+	if on.Defend then
+		danger, best = watched(plot)
+	end
 	if wantRaid(plot) then
-		raid(plot)
-		return
+		local _, info = event()
+		local prize = eventLoot(info, bagRoom(), bar(plot))[1]
+		if prize and (not danger or prize.rate > best * 0.5) then
+			stake = prize.rate
+			raid(plot)
+			return
+		end
 	end
 	if on.Vault and wantVault(plot) then
-		heist(plot)
-		return
+		local prize = offers(bagRoom(), bar(plot))[1]
+		if prize and (not danger or prize.rate > best * 0.5) then
+			stake = prize.rate
+			heist(plot)
+			return
+		end
 	end
 	if on.Defend then
 		guard(plot)
@@ -2722,8 +2909,8 @@ end)
 
 task.spawn(function()
 	while running do
-		local ok, found = pcall(lookForThief)
-		alarm = ok and found or nil
+		local ok, found, risk = pcall(lookForThief)
+		alarm, atRisk = ok and found or nil, ok and risk or 0
 		task.wait(0.25)
 	end
 end)
