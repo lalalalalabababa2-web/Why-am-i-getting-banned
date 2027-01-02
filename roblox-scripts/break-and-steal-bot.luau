@@ -1,4 +1,4 @@
--- Break and Steal bot v1.25 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.26 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.25"
+local VERSION = "v1.26"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -2147,7 +2147,7 @@ local function beatsGuard(from, door, out, rise, sight)
 		local spot = from + (to - from) * (i / 6)
 		local toward = flat(spot - guard.Position)
 		local ahead = flat(guard.CFrame.LookVector)
-		local unseen = sight and (toward.Magnitude > sight + 4 or (toward.Magnitude > 5 and ahead.Magnitude > 0.1 and ahead.Unit:Dot(toward.Unit) < 0.6))
+		local unseen = sight and (toward.Magnitude > sight + 8 or (toward.Magnitude > 12 and ahead.Magnitude > 0.1 and ahead.Unit:Dot(toward.Unit) < 0.2))
 		if not unseen and flat(guard.Position - spot).Magnitude / 29.6 + rise < flat(spot - from).Magnitude / 23 + 0.25 then
 			return false
 		end
@@ -2250,7 +2250,7 @@ local function takeEventLoot(plot, model, info)
 			local held = os.clock() + item.prompt.HoldDuration + 0.5
 			while os.clock() < held and not carrying() and at() and body() do -- keep walking along with it
 				local way = flat(at() - body().Position)
-				wish = way.Magnitude > 3 and way.Unit or nil
+				wish = not belt and way.Magnitude > 3 and way.Unit or nil -- it stays in reach long enough, and the belt is a trap
 				task.wait(0.03)
 			end
 			wish = nil
