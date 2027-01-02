@@ -1,4 +1,4 @@
--- Break and Steal bot v1.19 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.20 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.19"
+local VERSION = "v1.20"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1859,12 +1859,12 @@ local function inEvent(model)
 		return false
 	end
 	rays.FilterDescendantsInstances = { model }
-	return workspace:Raycast(root.Position + Vector3.new(0, 1, 0), fx:VectorToWorldSpace(Vector3.new(50, 0, 0)), rays) ~= nil
-		and workspace:Raycast(root.Position + Vector3.new(0, 1, 0), fx:VectorToWorldSpace(Vector3.new(-50, 0, 0)), rays) ~= nil
-		and workspace:Raycast(root.Position + Vector3.new(0, 1, 0), fx:VectorToWorldSpace(Vector3.new(0, 0, -60)), rays) ~= nil
+	return workspace:Raycast(root.Position + Vector3.new(0, 1, 0), fx:VectorToWorldSpace(Vector3.new(90, 0, 0)), rays) ~= nil
+		and workspace:Raycast(root.Position + Vector3.new(0, 1, 0), fx:VectorToWorldSpace(Vector3.new(-90, 0, 0)), rays) ~= nil
+		and workspace:Raycast(root.Position + Vector3.new(0, 1, 0), fx:VectorToWorldSpace(Vector3.new(0, 0, -90)), rays) ~= nil
 end
 
-local function eventLoot(info, room, least)
+local function eventLoot(info, room, least, all)
 	local list, folder = {}, workspace:FindFirstChild(info.items)
 	for _, prompt in folder and folder:GetDescendants() or {} do
 		if prompt.Name == info.take and prompt:IsA("ProximityPrompt") and prompt.Parent:IsA("BasePart") then
@@ -1878,7 +1878,7 @@ local function eventLoot(info, room, least)
 					end
 				end
 			end
-			if kg and kg <= room and earns > least and (resting[model] or 0) < os.clock() then
+			if kg and kg <= room and earns > least and (all or (resting[model] or 0) < os.clock()) then
 				table.insert(list, { model = model, prompt = prompt, kg = kg, rate = earns, name = prompt.ObjectText })
 			end
 		end
@@ -2127,7 +2127,11 @@ local function takeEventLoot(plot, model, info)
 		end
 		local item = eventLoot(info, bagRoom(), bar(plot))[1]
 		if not item then
-			break
+			if #eventLoot(info, bagRoom(), bar(plot), true) == 0 then
+				break
+			end
+			task.wait(0.3) -- missed it just now, try again in a moment
+			continue
 		end
 		say("taking " .. item.name)
 		local function at()
@@ -2177,9 +2181,10 @@ local function takeEventLoot(plot, model, info)
 				note(string.format("took %s $%.0f/s, %.0f kg from the %s", item.name, item.rate, item.kg, model.Name))
 				return true
 			end
-			resting[item.model] = os.clock() + 2
+			note("could not grab " .. item.name)
+			resting[item.model] = os.clock() + 1
 		else
-			resting[item.model] = os.clock() + 2
+			resting[item.model] = os.clock() + 0.5
 		end
 		task.wait(0.05)
 	end
@@ -2457,7 +2462,7 @@ local function think()
 		return
 	end
 	local _, open = offers(math.huge, -1)
-	if inVault() and (attribute("VaultLock") or not open or not (on.Vault and wantVault(plot))) then
+	if not built and inVault() and (attribute("VaultLock") or not open or not (on.Vault and wantVault(plot))) then
 		escape(plot) -- never hang around in there
 		return
 	end
