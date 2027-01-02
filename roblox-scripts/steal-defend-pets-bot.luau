@@ -1,7 +1,7 @@
--- Steal & Defend Pets bot v2.5 (Roblox place 96713292621821, Luau, any executor, touch screen)
+-- Steal & Defend Pets bot v2.6 (Roblox place 96713292621821, Luau, any executor, touch screen)
 -- Plays by itself: buys the best wild pet you can afford, puts it on a stand, collects cash and locks the base.
 -- Defend: chases whoever takes your pet and hits them with your bat. Steal: hacks a base's laser door and brings
--- its best pet home. Rebirth: rebirths when it pays off, and buys the land, bat and upgrades it asks for.
+-- its best pet home, walking around traps. Rebirth: rebirths when it pays off, and buys the land, bat and upgrades it asks for.
 -- Sell: sells bag pets that are worse than everything on your stands.
 -- Build: places Pet Stands from your bag, rolls for defenses and traps, buys the affordable ones and places them.
 -- Steal from: tap to choose one player, or Auto. It buys the Speed Coil and runs with it: the speed the game allows.
@@ -310,7 +310,12 @@ local function gearNamed(pattern)
 end
 
 -- holds the Speed Coil on long walks and swaps it for the bat, or nothing, near the end
+local rush = false -- inside somebody's base: keep the coil in hand
+
 local function coil(humanoid, character, far)
+	if rush then
+		far = 99
+	end
 	local held = character:FindFirstChildOfClass("Tool")
 	local gear = held and held:GetAttribute("GearName") or ""
 	if far > (defending and 11 or 30) and not me:GetAttribute("StealName") then
@@ -743,6 +748,25 @@ local function bestBuy(root, humanoid, lowest)
 	return best
 end
 
+-- rebirths 4, 7 and 10 ask for different pets and builds, so remember which ones you had
+local found = env.__pet_bot_found or {}
+env.__pet_bot_found = found
+local seek = {} -- Pets / Builds: true while the next rebirth still needs new ones
+local CHEAP = 0.05 -- share of your cash a new kind may cost
+
+local function newPet(root, humanoid)
+	local now = workspace:GetServerTimeNow()
+	for _, marker in seek.Pets and wild:GetChildren() or {} do
+		local arrive = flat(marker.Position - root.Position).Magnitude / math.max(humanoid.WalkSpeed, 1) * 1.25 + 1
+		if free(marker) and not skipped(marker) and not found[marker:GetAttribute("Pet")]
+			and marker:GetAttribute("Price") <= moneyValue.Value * CHEAP
+			and arrive < (marker:GetAttribute("ExpiresAt") or math.huge) - now then
+			return marker
+		end
+	end
+	return nil
+end
+
 -- true when the buy prompt could flip to a pet that is taken or too expensive
 local function crowded(marker)
 	local root = body()
@@ -788,6 +812,9 @@ local function buy(marker)
 			if waitFor(1, function()
 				return marker.Parent == nil or marker:GetAttribute("OwnerUserId") ~= nil
 			end) then
+				if marker:GetAttribute("OwnerUserId") == me.UserId then
+					found[name] = true
+				end
 				break
 			end
 		end
@@ -1019,7 +1046,7 @@ local function bestSteal(lowest)
 					local value = worth(pet, stand:GetAttribute("PetMutation"))
 					local score = value * ease / (1 + (failed and failed.times or 0))
 					if value > lowest * (only and 1.01 or BETTER) and (not best or score > bestScore) then
-						best, bestScore = { plot = plot, stand = stand, value = value, name = pet }, score
+						best, bestScore = { plot = plot, stand = stand, value = value, name = pet, lowest = lowest }, score
 					end
 				end
 			end
@@ -1155,6 +1182,188 @@ local function carryHome()
 	end)
 end
 
+-- Walking inside a base, in the base's own directions. One search from where you stand gives the way to every pet:
+-- around walls and cannons, and over coals, snap traps and mud only when there is no other way.
+local CELL = 2
+local TURRET = { ["Slingshot Post"] = { 22, 7 }, ["Royal Crossbow"] = { 27, 11 }, ["Dragon Cannon"] = { 32, 10 } } -- range, damage a second
+
+local function footprint(piece, origin)
+	local base = piece.PrimaryPart
+	if not base then
+		return nil
+	end
+	local at, size = origin:PointToObjectSpace(base.Position), base.Size
+	if (piece:GetAttribute("Rotation") or 0) % 2 == 1 then
+		return at, size.Z / 2, size.X / 2
+	end
+	return at, size.X / 2, size.Z / 2
+end
+
+local function mapBase(plot, from)
+	local origin = plot:GetAttribute("GridOrigin")
+	local now = workspace:GetServerTimeNow()
+	local price, solid = {}, {} -- cell -> extra cost, cell -> the stand on it, or true
+	local function key(x, z)
+		return x * 1000 + z
+	end
+	local function paint(at, halfX, halfZ, act)
+		for x = math.ceil((at.X - halfX) / CELL), math.floor((at.X + halfX) / CELL) do
+			for z = math.ceil((at.Z - halfZ) / CELL), math.floor((at.Z + halfZ) / CELL) do
+				act(key(x, z))
+			end
+		end
+	end
+	for _, piece in kids(plot, "Builds") do
+		local at, halfX, halfZ = footprint(piece, origin)
+		local name = piece.Name
+		local trap = string.find(name, "Coals$") or string.find(name, "Trap$") or string.find(name, "Plate$") or string.find(name, "Patch$")
+		local door = string.find(name, "Laser Door$")
+		if at and trap then
+			local cost = string.find(name, "Patch$") and 8 or 40
+			paint(at, halfX + 1.5, halfZ + 1.5, function(k)
+				price[k] = (price[k] or 0) + cost
+			end)
+		elseif at and not (door and doorOpen(piece, now)) and not string.find(name, "Dog$") and not string.find(name, "Guard$") and not string.find(name, "Golem$") then
+			paint(at, halfX + 1.4, halfZ + 1.4, function(k)
+				solid[k] = name == "Pet Stand" and piece or true
+			end)
+		end
+	end
+
+	local here = origin:PointToObjectSpace(from)
+	local startX, startZ = math.floor(here.X / CELL + 0.5), math.floor(here.Z / CELL + 0.5)
+	local start = key(startX, startZ)
+	local cost, back, done = { [start] = 0 }, {}, {}
+	local open = { { startX, startZ, start } }
+	while #open > 0 do
+		local at = 1
+		for i = 2, #open do
+			if cost[open[i][3]] < cost[open[at][3]] then
+				at = i
+			end
+		end
+		local cell = open[at]
+		open[at] = open[#open]
+		open[#open] = nil
+		if not done[cell[3]] then
+			done[cell[3]] = true
+			local inStand = solid[cell[3]]
+			for dx = -1, 1 do
+				for dz = -1, 1 do
+					local x, z = cell[1] + dx, cell[2] + dz
+					local k = key(x, z)
+					local block = solid[k]
+					local inside = math.abs(x * CELL) <= (math.abs(z * CELL) > 28 and 7 or 28) and math.abs(z * CELL) <= 42
+					-- a stand can be entered, not crossed
+					local step = inside and not done[k] and block ~= true and (not inStand or cell[3] == start or block == inStand)
+					if step and dx ~= 0 and dz ~= 0 and (solid[key(cell[1], z)] or solid[key(x, cell[2])]) then
+						step = false
+					end
+					if step then
+						local total = cost[cell[3]] + CELL * math.sqrt(dx * dx + dz * dz) + (price[k] or 0)
+						if not cost[k] or total < cost[k] then
+							cost[k], back[k] = total, cell
+							table.insert(open, { x, z, k })
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- the way to a place as corner points, and what it costs
+	return function(goal)
+		local at = origin:PointToObjectSpace(goal)
+		local x, z = math.floor(at.X / CELL + 0.5), math.floor(at.Z / CELL + 0.5)
+		local k = key(x, z)
+		if not cost[k] then
+			return nil
+		end
+		local list, cell, lastX, lastZ = { goal }, back[k], nil, nil
+		local fromX, fromZ = x, z
+		while cell do
+			local dx, dz = cell[1] - fromX, cell[2] - fromZ
+			if lastX and (dx ~= lastX or dz ~= lastZ) then
+				table.insert(list, 1, origin:PointToWorldSpace(Vector3.new(fromX * CELL, 3, fromZ * CELL)))
+			end
+			lastX, lastZ, fromX, fromZ = dx, dz, cell[1], cell[2]
+			cell = back[cell[3]]
+		end
+		return list, cost[k]
+	end
+end
+
+-- walks a list of corner points as fast as the game allows; false when it gets stuck
+local function runAlong(list, wanted)
+	for _, point in list do
+		local mark, markAt = nil, 0
+		while true do
+			local root, humanoid, character = body()
+			if not (root and running and enabled) or not wanted() or (alarm and not me:GetAttribute("StealName")) then
+				wish = nil
+				return false
+			end
+			local off = flat(point - root.Position)
+			if off.Magnitude < 1.7 then
+				break
+			end
+			if not mark or flat(root.Position - mark).Magnitude > 1.5 then
+				mark, markAt = root.Position, os.clock()
+			elseif os.clock() - markAt > 1.5 then
+				wish = nil
+				return false
+			elseif os.clock() - markAt > 0.5 then
+				humanoid.Jump = true
+			end
+			coil(humanoid, character, off.Magnitude)
+			wish = off.Unit
+			task.wait()
+		end
+	end
+	wish = nil
+	return true
+end
+
+-- once the door is open: the pet worth most after counting what its cannons, guards and traps will do to you
+local function choosePet(plot, lowest, from)
+	local route = mapBase(plot, from)
+	local origin = plot:GetAttribute("GridOrigin")
+	local best, bestScore
+	local chase = 0
+	for _, piece in kids(plot, "Builds") do
+		if string.find(piece.Name, "Dog$") or string.find(piece.Name, "Guard$") or string.find(piece.Name, "Golem$") then
+			chase += 6
+		end
+	end
+	for _, stand in kids(plot, "Builds") do
+		local pet = stand.Name == "Pet Stand" and stand:GetAttribute("Pet")
+		local pad = pet and stand:FindFirstChild("MoneyPad", true)
+		local value = pet and worth(pet, stand:GetAttribute("PetMutation")) or 0
+		if pad and value > lowest * 1.01 and not stand:GetAttribute("StolenBy") and not skipped(stand) then
+			local way, cost = route(pad.Position)
+			if way then
+				local hurt = chase
+				for _, piece in kids(plot, "Builds") do
+					local gun = TURRET[piece.Name]
+					if gun and flat(piece:GetPivot().Position - pad.Position).Magnitude < gun[1] then
+						hurt += gun[2]
+					end
+				end
+				local seconds = cost / 37 + 1.2 + cost / 27
+				local score = value * math.clamp(1.4 - hurt * seconds / 100, 0.1, 1)
+				if not best or score > bestScore then
+					best, bestScore = { stand = stand, pad = pad, name = pet, way = way }, score
+				end
+			end
+		end
+	end
+	if best then
+		local at = origin:PointToObjectSpace(best.pad.Position)
+		note(string.format("going for %s at %d, %d, %d corners", best.name, at.X, at.Z, #best.way))
+	end
+	return best
+end
+
 local function steal(target)
 	local plot, stand = target.plot, target.stand
 	local pad = stand:FindFirstChild("MoneyPad", true)
@@ -1175,10 +1384,26 @@ local function steal(target)
 		local root, humanoid = body()
 		if root and through and good() then
 			humanoid:UnequipTools()
+			local door = root.Position
+			local ok, pick = pcall(choosePet, plot, target.lowest, door)
+			if not ok then
+				note("no map: " .. tostring(pick))
+				pick = nil
+			end
+			if pick then
+				stand, pad, target = pick.stand, pick.pad, { name = pick.name, plot = plot }
+			end
 			say("grabbing " .. target.name)
-			if goTo(function()
+			rush = true
+			local there = pick and runAlong(pick.way, good)
+			rush = false
+			if there or goTo(function()
 				return pad.Parent and pad.Position
 			end, 1.5, 20, good) then
+				local _, now = body()
+				if now then
+					now:UnequipTools()
+				end
 				for try = 1, 2 do
 					local prompt
 					waitFor(1, function()
@@ -1192,6 +1417,16 @@ local function steal(target)
 					if waitFor(1, function()
 						return me:GetAttribute("StealName") ~= nil
 					end) then
+						if pick then -- out the way it came in
+							say("carrying it home")
+							local out = { door }
+							for i = 1, #pick.way - 1 do
+								table.insert(out, 1, pick.way[i])
+							end
+							runAlong(out, function()
+								return me:GetAttribute("StealName") ~= nil
+							end)
+						end
 						carryHome()
 						won = me:GetAttribute("StealEnd") == "home"
 						break
@@ -1212,7 +1447,7 @@ local function steal(target)
 	elseif not alarm then
 		local times = (fails[plot.Name] and fails[plot.Name].times or 0) + 1
 		note("steal failed at " .. plot.Name .. ", stage: " .. main.Text)
-		fails[plot.Name] = { times = times, till = os.clock() + (plot == chosen() and 30 or math.min(60 * times, 300)) }
+		fails[plot.Name] = { times = times, till = os.clock() + math.min((plot == chosen() and 30 or 60) * times, plot == chosen() and 150 or 300) }
 	end
 end
 
@@ -1517,6 +1752,13 @@ local function progress(plot, stands, income, idle)
 	if goal.Defenses and (me:GetAttribute("RebirthGoalDefenses") or plot:GetAttribute("BuiltDefenses") or 0) < goal.Defenses then
 		ready = false -- the Build job works on it
 	end
+	for _, kind in { "Pets", "Builds" } do
+		local count = me:GetAttribute("RebirthGoal" .. kind)
+		seek[kind] = goal[kind] ~= nil and count ~= nil and count < goal[kind]
+		if seek[kind] then
+			ready = false -- collected along the way: cheap new pets, and new pieces while rolling
+		end
+	end
 	local now = have > 0 and REBIRTH[have][2] or 1
 	local gain = income * (goal[2] / now - 1)
 	-- cash is lost but upgrades stay, so spend some first when there is plenty
@@ -1539,14 +1781,6 @@ local SPOTS = {
 	Stand = {
 		{ -22, 12, -11, 12, -1, 0 }, { 22, 12, 11, 12, 1, 0 }, { -22, -12, -11, -12, -1, 0 }, { 22, -12, 11, -12, 1, 0 },
 	},
-	-- down the middle, so the way to every pad stays open
-	Defenses = {
-		{ 0, -12, -8.5, -12, 1, 0 }, { 0, 12, -8.5, 12, 1, 0 }, { 0, -22, -8.5, -22, 1, 0 }, { 0, 22, -8.5, 22, 1, 0 },
-		{ 0, 0, -8.5, 0, 1, 0 },
-	},
-	Traps = {
-		{ 9, -18, 9, -9.5, 0, -1 }, { -9, -18, -9, -9.5, 0, -1 }, { 9, 18, 9, 9.5, 0, 1 }, { -9, 18, -9, 9.5, 0, 1 },
-	},
 }
 local KIND = { Trap = "Traps", Turret = "Defenses", Guard = "Defenses" }
 
@@ -1559,10 +1793,10 @@ do
 			local price, family = item:FindFirstChild("Price"), item:FindFirstChild("Family")
 			if price then
 				seen[price.Value] = (seen[price.Value] or 0) + 1
+				byPrice[price.Value] = item.Name
 				local kind = family and KIND[family.Value]
 				if folder.Name == "Defenses" and kind then
 					pieces[item.Name] = { kind = kind, price = price.Value }
-					byPrice[price.Value] = item.Name
 				end
 			end
 		end
@@ -1576,7 +1810,46 @@ end
 
 local badSpot = {} -- spot -> not before
 
+-- The game slides a piece to the nearest place it allows, so aim for the emptiest part of the floor each time.
+-- The middle stays free of stands, and the game itself keeps a way open to everything.
+local function emptiest(plot, origin)
+	local taken = {}
+	for _, piece in kids(plot, "Builds") do
+		local at, halfX, halfZ = footprint(piece, origin)
+		if at then
+			table.insert(taken, { at, halfX, halfZ })
+		end
+	end
+	local function gap(x, z, half)
+		local least = math.huge
+		for _, t in taken do
+			least = math.min(least, math.max(math.abs(x - t[1].X) - t[2], math.abs(z - t[1].Z) - t[3]) - half)
+		end
+		return least
+	end
+	local best, bestGap
+	for x = -10, 10, 2 do
+		for z = -22, 22, 2 do
+			local id = x * 100 + z
+			local space = (badSpot[id] or 0) < os.clock() and gap(x, z, 4) or -99
+			if space > -2.5 and (not best or space > bestGap) then
+				for _, way in { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } } do
+					local standX, standZ = x - way[1] * 8.5, z - way[2] * 8.5
+					if math.abs(standX) < 15 and math.abs(standZ) < 26 and gap(standX, standZ, 1) > 0.3 then
+						best, bestGap = { x, z, standX, standZ, way[1], way[2], id = id }, space
+						break
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
 local function freeSpot(plot, kind)
+	if kind ~= "Stand" then
+		return emptiest(plot, plot:GetAttribute("GridOrigin"))
+	end
 	local origin = plot:GetAttribute("GridOrigin")
 	for _, spot in SPOTS[kind] or {} do
 		local free = (badSpot[spot] or 0) < os.clock()
@@ -1621,9 +1894,9 @@ local function lookAlong(direction)
 		local look = flat(camera.CFrame.LookVector)
 		return math.atan2(look.X * direction.Z - look.Z * direction.X, look.X * direction.X + look.Z * direction.Z)
 	end
-	for _ = 1, 9 do
+	for _ = 1, 12 do
 		local before = away()
-		if math.abs(before) < 0.35 then
+		if math.abs(before) < 0.15 then
 			return true
 		end
 		if alarm or not (running and enabled) then
@@ -1667,7 +1940,7 @@ local function put(plot, tool, spot, name)
 		return
 	end
 	local origin = plot:GetAttribute("GridOrigin")
-	badSpot[spot] = os.clock() + 240
+	badSpot[spot.id or spot] = os.clock() + 240
 	if not goTo(function()
 		return origin:PointToWorldSpace(Vector3.new(spot[3], 3, spot[4]))
 	end, 1, 25) then
@@ -1721,7 +1994,7 @@ local function room(plot, kind)
 			end
 		end
 	end
-	return math.min(most, #SPOTS[kind]) - have
+	return most - have
 end
 
 -- rolling is free; only the piece you keep costs cash
@@ -1750,7 +2023,9 @@ local function roll(plot, lowest)
 		local price = offer and cash(offer.ObjectText)
 		local name = price and byPrice[price]
 		local piece = name and pieces[name]
-		if piece and room(plot, piece.kind) > 0 and price <= moneyValue.Value * 0.4 and not skipped(offer) then
+		local useful = piece and room(plot, piece.kind) > 0 and price <= moneyValue.Value * 0.4
+		local new = name and seek.Builds and not found["build " .. name] and price <= moneyValue.Value * CHEAP
+		if (useful or new) and not skipped(offer) then
 			say("buying a " .. name)
 			avoid[offer] = os.clock() + 30
 			-- too little cash would open a Robux offer, so check again while holding
@@ -1760,9 +2035,10 @@ local function roll(plot, lowest)
 			waitFor(2, function()
 				return offer.Parent == nil
 			end)
+			found["build " .. name] = true
 			note("bought " .. name)
 			say("rolling for defenses")
-			if room(plot, "Defenses") <= 0 and room(plot, "Traps") <= 0 then
+			if not seek.Builds and room(plot, "Defenses") <= 0 and room(plot, "Traps") <= 0 then
 				return
 			end
 		else
@@ -1796,7 +2072,7 @@ local function build(plot, lowest, atHome, money, target)
 		put(plot, tool, spot, name)
 		return true
 	end
-	if not target and money >= 1e4 and (room(plot, "Defenses") > 0 or room(plot, "Traps") > 0) and due("roll", 75) then
+	if not target and money >= 1e4 and (seek.Builds or room(plot, "Defenses") > 0 or room(plot, "Traps") > 0) and due("roll", 75) then
 		roll(plot, lowest)
 		return true
 	end
@@ -1886,7 +2162,8 @@ local function think()
 		buyGear(bat)
 		return
 	end
-	if on.Build and plot and build(plot, list[1] or 0, atHome, money, target) then
+	local prize = on.Steal and humanoid.Health > 70 and holdable() and not (checked and not way and not keys) and bestSteal(list[1] or 0)
+	if on.Build and plot and build(plot, list[1] or 0, atHome, money, target or prize) then
 		return
 	end
 	if on.Rebirth and plot and progress(plot, stands, income, not target and walking == 0) then
@@ -1894,11 +2171,11 @@ local function think()
 	end
 
 	-- 4: the best pet on the island, or a better one in somebody's base
-	local prize = on.Steal and humanoid.Health > 70 and holdable() and not (checked and not way and not keys) and bestSteal(list[1] or 0)
 	if prize and (chosen() or not target or worth(target:GetAttribute("Pet"), target:GetAttribute("Mutation")) < prize.value) then
 		steal(prize)
 		return
 	end
+	target = target or newPet(root, humanoid)
 	if target then
 		buy(target)
 		return
