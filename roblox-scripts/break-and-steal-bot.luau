@@ -1,4 +1,4 @@
--- Break and Steal bot v1.24 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.25 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.24"
+local VERSION = "v1.25"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1822,7 +1822,7 @@ end
 -- later. Krampus sits on his throne and needs a moment to get up, Santa walks around. In: your own ladder against the lowest roof, the hammer, and drop through the hole. Out: a bomb on the door.
 local EVENTS = {
 	KrampusCastle = { items = "KrampusCastleItems_Local", take = "TakeCastleItem", rise = 1.2 },
-	SantaFactory = { items = "SantaFactoryBelt_Local", take = "TakeBeltItem", rise = 0 },
+	SantaFactory = { items = "SantaFactoryBelt_Local", take = "TakeBeltItem", rise = 0, sight = 18 },
 }
 local UNITS = { K = 1e3, M = 1e6, B = 1e9, T = 1e12 }
 local raidRest, raids = 0, 0
@@ -2135,8 +2135,9 @@ local function plantDoor(model)
 end
 
 -- He runs 29.6, you run about 25 with heavy loot, so he must not be close when you grab it.
--- You want to be through the door before he can cut you off anywhere on the way there.
-local function beatsGuard(from, door, out, rise)
+-- You want to be through the door before he can cut you off anywhere on the way there. Santa only comes after you when
+-- he sees you: 18 studs, 30 degrees to either side.
+local function beatsGuard(from, door, out, rise, sight)
 	local guard = guardRoot()
 	if not guard then
 		return true
@@ -2144,7 +2145,10 @@ local function beatsGuard(from, door, out, rise)
 	local to = door.Position + out * 10
 	for i = 1, 6 do
 		local spot = from + (to - from) * (i / 6)
-		if flat(guard.Position - spot).Magnitude / 29.6 + rise < flat(spot - from).Magnitude / 23 + 0.25 then
+		local toward = flat(spot - guard.Position)
+		local ahead = flat(guard.CFrame.LookVector)
+		local unseen = sight and (toward.Magnitude > sight + 4 or (toward.Magnitude > 5 and ahead.Magnitude > 0.1 and ahead.Unit:Dot(toward.Unit) < 0.6))
+		if not unseen and flat(guard.Position - spot).Magnitude / 29.6 + rise < flat(spot - from).Magnitude / 23 + 0.25 then
 			return false
 		end
 	end
@@ -2154,7 +2158,7 @@ end
 local function takeEventLoot(plot, model, info)
 	local patience -- take the chance after this long
 	local belt = info.take == "TakeBeltItem"
-	local till, lastSeen = os.clock() + (belt and 110 or 55), os.clock()
+	local till, lastSeen = os.clock() + (belt and 150 or 55), os.clock()
 	local door, out = eventDoor(model), flat(model.FX.CFrame.ZVector).Unit
 	while running and enabled and os.clock() < till and not carrying() and not arrested() do
 		task.wait(0.05)
@@ -2187,26 +2191,36 @@ local function takeEventLoot(plot, model, info)
 			continue
 		end
 		if belt then
-			-- One lap takes 40 seconds over two floors. Wait at the door, light the bomb when it comes around on the
-			-- ground floor, and grab it there: that is a one second walk from the way out.
+			-- One lap takes 40 seconds over two floors. Stand on the floor in front of the long stretch downstairs, light
+			-- the bomb when it is a few seconds away, and take it as it comes past: 30 straight studs to the door.
 			local boom, shut = doorTimes(model)
 			local spot = model.FX.CFrame:PointToObjectSpace(at())
-			local low = spot.Y < 8 and spot.Z < -12
-			if not low or (spot.X > 12 and shut < 4.5) then
-				say("waiting for " .. item.name .. " to come around")
-				if flat(root.Position - door.Position).Magnitude > 9 or math.abs(root.Position.Y - door.Position.Y) > 9 then
-					goTo(function()
-						return door.Position - out * 6
-					end, 3, 8)
-				end
-				task.wait(0.1)
-				continue
-			elseif boom < 0 and shut < 4.5 then
+			local eta = 99 -- seconds until it is in reach
+			if spot.Y < 8 and spot.X < -28 and spot.Z < -12 then
+				eta = (60.3 + spot.Z) / 5
+			elseif spot.Y < 8 and spot.Z < -30 and spot.X < -9 then
+				eta = ((spot.Z > -35 and -11.2 - spot.X + 7.1) or -9 - spot.X) / 5
+			elseif spot.Y < 8 and spot.Z < -30 and spot.X < 0 then
+				eta = 0
+			end
+			local trip = item.prompt.HoldDuration + 1.6
+			if eta < 6.4 and eta > 2.5 and boom < 0 and shut < eta + trip then
 				plantDoor(model)
 				continue
 			end
+			local stand = model.FX.CFrame:PointToWorldSpace(Vector3.new(-4, 0, -33.2))
+			if flat(stand - root.Position).Magnitude > 1.4 or math.abs(root.Position.Y - at().Y) > 6 and eta == 0 then
+				goTo(function()
+					return stand
+				end, 0.9, 6)
+			end
+			if eta > 0 or math.max(shut, boom + 8) < trip or (root.Position - at()).Magnitude > 7.2 then
+				say("waiting for " .. item.name .. " to come around")
+				task.wait(0.05)
+				continue
+			end
 		end
-		if (root.Position - at()).Magnitude > 6.5 then
+		if not belt and (root.Position - at()).Magnitude > 6.5 then
 			goTo(at, 4.5, 6, function()
 				local now = body()
 				return item.prompt.Parent ~= nil and item.prompt.Enabled and now ~= nil and (now.Position - item.prompt.Parent.Position).Magnitude > 5.5
@@ -2215,7 +2229,7 @@ local function takeEventLoot(plot, model, info)
 		root = body()
 		if root and at() and item.prompt.Enabled and (root.Position - at()).Magnitude < 7.5 then
 			local boom, shut = doorTimes(model)
-			if shut < 4.5 and boom < 0 then
+			if not belt and shut < 4.5 and boom < 0 then
 				plantDoor(model)
 				continue
 			end
@@ -2223,10 +2237,10 @@ local function takeEventLoot(plot, model, info)
 			local near = guard and flat(guard.Position - root.Position).Magnitude or 99
 			local trip = flat(door.Position - root.Position).Magnitude / 23
 			local early = boom > math.min(1.2, item.prompt.HoldDuration + trip - 0.2)
-			patience = patience or os.clock() + (belt and 1.5 or 22)
-			if early or (not beatsGuard(root.Position, door, out, info.rise) and os.clock() < patience) then
+			patience = patience or os.clock() + (belt and 95 or 22) -- the belt brings it around again every 40 seconds
+			if early or (not beatsGuard(root.Position, door, out, info.rise, info.sight) and os.clock() < patience) then
 				say(early and "ready to grab it" or "waiting until he walks off")
-				if near < 9 then
+				if near < 9 and not belt then
 					walk(root.Position + flat(root.Position - guard.Position).Unit * 8, 2, 0.5)
 				end
 				task.wait(0.05)
