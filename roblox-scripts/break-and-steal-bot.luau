@@ -1,4 +1,4 @@
--- Break and Steal bot v1.13 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.14 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.13"
+local VERSION = "v1.14"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1280,14 +1280,16 @@ local function arrested()
 	return type(attribute("ArrestT0")) == "number"
 end
 
--- events like Krampus's Castle park their own building on top of the vault
+-- events park their own building on top of the vault for a few minutes
 local function vaultGone()
-	if workspace:FindFirstChild("KrampusCastle") then
-		return true
+	for _, event in { "KrampusCastle", "SantaFactory" } do
+		local nextAt = workspace:GetAttribute(event .. "NextAt")
+		local left = type(nextAt) == "number" and nextAt - workspace:GetServerTimeNow() or -1
+		if workspace:FindFirstChild(event) or (left > 0 and left < 45) then -- or not enough time to get in and out
+			return true
+		end
 	end
-	local nextAt = workspace:GetAttribute("KrampusCastleNextAt")
-	local left = type(nextAt) == "number" and nextAt - workspace:GetServerTimeNow() or -1
-	return left > 0 and left < 40 -- not enough time to get in and out
+	return false
 end
 
 -- from wall to wall on a ring outside the vault, so its corners are never in the way
@@ -1341,6 +1343,11 @@ local function breakIn()
 		end
 		if not side then
 			side, hits = bestSide(root.Position), 0
+		end
+		if root.Position.Y > interior.Position.Y - HALF.Y + 14 then
+			note("something stands on the vault, leaving it alone")
+			vaultRest = os.clock() + 120
+			return nil
 		end
 		-- ten are enough for a normal vault; lava and other special ones take longer, but their loot is worth more
 		local trait = vault:GetAttribute("WeatherTrait")
