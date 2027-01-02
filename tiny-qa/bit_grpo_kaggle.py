@@ -106,6 +106,8 @@ A round on Bit 4B 1216 (DEST=bit4b/rl4) adds, all off unless set:
             or not at all, by the guard's check
   GRPO_SORT "code:1200,..": no training. GROUP answers of the starting model to that many prompts of each kind, how many were right
             goes to DEST/sort.jsonl, a line a prompt (goes on where it stopped): which prompts teach (GRPO_FIRST)
+  GRPO_LR_END: the learning rate falls evenly to this over the session while the KL weight rises by as much. In round 9 a steady
+            5e-5 taught fastest but came apart after 200 steps, and hard coding rose best at 1.3e-5 with four times the KL
   GRPO_GUARD_NEW "code,apps,..": the guard asks these kinds other questions than the ones the starting model was picked on
   GRPO_CUT=1: finished answers leave the batch, all text kinds are answered together, and a prompt is read once for all its answers
   GPUS=1: the first GPU only; GPUS=two-cpu: the second program on the CPU too (rehearsals)
@@ -149,6 +151,7 @@ GUARD = E("GUARD", "0") == "1"                        # held-out checks decide w
 QUICK = GUARD or E("QUICK", "0") == "1"               # a short run: small checks, so most of it is training
 CLAIMS_THINK = E("CLAIMS_THINK", "1") == "1"        # claims with thinking on (Bit 2B Liquid) or off (Bit 4B)
 LR, GROUP, KL = float(E("LR", "3e-5")), int(E("GROUP", N(8, 2))), float(E("KL", "0.04"))
+LR_END = float(E("LR_END", "0"))                      # the rate eases down to this by the end of the session (0: it stays)
 TEMP, MB = float(E("TEMP", "0.9")), int(E("MB", "4"))
 BREVITY = float(E("BREVITY", "0.3" if BASE_DIR else "0"))   # Qwen3.5 rambles: shorter right answers score higher
 # not for maths and code: there the working is what gets the answer right (Bit 4B after session 1, told to be
@@ -1863,6 +1866,13 @@ def next_tasks():
     return out
 
 
+def pace():
+    """The learning rate and the KL weight for this step."""
+    done = 1.0 if state.get("cooled") else min(1.0, hours() / max(0.01, TRAIN_UNTIL))
+    f = (LR_END / float(E("LR", "3e-5"))) ** done if LR_END else 1.0
+    return LR * f, KL / f
+
+
 def in_batches(items, size=MB):
     """Training batches of up to size sequences of about the same length and up to TRAIN_TOK tokens, padding included."""
     out = []
@@ -2163,7 +2173,7 @@ if GUARD:
     guard_at = hours() + N(float(E("GUARD_H", "1.4")), 0.0)
 
 pool = ThreadPoolExecutor(max(2, os.cpu_count() or 2))
-last_save, last_up, stats, LONG = time.time(), time.time(), defaultdict(list), {}
+last_save, last_up, stats, LONG, drift = time.time(), time.time(), defaultdict(list), {}, []
 while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     t_step = time.time()
     # a step (with its check) that takes more than an hour is stuck: every thread's stack goes into the log, and a restart
@@ -2209,6 +2219,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
                 th = think_of(t)
                 ss[-1] = {"ids": IDK_THINK_IDS if th else IDK_IDS, "text": IDK_THINK if th else IDK, "done": True, "added": True}
     rewards = [list(pool.map(lambda s, t=t: score(t, s), ss)) for t, ss in zip(tasks, samples)]
+    lr_now, kl_now = pace()
     items = []                                     # (prompt ids, completion ids, advantage, picture inputs or None)
     for t, ss, rs in zip(tasks, samples, rewards):
         stats["r_" + t["kind"]] += [r for r, s in zip(rs, ss) if not s.get("added")]   # before the length term
@@ -2229,7 +2240,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
             pi, pic = tok(chat(t["msgs"], think_of(t)), add_special_tokens=False)["input_ids"], None
         for s, r in zip(ss, rs):
             if s["ids"]:
-                items.append((pi, s["ids"], r - mean, pic, KL))
+                items.append((pi, s["ids"], r - mean, pic, kl_now))
     for t, ss in zip(tasks, samples):
         stats["len"] += [len(s["ids"]) for s in ss if not s.get("added")]
         if t["kind"] in FREE:                          # is a kind with working getting longer?
@@ -2238,8 +2249,13 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
     if items:
         ntok = sum(len(x[1]) for x in items)
         kl_sum = backward_all(in_batches(items), ntok)
-        update(opt, LR * min(1.0, (state["step"] + 1) / 10))
+        update(opt, lr_now * min(1.0, (state["step"] + 1) / 10))
         stats["kl"].append(kl_sum / ntok)
+        drift = (drift + [kl_sum / ntok])[-5:]
+        if LR_END and len(drift) == 5 and sum(drift) / 5 > 0.08:      # good rounds stayed under 0.04; the one that came apart went to 0.27
+            LR, KL, drift = LR / 2, KL * 2, []
+            state["guard"] = {"lr": LR, "kl": KL, "mix": MIX}
+            log(f"drifting too fast: learning rate halved to {pace()[0]:.1e}")
     state["prompts"] = state.get("prompts", state["step"] * 8) + len(tasks)    # session 1 took 8 prompts a step
     state["step"] += 1
     stats["t_gen"].append(t_gen)
@@ -2249,7 +2265,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         log(f"step {state['step']}: reward " + " ".join(f"{k[2:]} {mean(v):.2f}" for k, v in sorted(stats.items()) if k.startswith("r_")) +
             f" | own I don't know {mean(stats['idk'] + stats['know_idk']):.0%}, know wrong {mean(stats['know_wrong']):.0%}, guessing groups {len(stats['lost'])} | no signal {mean(stats['flat']):.0%} | KL {mean(stats['kl']):.4f} | length {mean(stats['len']):.0f}"
             + "".join(f" {k[2:]} {mean(v):.0f}" for k, v in sorted(stats.items()) if k.startswith("n_")) +
-            f" | {mean(stats['t_gen']):.0f} s sampling, {mean(stats['t_train']):.0f} s training per step")
+            f" | {mean(stats['t_gen']):.0f} s sampling, {mean(stats['t_train']):.0f} s training per step, rate {lr_now:.1e}")
         stats = defaultdict(list)
     if state["step"] % N(50, 2) == 0 and not GUARD:            # how the held-out claims are going
         c = check_claims()
@@ -2272,6 +2288,7 @@ while hours() < TRAIN_UNTIL and (not SMOKE or state["step"] < 2):
         upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
         last_up = time.time()
 faulthandler.cancel_dump_traceback_later()
+state["cooled"] = bool(LR_END)                       # another session goes on at the low rate
 save_all()
 log(f"training stopped at step {state['step']} ({state.get('prompts', state['step'] * 8)} prompts so far)")
 upload(["lora", "opt", "state", "log"], f"GRPO: step {state['step']}")
