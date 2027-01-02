@@ -1,4 +1,4 @@
--- Steal & Defend Pets bot v2.8 (Roblox place 96713292621821, Luau, any executor, touch screen)
+-- Steal & Defend Pets bot v2.9 (Roblox place 96713292621821, Luau, any executor, touch screen)
 -- Plays by itself: buys the best wild pet you can afford, puts it on a stand, collects cash and locks the base.
 -- Defend: chases whoever takes your pet and hits them with your bat. Steal: hacks a base's laser door and brings
 -- its best pet home, walking around traps and
@@ -7,7 +7,7 @@
 -- Build: places Pet Stands from your bag, rolls for defenses and traps, buys the affordable ones and places them.
 -- Steal from: tap to choose one player, or Auto. It buys the Speed Coil and runs with it: the speed the game allows.
 -- It walks, holds the game's own prompts and taps the screen: no remotes, no hooks. It never outbids players and
--- never presses a Robux button. Drag the panel anywhere; - shrinks it to one button.
+-- never presses a Robux button. Drag the panel anywhere; - shrinks it to one button, X twice closes it.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -131,7 +131,7 @@ local function say(text)
 	end
 end
 
-local log = {} -- what the bot found out, for debugging
+local log = env.__pet_bot_log or {} -- what the bot found out, for debugging; kept when the script runs again
 env.__pet_bot_log = log
 
 local function note(text)
@@ -1817,6 +1817,12 @@ local function progress(plot, stands, income, idle)
 	if goal.Defenses and (me:GetAttribute("RebirthGoalDefenses") or plot:GetAttribute("BuiltDefenses") or 0) < goal.Defenses then
 		ready = false -- the Build job works on it
 	end
+	for _, stand in stands do
+		found[stand.model:GetAttribute("Pet") or ""] = true
+	end
+	for _, piece in kids(plot, "Builds") do
+		found["build " .. piece.Name] = true
+	end
 	for _, kind in { "Pets", "Builds" } do
 		local count = me:GetAttribute("RebirthGoal" .. kind)
 		seek[kind] = goal[kind] ~= nil and count ~= nil and count < goal[kind]
@@ -1970,6 +1976,10 @@ local function lookAlong(direction)
 		local pixels = math.clamp(perPixel and before / perPixel or 60, -130, 130)
 		local screen = camera.ViewportSize
 		local x, y = screen.X * 0.68, screen.Y * 0.3
+		local p, ps = panel.AbsolutePosition + offset, panel.AbsoluteSize
+		if y > p.Y - 10 and y < p.Y + ps.Y + 10 and x + 140 > p.X and x - 140 < p.X + ps.X then
+			y = screen.Y * 0.6 -- a swipe on the panel would drag it instead
+		end
 		input:SendTouchEvent(FINGER, 0, x, y)
 		for i = 1, 8 do
 			task.wait(0.02)
@@ -2277,7 +2287,7 @@ end
 
 ------------------------------------------------------------------ start and stop
 
-main = button("Bot: starting...", 0, 220, function()
+main = button("Bot: starting...", 34, 218, function()
 	enabled = not enabled
 	wish, follow = nil, nil
 	main.TextColor3 = enabled and GREEN or GRAY
@@ -2298,7 +2308,20 @@ local function stop()
 	env.__pet_bot = nil
 end
 env.__pet_bot = stop
-button("X", 256, 30, stop)
+-- X needs a second tap, and sits away from the - button
+local close, sure = nil, 0
+close = button("X", 0, 30, function()
+	if os.clock() < sure then
+		note("closed with X")
+		stop()
+		return
+	end
+	sure = os.clock() + 2.5
+	close.Text = "X?"
+	task.delay(2.5, function()
+		close.Text = "X"
+	end)
+end)
 for i, name in { "Defend", "Steal", "Rebirth", "Sell", "Build" } do
 	local b
 	b = button(name, (i - 1) * 58, 54, function()
@@ -2359,7 +2382,7 @@ end, 61, 25)
 showPick()
 
 -- the - button folds the menu into one small button, right where it was tapped; + opens it again
-local SHRINK_X, SMALL = 224, 54
+local SHRINK_X, SMALL = 256, 54
 local small = false
 local function setSmall(now)
 	if now == small then
@@ -2378,11 +2401,11 @@ local function setSmall(now)
 		end
 	end
 	fold.Text = small and "+ Bot" or "-"
-	fold.Size = UDim2.fromOffset(small and SMALL or 28, 30)
+	fold.Size = UDim2.fromOffset(small and SMALL or 30, 30)
 	fold.Position = UDim2.fromOffset(small and 0 or SHRINK_X, 0)
 	env.__pet_bot_spot, env.__pet_bot_small = panel.Position, small
 end
-fold = button("-", SHRINK_X, 28, function()
+fold = button("-", SHRINK_X, 30, function()
 	setSmall(not small)
 end)
 if env.__pet_bot_small then
