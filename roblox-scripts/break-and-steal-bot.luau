@@ -1,4 +1,4 @@
--- Break and Steal bot v1.18 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.19 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.18"
+local VERSION = "v1.19"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1901,6 +1901,16 @@ local function wantRaid(plot)
 	return eventLoot(info, bagRoom(), bar(plot))[1] ~= nil
 end
 
+local function placedLadder() -- yours, once it has fallen into place
+	local folder = workspace:FindFirstChild("PlacedLadders")
+	for _, ladder in folder and folder:GetChildren() or {} do
+		if ladder:GetAttribute("Owner") == me.UserId and typeof(ladder:GetAttribute("BaseCF")) == "CFrame" then
+			return ladder, ladder:GetAttribute("PosedFinal") == true and not ladder:GetAttribute("Fell")
+		end
+	end
+	return nil, false
+end
+
 local function face(way) -- one small step turns you around
 	wish = way
 	task.wait(0.12)
@@ -1977,19 +1987,50 @@ local function climbIn(model)
 		task.wait(0.35)
 		face(way)
 		ladder:Activate()
-		task.wait(0.7)
+		task.wait(0.3)
+		-- It takes a moment to fall against the wall. Walking on before that puts you behind it, where you cannot climb.
+		local up = waitFor(4, function()
+			return select(2, placedLadder())
+		end)
 		humanoid:UnequipTools()
-		say("climbing to the roof")
-		look = way
-		local till = os.clock() + 9
+		local till = os.clock() + (up and 14 or 0)
 		while running and enabled and os.clock() < till do
+			local mine = placedLadder()
 			root = body()
-			-- at the top the game lifts you over the edge by itself, so keep going until you stand on the roof
-			if not root or (root.Position.Y > top + 1.5 and flat(root.Position - foot):Dot(way) > 5.5) then
+			if not (root and mine) or root.Position.Y > top + 1.5 then
 				break
 			end
-			wish = way
-			task.wait(0.03)
+			local base = mine:GetAttribute("BaseCF")
+			local front = base.Position - flat(base.XVector).Unit * 3.2
+			say("climbing to the roof")
+			if root.Position.Y < front.Y + 8 then
+				look, wish = nil, nil
+				-- around it when you ended up between the ladder and the wall
+				if flat(root.Position - base.Position):Dot(way) > -0.5 then
+					local aside = Vector3.new(-way.Z, 0, way.X) * 5
+					walk(base.Position + aside, 1.5, 1.5)
+					walk(front + aside, 1.5, 1.5)
+				end
+				walk(front, 0.8, 2)
+			end
+			look = way
+			local from, since = root.Position.Y, os.clock()
+			while running and enabled and os.clock() < till do
+				root = body()
+				-- at the top the game lifts you over the edge by itself, so keep going until you stand on the roof
+				if not root or (root.Position.Y > top + 1.5 and flat(root.Position - foot):Dot(way) > 5.5) then
+					break
+				end
+				if root.Position.Y > from + 1 then
+					from, since = root.Position.Y, os.clock()
+				elseif os.clock() - since > 1.5 then
+					break -- not climbing, line up again
+				end
+				wish = way
+				task.wait(0.03)
+			end
+			look, wish = nil, nil
+			task.wait(0.1)
 		end
 		look, wish = nil, nil
 		task.wait(0.5)
@@ -1997,7 +2038,7 @@ local function climbIn(model)
 		if root and root.Position.Y > top + 1.5 then
 			break
 		end
-		note(string.format("ladder try %d: got to height %.0f of %.0f", try, root and root.Position.Y or 0, top))
+		note(string.format("ladder try %d: %s, got to height %.0f of %.0f", try, up and "it stood" or "it was not placed", root and root.Position.Y or 0, top))
 		if try == 3 or not root then
 			return false
 		end
@@ -2051,6 +2092,12 @@ local function doorTimes(model) -- seconds until the bomb goes off, seconds unti
 	return type(boom) == "number" and boom - now or -99, type(shut) == "number" and shut - now or -99
 end
 
+local function doorPrompt(model)
+	local folder = workspace:FindFirstChild(model.Name .. "Door_Local")
+	local prompt = folder and folder:FindFirstChild("PlantDoorBomb", true)
+	return prompt and prompt:IsA("ProximityPrompt") and prompt or nil
+end
+
 local function plantDoor(model)
 	local door = eventDoor(model)
 	local out = flat(model.FX.CFrame.ZVector).Unit
@@ -2058,21 +2105,22 @@ local function plantDoor(model)
 	goTo(function()
 		return door.Position - out * 6
 	end, 2.5, 8)
-	for _, prompt in workspace:GetDescendants() do
-		if prompt.Name == "PlantDoorBomb" and prompt:IsA("ProximityPrompt") and prompt.Enabled then
-			hold(prompt)
-			return waitFor(1, function()
-				return doorTimes(model) > 0
-			end)
-		end
+	local prompt = doorPrompt(model)
+	if not (prompt and prompt.Enabled) then
+		task.wait(0.2)
+		return false
 	end
-	return false
+	hold(prompt)
+	return waitFor(1, function()
+		return doorTimes(model) > 0
+	end)
 end
 
 -- He runs 29.6, you run about 25 with heavy loot, so he must not be close when you grab it.
 local function takeEventLoot(plot, model, info)
 	local till = os.clock() + 55
 	while running and enabled and os.clock() < till and not carrying() and not arrested() do
+		task.wait(0.05)
 		local _, _, left = event()
 		if not left or left < 25 then
 			break
@@ -2164,11 +2212,9 @@ local function leaveEvent(model)
 			goTo(function()
 				return door.Position - out * 5
 			end, 3, 15)
-			for _, prompt in workspace:GetDescendants() do
-				if prompt.Name == "PlantDoorBomb" and prompt:IsA("ProximityPrompt") and prompt.Enabled then
-					hold(prompt)
-					break
-				end
+			local prompt = doorPrompt(model)
+			if prompt and prompt.Enabled then
+				hold(prompt)
 			end
 			task.wait(0.4)
 		end
@@ -2390,6 +2436,7 @@ local function think()
 			takeEventLoot(plot, built, info)
 		end
 		leaveEvent(built)
+		task.wait(0.1)
 		return
 	end
 	if carrying() then -- you took something yourself, or a heist was cut short
