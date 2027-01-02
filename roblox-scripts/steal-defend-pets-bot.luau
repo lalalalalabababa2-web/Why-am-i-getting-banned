@@ -709,6 +709,21 @@ local function bestBuy(root, humanoid, lowest)
 	return best
 end
 
+-- true when the buy prompt could flip to a pet that is taken or too expensive
+local function crowded(marker)
+	local root = body()
+	if not root then
+		return true
+	end
+	local mine = flat(marker.Position - root.Position).Magnitude
+	for _, other in wild:GetChildren() do
+		if other ~= marker and not free(other) and flat(other.Position - root.Position).Magnitude < mine + 2.5 then
+			return true
+		end
+	end
+	return false
+end
+
 local function buy(marker)
 	local name = tostring(marker:GetAttribute("Pet"))
 	say("buying " .. name .. " " .. short(marker:GetAttribute("Price")))
@@ -732,7 +747,7 @@ local function buy(marker)
 			-- with two pets close together the prompt can jump to the other one: then let go
 			hold(prompt, try, function()
 				local seen = cash(prompt.ObjectText)
-				return prompt.Enabled and prompt.ActionText ~= "Outbid" and free(marker)
+				return prompt.Enabled and prompt.ActionText ~= "Outbid" and free(marker) and not crowded(marker)
 					and flat(prompt.Parent.WorldPosition - marker.Position).Magnitude < 3
 					and (not seen or seen <= moneyValue.Value)
 			end)
