@@ -1,11 +1,15 @@
--- THE BLEAK survivor helper v2 (Roblox place 127962920034579, Luau, any executor, touch screen)
+-- THE BLEAK survivor helper v3 (Roblox place 127962920034579, Luau, any executor, touch screen)
 -- Monster glow and distance through walls, a RUN warning, and markers for survivors, coins, tasers and gates.
 -- Drag the panel anywhere. The markers only draw on your screen; no remotes, no hooks.
+-- When the monster grabs you, it taps the screen fast for you (16 taps break you free).
 -- The speed button (off at first) really moves you faster, which the server can see.
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local me = Players.LocalPlayer
+local hasInput, Input = pcall(function()
+	return game:GetService("VirtualInputManager")
+end)
 
 local env = getgenv and getgenv() or _G
 if env.__bleak_helper then
@@ -159,6 +163,45 @@ end)
 speedButton.TextColor3 = boost == 1 and GRAY or ORANGE
 speedButton.TextSize = 11
 table.insert(rows, speedButton)
+
+------------------------------------------------------------------ breaking free
+
+local FINGER, TAP_EVERY = 8, 0.08 -- about 12 taps a second
+local free = env.__bleak_free ~= false
+
+table.insert(rows, button(free and "auto break free: on" or "auto break free: off", 0, 96, 236, function(b)
+	free = not free
+	env.__bleak_free = free
+	b.Text = free and "auto break free: on" or "auto break free: off"
+	b.TextColor3 = free and GREEN or GRAY
+end))
+rows[#rows].TextColor3 = free and GREEN or GRAY
+
+local function tap()
+	local at = workspace.CurrentCamera.ViewportSize * Vector2.new(0.5, 0.4) -- empty screen, away from the buttons
+	local ok = pcall(function()
+		Input:SendTouchEvent(FINGER, 0, at.X, at.Y)
+		task.wait(0.02)
+		Input:SendTouchEvent(FINGER, 2, at.X, at.Y)
+	end)
+	if not ok then
+		pcall(function()
+			Input:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+			Input:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+		end)
+	end
+end
+
+task.spawn(function()
+	while running do
+		if free and hasInput and me:GetAttribute("Grabbed") and not me:GetAttribute("Dead") then
+			tap()
+			task.wait(TAP_EVERY - 0.02)
+		else
+			task.wait(0.05)
+		end
+	end
+end)
 
 local banner = Instance.new("TextLabel")
 banner.Size, banner.Position = UDim2.new(1, 0, 0, 44), UDim2.new(0, 0, 0.2, 0)
