@@ -1,8 +1,9 @@
--- Break and Steal bot v1.8 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.9 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
--- Defend: buys turrets with cash and puts them on your empty pads, and chases anyone carrying your loot with the speed coil and bats them.
+-- Defend: buys turrets with cash and puts them on your empty pads, bats anyone who breaks into your base, and chases anyone
+-- carrying your loot. Once your base earns well it stays home to guard it, and only leaves for loot that is worth the risk.
 -- It walks, swings your hammer, holds the game's own prompts and taps the screen: no remotes, no hooks.
 -- It never presses a Robux button. Drag the panel anywhere; - shrinks it to one button, X twice closes it.
 
@@ -19,9 +20,11 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.8"
+local VERSION = "v1.9"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
+local GUARD = 100000 -- from this income per second on, the base is worth guarding
+local WORTH = 0.2 -- and only loot earning at least this share of it is worth leaving for
 local BETTER = 1.2 -- loot must earn this many times the item it replaces
 local BAGS = { -- cash prices
 	{ "Ice", 4500 }, { "Royal", 17000 }, { "Toxic", 35000 }, { "Ocean", 2e7 }, { "YinYang", 1e8 }, { "Ancient", 3.5e8 },
@@ -483,8 +486,8 @@ local function floorOf(plot)
 	return best
 end
 
-local function inside(plot)
-	local root = body()
+local function inside(plot, who)
+	local root = who or body()
 	for _, part in plot:GetChildren() do
 		if root and part.Name == "PlotBase" and part:IsA("BasePart") then
 			local at = part.CFrame:PointToObjectSpace(root.Position)
@@ -586,7 +589,7 @@ local function nextPlace(plot)
 	end
 	local worst
 	for _, stand in stands(plot) do
-		if (resting[stand.model] or 0) < os.clock() then
+		if (resting[stand.model] or 0) < os.clock() and not stand.model:GetAttribute("RobberyId") then
 			if not stand.full and stand.prompt.ActionText == "Place item" then
 				return tool, stand
 			end
@@ -1007,6 +1010,15 @@ end
 local function wantBank(plot)
 	local pad, price = bankPad(plot)
 	local bag = on.Bag and nextBag()
+	if bag and price > money() * 0.1 then
+		local income = 0
+		for _, stand in stands(plot) do
+			income += stand.rate
+		end
+		if money() + income * 600 >= bag[2] then
+			return nil -- the next bag is under ten minutes away, save up for it
+		end
+	end
 	if pad and money() >= price and (not bag or price <= money() * 0.3 or bag[2] > price * 20) then
 		return pad, price
 	end
@@ -1193,10 +1205,11 @@ local function bar(plot)
 			lowest = math.min(lowest, stand.rate)
 		end
 	end
+	local share = on.Defend and income >= GUARD and WORTH or 0.01
 	if empty or lowest == math.huge then
-		return income * 0.01
+		return income * share
 	end
-	return math.max(lowest * BETTER, income * 0.01)
+	return math.max(lowest * BETTER, income * share)
 end
 
 local vaultRest = 0
@@ -1318,9 +1331,9 @@ end
 
 local function takeLoot(plot)
 	local got = 0
-	local least, first = bar(plot), nil
+	local least = bar(plot)
 	for _ = 1, 6 do
-		local list, open = offers(bagRoom(), math.max(least, (first or 0) * 0.05))
+		local list, open = offers(bagRoom(), least)
 		local pick = list[1]
 		if not (open and pick and running and enabled) then
 			break
@@ -1333,7 +1346,7 @@ local function takeLoot(plot)
 				return pick.model.Parent and pick.at
 			end, try == 1 and 4.5 or 2.5, try == 1 and 8 or 1.5) or try == 2
 			taken = near and pick.prompt.Parent and hold(pick.prompt) and waitFor(1, function()
-				return bagRoom() < held - 0.5
+				return carrying() or bagRoom() < held - 0.5
 			end)
 			if taken or not pick.prompt.Parent or not pick.prompt.Enabled then
 				break
@@ -1342,7 +1355,7 @@ local function takeLoot(plot)
 		note((taken and "took " or "missed ") .. pick.name .. " " .. pick.rate .. "/s, " .. pick.kg .. " kg")
 		if taken then
 			got += 1
-			first = first or pick.rate
+			break -- the first one locks the vault, and after that the game refuses every other one
 		else
 			resting[pick.model] = os.clock() + 20
 		end
@@ -1447,6 +1460,59 @@ local function leaveRoof(plot, roof)
 end
 
 -- picks the next step from what the vault looks like right now, so it also recovers after a fall
+-- out of a vault that is not in lockdown: through any hole, and if they have all closed, makes a new one
+local outTries = 0
+local function breakOut()
+	say("leaving through the wall")
+	local blocked, root = ladderSide(), body()
+	local order = {}
+	for side in SIDES do
+		if side ~= blocked then
+			table.insert(order, side)
+		end
+	end
+	table.sort(order, function(a, b)
+		return root ~= nil and flat(beside(a, 0) - root.Position).Magnitude < flat(beside(b, 0) - root.Position).Magnitude
+	end)
+	for _, side in order do
+		if inVault() and not attribute("VaultLock") and walk(beside(side, -6), 3, 2) then
+			walk(beside(side, 8), 3, 2)
+		end
+	end
+	local side = order[outTries % #order + 1] -- another wall when the last one would not break
+	if not inVault() or attribute("VaultLock") then
+		return
+	end
+	outTries += 1
+	say("walled in, breaking out")
+	walk(beside(side, -3), 1.5, 3)
+	local _, humanoid = body()
+	local hammer = me.Character and me.Character:FindFirstChild("Hammer") or me.Backpack:FindFirstChild("Hammer")
+	if not (humanoid and hammer) then
+		return
+	end
+	humanoid:EquipTool(hammer)
+	task.wait(0.25)
+	-- from inside, a swing only counts when you are pressed right up against the wall
+	wish = flat(beside(side, 8) - beside(side, -3)).Unit
+	task.wait(0.4)
+	for _ = 1, 14 do
+		if not (running and enabled and inVault()) or attribute("VaultLock") then
+			break
+		end
+		hammer:Activate()
+		task.wait(0.05)
+		hammer:Deactivate()
+		task.wait(0.45)
+	end
+	wish = nil
+	if attribute("VaultLock") then
+		return
+	end
+	walk(beside(side, 8), 3, 3)
+	note(inVault() and "walled in, could not break out" or "broke out of the closed vault")
+end
+
 local function escape(plot)
 	busy = true
 	local started, tries = os.clock(), 0
@@ -1476,12 +1542,7 @@ local function escape(plot)
 		elseif stage == "Blown" then
 			task.wait(0.1) -- the hole shows up a moment later
 		else
-			say("no lockdown, leaving through the wall")
-			for side in SIDES do
-				if inVault() and walk(beside(side, -6), 3, 2) then
-					walk(beside(side, 8), 3, 2)
-				end
-			end
+			breakOut()
 		end
 		task.wait()
 	end
@@ -1647,6 +1708,15 @@ local function partOf(player)
 	return character and character:FindFirstChild("HumanoidRootPart")
 end
 
+local friends = {} -- player -> is a friend
+local function friend(player)
+	if friends[player] == nil then
+		local ok, yes = pcall(me.IsFriendsWith, me, player.UserId)
+		friends[player] = ok and yes == true
+	end
+	return friends[player]
+end
+
 local function lookForThief()
 	local plot = myPlot()
 	if not plot then
@@ -1672,6 +1742,9 @@ local function lookForThief()
 				if (part.Position - spot).Magnitude < 12 then
 					return player
 				end
+			end
+			if inside(plot, part) and not friend(player) then -- your doors are locked, so they broke in
+				return player
 			end
 		end
 	end
@@ -1740,6 +1813,27 @@ end
 
 ------------------------------------------------------------------ what next
 
+-- waits next to your best stand, so nobody gets far with it
+local function guard(plot)
+	local best
+	for _, stand in stands(plot) do
+		if stand.full and (not best or stand.rate > best.rate) then
+			best = stand
+		end
+	end
+	local root = body()
+	if not (best and root) then
+		return
+	end
+	if not inside(plot) or flat(root.Position - best.pad.Position).Magnitude > 14 then
+		say("going back to guard")
+		if goHome(plot) then
+			visit(best)
+		end
+	end
+	say("guarding your base")
+end
+
 local function think()
 	busy, chasing, onLadder = false, false, false
 	local plot = myPlot()
@@ -1770,8 +1864,9 @@ local function think()
 		recover(plot)
 		return
 	end
-	if inVault() and attribute("VaultLock") then
-		escape(plot) -- locked in
+	local _, open = offers(math.huge, -1)
+	if inVault() and (attribute("VaultLock") or not open or not (on.Vault and wantVault(plot))) then
+		escape(plot) -- never hang around in there
 		return
 	end
 	if hunted() then
@@ -1832,6 +1927,10 @@ local function think()
 	end
 	if on.Vault and wantVault(plot) then
 		heist(plot)
+		return
+	end
+	if on.Defend then
+		guard(plot)
 		return
 	end
 	say(on.Vault and "nothing worth taking, waiting for restock" or "waiting for cash")
