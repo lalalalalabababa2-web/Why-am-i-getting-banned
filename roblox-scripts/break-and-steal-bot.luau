@@ -1,4 +1,4 @@
--- Break and Steal bot v1.1 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.2 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -1334,13 +1334,28 @@ local function leaveRoof(plot, roof)
 	if not root or root.Position.Y < roof then
 		return
 	end
-	local way = flat(front - root.Position).Unit
-	local landing = root.Position + way * 35
-	say("on the roof, waiting for the guard to walk off")
-	waitFor(12, function()
-		local guard = guardRoot()
-		return not enabled or not carrying() or not guard or flat(guard.Position - landing).Magnitude > 55
+	local way = flat(front - interior.Position).Unit
+	local edge = interior.Position + way * 19
+	say("crossing the roof")
+	walk(edge, 1.5, 4, function()
+		local at = body()
+		return at ~= nil and at.Position.Y > roof - 5
 	end)
+	root = body()
+	if not root or root.Position.Y < roof then
+		return
+	end
+	-- He runs 30 to 38 after you and you run 29 or less with loot. He walks a circle 44 studs around the vault,
+	-- so the head start is only big enough while he is on the far side.
+	say("on the roof, waiting for the guard to walk off")
+	waitFor(30, function()
+		local guard = guardRoot()
+		return not enabled or not carrying() or not guard or flat(guard.Position - edge).Magnitude > 59
+	end)
+	root = body()
+	if not root then
+		return
+	end
 	say("running home")
 	walk(root.Position + way * 60, 4, 5, function()
 		local at = body()
