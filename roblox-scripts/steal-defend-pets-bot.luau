@@ -1,10 +1,11 @@
--- Steal & Defend Pets bot v2.9 (Roblox place 96713292621821, Luau, any executor, touch screen)
+-- Steal & Defend Pets bot v3.0 (Roblox place 96713292621821, Luau, any executor, touch screen)
 -- Plays by itself: buys the best wild pet you can afford, puts it on a stand, collects cash and locks the base.
 -- Defend: chases whoever takes your pet and hits them with your bat. Steal: hacks a base's laser door and brings
 -- its best pet home, walking around traps and
 -- jumping to dodge cannons, traps and bats. Rebirth: rebirths when it pays off, and buys the land, bat and upgrades it asks for.
 -- Sell: sells bag pets that are worse than everything on your stands.
 -- Build: places Pet Stands from your bag, rolls for defenses and traps, buys the affordable ones and places them.
+-- Jump: hops all the time in other bases, on the way home with a pet and while chasing.
 -- Steal from: tap to choose one player, or Auto. It buys the Speed Coil and runs with it: the speed the game allows.
 -- It walks, holds the game's own prompts and taps the screen: no remotes, no hooks. It never outbids players and
 -- never presses a Robux button. Drag the panel anywhere; - shrinks it to one button, X twice closes it.
@@ -48,6 +49,9 @@ local REBIRTH = {
 local on = env.__pet_bot_on or { Defend = true, Steal = true, Rebirth = true, Sell = true }
 if on.Build == nil then
 	on.Build = true
+end
+if on.Jump == nil then
+	on.Jump = true
 end
 env.__pet_bot_on = on
 
@@ -337,8 +341,8 @@ local function coil(humanoid, character, far)
 end
 
 -- a jump over a railing ends in the water, so look where it would land
-local function dryAhead(from, way)
-	for far = 3, 12, 3 do
+local function dryAhead(from, way, reach)
+	for far = 3, reach or 12, 3 do
 		local ground = workspace:Raycast(from + way * far + Vector3.new(0, 3, 0), Vector3.new(0, -12, 0), sight)
 		if not ground or ground.Instance.Name == "Water" then
 			return false
@@ -431,8 +435,12 @@ local function goTo(where, near, seconds, wanted)
 			end
 		end
 		coil(humanoid, character, flat(target - here).Magnitude)
-		if wish and me:GetAttribute("StealName") and hunted(root) and dryAhead(here, wish) then
-			humanoid.Jump = true -- a bat swings below you
+		local carrying = me:GetAttribute("StealName") ~= nil
+		local gap = flat(target - here).Magnitude
+		-- a bat or a bite goes below you; stay down for the last steps and wherever a jump could end in the water
+		if wish and ((carrying and (on.Jump or hunted(root))) or (on.Jump and defending and gap > 16)) and gap > 8
+			and dryAhead(here, wish, humanoid.WalkSpeed * 0.6) then
+			humanoid.Jump = true
 		end
 
 		if now - straightAt > 0.2 then
@@ -1021,7 +1029,7 @@ local function holdable()
 	return false
 end
 
-local GUARDS = 6 -- Auto leaves bases alone that have more cannons, dogs and traps than this
+local GUARDS = 9 -- Auto leaves bases alone that have more cannons, dogs and traps than this
 
 -- the base you picked with the "Steal from" button, or nil for Auto
 local function chosen()
@@ -1048,7 +1056,7 @@ local function bestSteal(lowest)
 		local player = owner and Players:GetPlayerByUserId(owner)
 		-- cannons, dogs and traps throw you out, so a well defended base is worth less
 		local guards = guardsOf(plot)
-		local ease = 1 / (1 + guards) ^ 1.5
+		local ease = 1 / (1 + guards * 0.35)
 		if (revenge[owner or 0] or 0) > os.clock() then
 			ease *= 4
 		end
@@ -1296,25 +1304,74 @@ local function mapBase(plot, from)
 		end
 	end
 
-	-- the way to a place as corner points, and what it costs
-	return function(goal)
-		local at = origin:PointToObjectSpace(goal)
-		local x, z = math.floor(at.X / CELL + 0.5), math.floor(at.Z / CELL + 0.5)
-		local k = key(x, z)
-		if not cost[k] then
-			return nil
-		end
-		local list, cell, lastX, lastZ = { goal }, back[k], nil, nil
-		local fromX, fromZ = x, z
+	-- the way to a cell as corner points
+	local function wayTo(x, z)
+		local list = { origin:PointToWorldSpace(Vector3.new(x * CELL, 3, z * CELL)) }
+		local cell, lastX, lastZ = back[key(x, z)], nil, nil
 		while cell do
-			local dx, dz = cell[1] - fromX, cell[2] - fromZ
+			local dx, dz = cell[1] - x, cell[2] - z
 			if lastX and (dx ~= lastX or dz ~= lastZ) then
-				table.insert(list, 1, origin:PointToWorldSpace(Vector3.new(fromX * CELL, 3, fromZ * CELL)))
+				table.insert(list, 1, origin:PointToWorldSpace(Vector3.new(x * CELL, 3, z * CELL)))
 			end
-			lastX, lastZ, fromX, fromZ = dx, dz, cell[1], cell[2]
+			lastX, lastZ, x, z = dx, dz, cell[1], cell[2]
 			cell = back[cell[3]]
 		end
-		return list, cost[k]
+		return list
+	end
+
+	local stands = {}
+	for _, piece in kids(plot, "Builds") do
+		local at, halfX, halfZ = footprint(piece, origin)
+		if at and piece.Name == "Pet Stand" and piece:GetAttribute("Pet") then
+			table.insert(stands, { piece, at, halfX, halfZ })
+		end
+	end
+	local function edge(stand, x, z)
+		local dx = math.max(math.abs(x * CELL - stand[2].X) - stand[3], 0)
+		local dz = math.max(math.abs(z * CELL - stand[2].Z) - stand[4], 0)
+		return math.sqrt(dx * dx + dz * dz)
+	end
+
+	-- The game lets you grab from 8 studs beside a stand, takes the closest one, and wants to see it. So: the cheapest
+	-- cell where this stand is clearly the closest and nothing solid is in between.
+	return function(piece)
+		local mine
+		for _, stand in stands do
+			mine = stand[1] == piece and stand or mine
+		end
+		local cells = {}
+		for k in mine and done or {} do
+			local x = math.floor(k / 1000 + 0.5)
+			local z = k - x * 1000
+			local far = edge(mine, x, z)
+			if far <= 6 and math.abs(z * CELL) <= 27 and not (price[k] and price[k] > 0) then
+				local clear = true
+				for _, stand in stands do
+					if stand ~= mine and edge(stand, x, z) < far + 2.7 then
+						clear = false
+						break
+					end
+				end
+				if clear then
+					table.insert(cells, { x, z, cost[k] })
+				end
+			end
+		end
+		table.sort(cells, function(a, b)
+			return a[3] < b[3]
+		end)
+		local top = mine and piece:GetPivot().Position + Vector3.new(0, 2, 0)
+		sight.FilterDescendantsInstances = { me.Character, piece }
+		for i = 1, math.min(#cells, 40) do
+			local cell = cells[i]
+			local eye = origin:PointToWorldSpace(Vector3.new(cell[1] * CELL, 0, cell[2] * CELL))
+			eye = Vector3.new(eye.X, from.Y, eye.Z)
+			local hit = workspace:Raycast(eye, top - eye, sight)
+			if not (hit and hit.Instance.CanCollide) then
+				return wayTo(cell[1], cell[2]), cell[3]
+			end
+		end
+		return nil
 	end, danger
 end
 
@@ -1345,16 +1402,19 @@ local function shouldJump(root, humanoid, danger, way)
 			return false -- stay down until right in front of it
 		end
 	end
+	if danger.grabbing then
+		return false -- the grab needs you close to the ground
+	end
 	for _, gun in danger.guns do
 		if flat(at - gun[1]).Magnitude < gun[2] + 2 then
 			return true
 		end
 	end
-	return false
+	return on.Jump
 end
 
 -- walks a list of corner points as fast as the game allows; false when it gets stuck
-local function runAlong(list, wanted, danger)
+local function runAlong(list, wanted, danger, arrived)
 	for i, point in list do
 		local mark, markAt = nil, 0
 		while true do
@@ -1362,6 +1422,9 @@ local function runAlong(list, wanted, danger)
 			if not (root and running and enabled) or not wanted() or (alarm and not me:GetAttribute("StealName")) then
 				wish = nil
 				return false
+			end
+			if arrived then
+				arrived(root)
 			end
 			local off = flat(point - root.Position)
 			if off.Magnitude < 1.7 then
@@ -1378,7 +1441,7 @@ local function runAlong(list, wanted, danger)
 			coil(humanoid, character, off.Magnitude)
 			wish = off.Unit
 			-- not for the last steps, so it lands on the pad instead of past it
-			if danger and (i < #list or off.Magnitude > 9) and shouldJump(root, humanoid, danger, wish)
+			if danger and (i < #list or off.Magnitude > 9 or danger.leaving) and shouldJump(root, humanoid, danger, wish)
 				or me:GetAttribute("StealName") and hunted(root) then
 				humanoid.Jump = true
 			end
@@ -1405,17 +1468,18 @@ local function choosePet(plot, lowest, from)
 		local pad = pet and stand:FindFirstChild("MoneyPad", true)
 		local value = pet and worth(pet, stand:GetAttribute("PetMutation")) or 0
 		if pad and value > lowest * 1.01 and not stand:GetAttribute("StolenBy") and not skipped(stand) then
-			local way, cost = route(pad.Position)
+			local way, cost = route(stand)
 			if way then
 				local hurt = chase
 				for _, piece in kids(plot, "Builds") do
 					local gun = TURRET[piece.Name]
-					if gun and flat(piece:GetPivot().Position - pad.Position).Magnitude < gun[1] then
+					local at = piece:GetPivot().Position
+					if gun and math.min(flat(at - way[#way]).Magnitude, flat(at - from).Magnitude) < gun[1] then
 						hurt += gun[2]
 					end
 				end
-				local seconds = cost / 37 + 1.2 + cost / 27
-				local score = value * math.clamp(1.4 - hurt * seconds / 100, 0.1, 1)
+				local seconds = cost / 37 + 0.8 + cost / 27
+				local score = value * math.clamp(1.5 - hurt * seconds / 100, 0.1, 1)
 				if not best or score > bestScore then
 					best, bestScore = { stand = stand, pad = pad, name = pet, way = way, danger = danger }, score
 				end
@@ -1423,8 +1487,8 @@ local function choosePet(plot, lowest, from)
 		end
 	end
 	if best then
-		local at = origin:PointToObjectSpace(best.pad.Position)
-		note(string.format("going for %s at %d, %d, %d corners", best.name, at.X, at.Z, #best.way))
+		local at = origin:PointToObjectSpace(best.way[#best.way])
+		note(string.format("going for %s from %d, %d, %d corners", best.name, at.X, at.Z, #best.way))
 	end
 	return best
 end
@@ -1460,11 +1524,48 @@ local function steal(target)
 			end
 			say("grabbing " .. target.name)
 			rush = true
-			local there = pick and runAlong(pick.way, good, pick.danger)
+			local pressed = false
+			local there = pick and runAlong(pick.way, good, pick.danger, function(here)
+				-- land before the grab, then hold the prompt while still running
+				if flat(stand:GetPivot().Position - here.Position).Magnitude < 32 then
+					pick.danger.grabbing = true
+				end
+				local prompt = not pressed and promptNear("StealPrompt", stand:GetPivot().Position, 5)
+				if prompt then
+					pressed = true
+					task.spawn(function()
+						hold(prompt, 1)
+					end)
+				end
+			end)
 			rush = false
-			if there or goTo(function()
+			if pressed then
+				waitFor(0.9, function()
+					return me:GetAttribute("StealName") ~= nil
+				end)
+			end
+			if pick then
+				pick.danger.grabbing, pick.danger.leaving = false, true
+			end
+			local function leave()
+				if pick then -- out the way it came in
+					say("carrying it home")
+					local out = { door }
+					for i = 1, #pick.way - 1 do
+						table.insert(out, 1, pick.way[i])
+					end
+					runAlong(out, function()
+						return me:GetAttribute("StealName") ~= nil
+					end, pick.danger)
+				end
+				carryHome()
+				won = me:GetAttribute("StealEnd") == "home"
+			end
+			if me:GetAttribute("StealName") then
+				leave()
+			elseif there or goTo(function()
 				return pad.Parent and pad.Position
-			end, 1.5, 20, good) then
+			end, pick and 9 or 1.5, 20, good) then
 				local _, now = body()
 				if now then
 					now:UnequipTools()
@@ -1482,18 +1583,7 @@ local function steal(target)
 					if waitFor(1, function()
 						return me:GetAttribute("StealName") ~= nil
 					end) then
-						if pick then -- out the way it came in
-							say("carrying it home")
-							local out = { door }
-							for i = 1, #pick.way - 1 do
-								table.insert(out, 1, pick.way[i])
-							end
-							runAlong(out, function()
-								return me:GetAttribute("StealName") ~= nil
-							end, pick.danger)
-						end
-						carryHome()
-						won = me:GetAttribute("StealEnd") == "home"
+						leave()
 						break
 					end
 				end
@@ -2140,8 +2230,17 @@ local function roll(plot, lowest)
 	note("rolled " .. rolls .. " times")
 end
 
+local lastRoll = os.clock()
+
 -- true when it did something
 local function build(plot, lowest, atHome, money, target)
+	-- there is always something to buy or steal, so after a while rolling for the rebirth gets its turn anyway
+	if seek.Builds and money >= 1e5 and os.clock() - lastRoll > 120 then
+		lastRoll = os.clock()
+		roll(plot, math.huge)
+		lastRoll = os.clock()
+		return true
+	end
 	if not atHome then
 		return false
 	end
@@ -2322,12 +2421,13 @@ close = button("X", 0, 30, function()
 		close.Text = "X"
 	end)
 end)
-for i, name in { "Defend", "Steal", "Rebirth", "Sell", "Build" } do
+for i, name in { "Defend", "Steal", "Rebirth", "Sell", "Build", "Jump" } do
 	local b
-	b = button(name, (i - 1) * 58, 54, function()
+	b = button(name, (i - 1) * 48, 46, function()
 		on[name] = not on[name]
 		b.TextColor3 = on[name] and GREEN or GRAY
 	end, 33, 25)
+	b.TextSize = 11
 	b.TextColor3 = on[name] and GREEN or GRAY
 end
 
