@@ -1,4 +1,4 @@
--- Steal & Defend Pets bot v2 (Roblox place 96713292621821, Luau, any executor, touch screen)
+-- Steal & Defend Pets bot v2.1 (Roblox place 96713292621821, Luau, any executor, touch screen)
 -- Plays by itself: buys the best wild pet you can afford, puts it on a stand, collects cash and locks the base.
 -- Defend: chases whoever takes your pet and hits them with your bat. Steal: hacks a base's laser door and brings
 -- its best pet home. Rebirth: rebirths when it pays off, and buys the land, bat and upgrades it asks for.
@@ -356,48 +356,98 @@ end
 
 ------------------------------------------------------------------ screen taps
 
-local touch
+local input
 pcall(function()
-	touch = game:GetService("VirtualInputManager")
+	input = game:GetService("VirtualInputManager")
 end)
 local offset = GuiService:GetGuiInset()
+local log = {} -- what the bot found out about this phone, for debugging
+env.__pet_bot_log = log
 
-local function tapAt(x, y)
-	return pcall(function()
-		touch:SendTouchEvent(FINGER, 0, x, y)
-		task.wait(0.04)
-		touch:SendTouchEvent(FINGER, 2, x, y)
-	end)
+local function note(text)
+	if #log < 200 then
+		table.insert(log, string.format("%.1f %s", os.clock(), text))
+	end
 end
 
--- learns how far taps land from where buttons say they are (the top bar shifts them on some phones)
-local measured = false
-local function calibrate()
-	if measured then
-		return true
+-- three ways to tap; executors differ in which ones reach the game
+local WAYS = {
+	touch = function(x, y)
+		input:SendTouchEvent(FINGER, 0, x, y)
+		task.wait(0.04)
+		input:SendTouchEvent(FINGER, 2, x, y)
+	end,
+	mouse = function(x, y)
+		input:SendMouseButtonEvent(x, y, 0, true, game, 1)
+		task.wait(0.04)
+		input:SendMouseButtonEvent(x, y, 0, false, game, 1)
+	end,
+	key = function(code)
+		input:SendKeyEvent(true, code, false, game)
+		task.wait(0.04)
+		input:SendKeyEvent(false, code, false, game)
+	end,
+}
+
+local way, keys = nil, false -- the tap that works here, and whether key presses work
+
+local function tapAt(x, y)
+	local ok, problem = pcall(WAYS[way], x, y)
+	if not ok then
+		note(way .. " failed: " .. tostring(problem))
 	end
+	return ok
+end
+
+-- finds a tap that reaches the game and how far it lands from where buttons say they are
+local checked = false
+local function calibrate()
+	if checked then
+		return
+	end
+	checked = true
 	local aim = workspace.CurrentCamera.ViewportSize * Vector2.new(0.68, 0.3)
-	local landed
-	local connection = UserInputService.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.Touch then
-			local at = Vector2.new(input.Position.X, input.Position.Y)
+	local landed, pressed
+	local connection = UserInputService.InputBegan:Connect(function(item)
+		local kind = item.UserInputType
+		if item.KeyCode == Enum.KeyCode.Home then
+			pressed = true
+		elseif kind == Enum.UserInputType.Touch or kind == Enum.UserInputType.MouseButton1 then
+			local at = Vector2.new(item.Position.X, item.Position.Y)
 			if math.abs(at.X - aim.X) < 5 and math.abs(at.Y - aim.Y) < 90 then
 				landed = at
 			end
 		end
 	end)
-	tapAt(aim.X, aim.Y)
-	task.wait(0.15)
-	connection:Disconnect()
-	if landed then
-		offset, measured = aim - landed, true
+	for _, name in { "touch", "mouse" } do
+		way = name
+		tapAt(aim.X, aim.Y)
+		task.wait(0.2)
+		note(name .. (landed and " works" or " does not arrive"))
+		if landed then
+			offset = aim - landed
+			break
+		end
+		way = nil
 	end
-	return measured
+	local ok, problem = pcall(WAYS.key, Enum.KeyCode.Home)
+	task.wait(0.2)
+	keys = pressed == true
+	note("key " .. (keys and "works" or "does not arrive " .. (ok and "" or tostring(problem))))
+	connection:Disconnect()
 end
 
 local function press(item)
 	local spot, size = item.AbsolutePosition, item.AbsoluteSize
-	if size.X < 4 or size.Y < 4 or not calibrate() then
+	if size.X < 4 or size.Y < 4 then
+		return false
+	end
+	calibrate()
+	if not way then
+		if firesignal then
+			note("pressing " .. item.Name .. " directly")
+			return pcall(firesignal, item.Activated)
+		end
 		return false
 	end
 	local p, ps = panel.AbsolutePosition, panel.AbsoluteSize
@@ -808,6 +858,9 @@ local function bestSteal(lowest)
 		local owner = plot:GetAttribute("OwnerUserId")
 		local failed = fails[plot.Name]
 		local player = owner and Players:GetPlayerByUserId(owner)
+		-- cannons, dogs and traps throw you out, so a well defended base is worth less
+		local guards = (plot:GetAttribute("BuiltDefenses") or 0) + (plot:GetAttribute("BuiltTraps") or 0)
+		local ease = 1 / (1 + guards) ^ 1.5
 		-- brand new players are protected by the game
 		local new = player and (player:GetAttribute("Rebirths") or 0) == 0 and (plot:GetAttribute("Income") or 0) <= 100
 		if owner and owner ~= me.UserId and not new and not locked(plot, now) and not (player and isFriend(player))
@@ -816,7 +869,7 @@ local function bestSteal(lowest)
 				local pet = stand.Name == "Pet Stand" and stand:GetAttribute("Pet")
 				if pet and not stand:GetAttribute("StolenBy") and not skipped(stand) and (stand:GetAttribute("PetPlacedAt") or 0) < now then
 					local value = worth(pet, stand:GetAttribute("PetMutation"))
-					local score = value / (1 + (failed and failed.times or 0))
+					local score = value * ease / (1 + (failed and failed.times or 0))
 					if value > lowest * BETTER and (not best or score > bestScore) then
 						best, bestScore = { plot = plot, stand = stand, value = value, name = pet }, score
 					end
@@ -882,8 +935,13 @@ local function playHack(door)
 			local off = at + speed * frame * 0.5 - 0.5
 			if math.abs(speed) < 4 and math.abs(off) < 0.012 + math.abs(speed) * frame * 0.55 and now - tapped > 0.3 then
 				tapped = now
+				note(string.format("hack tap at %.2f", at))
 				task.spawn(function()
-					tapAt(free.X, free.Y)
+					if way then
+						tapAt(free.X, free.Y)
+					else
+						pcall(WAYS.key, Enum.KeyCode.E) -- the minigame also listens to this key
+					end
 				end)
 			end
 		end
@@ -902,6 +960,10 @@ end
 local function hack(entry)
 	local door = entry.door
 	say("hacking the door")
+	calibrate()
+	if not way and not keys then
+		return false -- nothing can play the minigame here
+	end
 	if not goTo(function()
 		return door.Parent and entry.spot
 	end, 1.5, 40) then
@@ -1001,6 +1063,7 @@ local function steal(target)
 		fails[plot.Name] = nil
 	elseif not alarm then
 		local times = (fails[plot.Name] and fails[plot.Name].times or 0) + 1
+		note("steal failed at " .. plot.Name .. ", stage: " .. main.Text)
 		fails[plot.Name] = { times = times, till = os.clock() + math.min(60 * times, 300) }
 	end
 end
@@ -1080,12 +1143,14 @@ local function sellJunk(list)
 	say("selling weak pets")
 	local gui = openShop("SellShopPrompt", "Sell Shop")
 	if not gui then
+		note("sell shop did not open")
 		return
 	end
 	task.wait(0.4)
 	local rows = child(gui, "Main", "MainFrame", "List")
 	for _, t in list do
 		local name = string.gsub(t.tool.Name, " x%d+$", "")
+		note("sell row " .. name .. (rows and rows:FindFirstChild(name) and " found" or " missing"))
 		local quiet = 0
 		for _ = 1, 40 do
 			local row = rows and rows:FindFirstChild(name)
@@ -1110,6 +1175,7 @@ local function buyBat(name)
 	say("buying the " .. name)
 	local gui = openShop("GearShopPrompt", "Gear Shop")
 	if not gui then
+		note("gear shop did not open")
 		return
 	end
 	task.wait(0.4)
@@ -1117,8 +1183,8 @@ local function buyBat(name)
 	local item = child(list, name, "Main", "Options", "Buttons", "Buy")
 	local label = child(item, "Label")
 	local price = label and cash(label.Text)
-	-- the Robux button sits beside this one, so only press with a measured tap and enough cash
-	if price and item.Visible and price <= moneyValue.Value and scrollTo(list, item) and calibrate() then
+	-- the Robux button sits beside this one, so only press with enough cash
+	if price and item.Visible and price <= moneyValue.Value and scrollTo(list, item) then
 		press(item)
 		task.wait(0.6)
 	end
@@ -1362,7 +1428,7 @@ local function think()
 	-- 4: the best pet on the island, or a better one in somebody's base
 	local list, walking = slots(stands, tools)
 	local target = bestBuy(root, humanoid, list[1] or 0)
-	local prize = on.Steal and holdable() and bestSteal(list[1] or 0)
+	local prize = on.Steal and holdable() and not (checked and not way and not keys) and bestSteal(list[1] or 0)
 	if prize and not (target and worth(target:GetAttribute("Pet"), target:GetAttribute("Mutation")) >= prize.value) then
 		steal(prize)
 		return
