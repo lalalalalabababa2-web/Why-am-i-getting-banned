@@ -1,4 +1,4 @@
--- Break and Steal bot v1.14 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.15 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.14"
+local VERSION = "v1.15"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1118,8 +1118,50 @@ local function half(side)
 	return math.abs(d.X) * HALF.X + math.abs(d.Z) * HALF.Z
 end
 
-local function beside(side, far) -- a spot `far` studs outside a wall
-	local spot = interior.CFrame:PointToWorldSpace(SIDES[side] * (half(side) + far))
+-- The hole is where somebody swung, not in the middle of the wall. The game fills the rest of the wall with small
+-- blockers, so the widest gap between them at chest height is the way in.
+local function holeAt(side)
+	local plates = workspace:FindFirstChild("VaultPlate_Local")
+	local plate = plates and plates:FindFirstChild(side)
+	if not plate then
+		return 0
+	end
+	local axis = side == "Back" and "Z" or "X"
+	local floor, edge = -HALF.Y, HALF[axis] - 1.5
+	local solid = {}
+	for _, part in plate:GetDescendants() do
+		if part.Name == "WallBlocker" and part:IsA("BasePart") and part.CanCollide then
+			local at = interior.CFrame:PointToObjectSpace(part.Position)
+			if at.Y > floor + 1 and at.Y < floor + 5 then
+				local long = math.max(part.Size.X, part.Size.Z) / 2
+				table.insert(solid, { at[axis] - long, at[axis] + long })
+			end
+		end
+	end
+	if #solid == 0 then
+		return 0
+	end
+	table.sort(solid, function(a, b)
+		return a[1] < b[1]
+	end)
+	table.insert(solid, { edge, edge })
+	local from, low, high = -edge, 0, 0
+	for _, piece in solid do
+		if piece[1] - from > high - low then
+			low, high = from, piece[1]
+		end
+		from = math.max(from, piece[2])
+	end
+	if high - low < 3 then
+		return 0
+	end
+	-- there is a small ramp in front of the middle, so use the part of the gap closest to it
+	return high - low < 5 and (low + high) / 2 or math.clamp(0, low + 2.5, high - 2.5)
+end
+
+local function beside(side, far, shift) -- a spot `far` studs outside a wall
+	local along = side == "Back" and Vector3.new(0, 0, shift or 0) or Vector3.new(shift or 0, 0, 0)
+	local spot = interior.CFrame:PointToWorldSpace(SIDES[side] * (half(side) + far) + along)
 	return Vector3.new(spot.X, interior.Position.Y - HALF.Y + 2, spot.Z)
 end
 
@@ -1293,12 +1335,12 @@ local function vaultGone()
 end
 
 -- from wall to wall on a ring outside the vault, so its corners are never in the way
-local function toSide(side)
+local function toSide(side, shift)
 	local root = body()
 	if not root then
 		return false
 	end
-	local goal = interior.CFrame:PointToObjectSpace(beside(side, 4.5))
+	local goal = interior.CFrame:PointToObjectSpace(beside(side, 4.5, shift))
 	for _ = 1, 5 do
 		root = body()
 		if not root or not (running and enabled) then
@@ -1321,8 +1363,8 @@ local function toSide(side)
 		end, 4, 5)
 	end
 	return goTo(function()
-		return beside(side, 4.5)
-	end, 2.5, 30)
+		return beside(side, 4.5, shift)
+	end, shift and 1.2 or 2.5, 30)
 end
 
 local function breakIn()
@@ -1335,11 +1377,19 @@ local function breakIn()
 			return nil
 		end
 		local _, open = offers(math.huge, -1)
+		if open and hits == 0 and flat(interior.Position - root.Position).Magnitude > 55 then
+			say("somebody opened the vault, going there") -- it closes again after a while, so look once more up close
+			goTo(function()
+				return interior.Position
+			end, 50, 20)
+			continue
+		end
 		if open then
 			if hits > 0 then
 				note(string.format("%s vault open after %d swings", tostring(vault:GetAttribute("WeatherTrait") or "normal"), hits))
 			end
-			return side or bestSide(root.Position)
+			local hole = vault:GetAttribute("OpenSide") -- may be somebody else's
+			return SIDES[hole] and hole or side or bestSide(root.Position)
 		end
 		if not side then
 			side, hits = bestSide(root.Position), 0
@@ -1551,8 +1601,9 @@ local function breakOut()
 		return root ~= nil and flat(beside(a, 0) - root.Position).Magnitude < flat(beside(b, 0) - root.Position).Magnitude
 	end)
 	for _, side in order do
-		if inVault() and not attribute("VaultLock") and walk(beside(side, -6), 3, 2) then
-			walk(beside(side, 8), 3, 2)
+		local shift = holeAt(side)
+		if inVault() and not attribute("VaultLock") and walk(beside(side, -6, shift), 3, 2) then
+			walk(beside(side, 8, shift), 3, 2)
 		end
 	end
 	local side = order[outTries % #order + 1] -- another wall when the last one would not break
@@ -1703,20 +1754,23 @@ local function heist(plot)
 		vaultRest = os.clock() + 10
 		return
 	end
-	local side = breakIn()
-	if not side then
-		vaultRest = math.max(vaultRest, os.clock() + 5)
-		return
-	end
-	-- through the hole; when someone else made it, try the other walls too
-	for _, name in { side, "Back", "Left", "Right" } do
-		if inVault() then
+	for try = 1, 3 do
+		local side = breakIn()
+		if not side then
+			vaultRest = math.max(vaultRest, os.clock() + 5)
+			return
+		end
+		local shift = holeAt(side)
+		say("going in")
+		if side ~= ladderSide() and toSide(side, shift) then
+			walk(beside(side, -7, shift), 2.5, 3)
+		end
+		local root = body()
+		if inVault() or hunted() or not root then
 			break
 		end
-		say("going in")
-		if name ~= ladderSide() and toSide(name) then
-			walk(beside(name, -7), 2.5, 3)
-		end
+		local at = interior.CFrame:PointToObjectSpace(root.Position)
+		note(string.format("try %d: missed the hole at %.0f in the %s wall, I am at %.0f, %.0f", try, shift, side, at.X, at.Z))
 	end
 	if not inVault() then
 		if not hunted() then
