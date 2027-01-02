@@ -1,4 +1,4 @@
--- Break and Steal bot v1.3 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.5 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -426,12 +426,17 @@ local function hold(prompt, ok)
 	if not (SAFE[prompt.ActionText] and prompt.Enabled) or prompt:GetAttribute("PriceKey") then
 		return false
 	end
+	-- next to each other, only the nearest prompt reacts; this one should react too while it is held
+	local before = prompt.Exclusivity
+	prompt.Exclusivity = Enum.ProximityPromptExclusivity.AlwaysShow
+	task.wait(0.1)
 	prompt:InputHoldBegin()
 	local till = os.clock() + prompt.HoldDuration + 0.15
 	while os.clock() < till and prompt.Parent and SAFE[prompt.ActionText] and not (ok and ok()) do
 		task.wait()
 	end
 	prompt:InputHoldEnd()
+	prompt.Exclusivity = before
 	return true
 end
 
@@ -810,7 +815,7 @@ local function placeTurret(plot, pad, kind)
 		return pad.Position
 	end, 2, 15) then
 		-- only the PLACE sign: the one over a broken turret asks for Robux
-		for _, nudge in { Vector2.new(0, 0), Vector2.new(0, -GuiService:GetGuiInset().Y) } do
+		for try = 1, 3 do
 			if select.Visible then
 				break
 			end
@@ -824,6 +829,13 @@ local function placeTurret(plot, pad, kind)
 			end
 			for _, item in sign:GetDescendants() do
 				if item:IsA("GuiButton") and item.Visible then
+					local inset = GuiService:GetGuiInset()
+					local nudge = Vector2.new(0, try == 2 and -inset.Y or 0)
+					if try == 3 then -- where the sign is in the world
+						local at = workspace.CurrentCamera:WorldToScreenPoint(pad.Position + sign.StudsOffset)
+						nudge = Vector2.new(at.X, at.Y) - item.AbsolutePosition - item.AbsoluteSize / 2
+					end
+					note(string.format("turret sign at %d, %d, size %d, try %d", item.AbsolutePosition.X, item.AbsolutePosition.Y, item.AbsoluteSize.X, try))
 					press(item, nudge)
 					break
 				end
@@ -1043,11 +1055,22 @@ local function seen(spot)
 end
 
 -- the wall that stays out of his sight the longest: he walks a circle around the vault
+local function ladderSide() -- the ladder stands against one wall, so a hole there leads nowhere
+	local ladder = vault:FindFirstChild("Ladder")
+	local at = ladder and interior.CFrame:PointToObjectSpace(ladder:GetPivot().Position)
+	for side, d in SIDES do
+		if at and at:Dot(d) > half(side) * 0.6 then
+			return side
+		end
+	end
+	return nil
+end
+
 local lastGuard, turning = nil, 1
 local function bestSide(from)
 	local guard = guardRoot()
 	if not guard then
-		return "Back"
+		return ladderSide() == "Back" and "Right" or "Back"
 	end
 	local at = interior.CFrame:PointToObjectSpace(guard.Position)
 	local angle = math.atan2(at.Z, at.X)
@@ -1061,7 +1084,11 @@ local function bestSide(from)
 	local travel = flat(interior.Position - from).Magnitude / 40
 	local ahead = angle + turning * math.clamp(0.25 * (travel + 2.5), 0, 2.5)
 	local best, bestScore
+	local blocked = ladderSide()
 	for side, d in SIDES do
+		if side == blocked then
+			continue
+		end
 		local score = -Vector3.new(math.cos(ahead), 0, math.sin(ahead)):Dot(d)
 		if not best or score > bestScore then
 			best, bestScore = side, score
@@ -1077,6 +1104,24 @@ local function kilos(model)
 	return n and tonumber(n) * (string.upper(unit) == "T" and 1000 or 1) or nil
 end
 
+-- How fast loot makes you (share of 34) and the guard, by rarity. He starts about 70 studs behind when the roof
+-- trick works, so from Legendary up he always catches you before you are home.
+local PACE = { EPIC = { 0.8, 36 }, LEGENDARY = { 0.75, 37 }, MYTHIC = { 0.7, 37 }, SECRET = { 0.65, 38 },
+	CELESTIAL = { 0.65, 38 }, INFERNAL = { 0.65, 38 } }
+
+local function canCarryHome(model)
+	local plot = myPlot()
+	local front = plot and doorway(plot)
+	for _, label in model:GetDescendants() do
+		local pace = label:IsA("TextLabel") and PACE[string.upper(label.Text)]
+		if pace and front then
+			local way = flat(front - interior.Position).Magnitude - 10
+			return (pace[2] / (34 * pace[1]) - 1) * way < 66
+		end
+	end
+	return true
+end
+
 -- loot in the vault that fits in the bag, best first
 local function offers(room, least)
 	local list, open = {}, false
@@ -1085,7 +1130,7 @@ local function offers(room, least)
 		if prompt then
 			open = open or prompt.Enabled
 			local kg, rate = kilos(model), model:GetAttribute("Cps") or 0
-			if kg and kg <= room and (resting[model] or 0) < os.clock() and rate > least then
+			if kg and kg <= room and (resting[model] or 0) < os.clock() and rate > least and canCarryHome(model) then
 				table.insert(list, { model = model, prompt = prompt, kg = kg, rate = rate, name = prompt.ObjectText, at = prompt.Parent.Position })
 			end
 		end
@@ -1181,7 +1226,7 @@ local function breakIn()
 		end
 		local _, open = offers(math.huge, -1)
 		if open then
-			return side or "Back"
+			return side or bestSide(root.Position)
 		end
 		if not side then
 			side, hits = bestSide(root.Position), 0
@@ -1246,12 +1291,18 @@ local function takeLoot(plot)
 		end
 		say("taking " .. pick.name)
 		local held = bagRoom()
-		local near = goTo(function()
-			return pick.model.Parent and pick.at
-		end, 5, 8)
-		local taken = near and pick.prompt.Parent and hold(pick.prompt) and waitFor(1.2, function()
-			return bagRoom() < held - 0.5
-		end)
+		local taken = false
+		for try = 1, 2 do
+			local near = goTo(function()
+				return pick.model.Parent and pick.at
+			end, try == 1 and 4.5 or 2.5, try == 1 and 8 or 1.5) or try == 2
+			taken = near and pick.prompt.Parent and hold(pick.prompt) and waitFor(1, function()
+				return bagRoom() < held - 0.5
+			end)
+			if taken or not pick.prompt.Parent or not pick.prompt.Enabled then
+				break
+			end
+		end
 		note((taken and "took " or "missed ") .. pick.name .. " " .. pick.rate .. "/s, " .. pick.kg .. " kg")
 		if taken then
 			got += 1
@@ -1319,48 +1370,44 @@ local function takeCover()
 	end
 end
 
--- from the top of the ladder: first away from the hole, then over the edge toward home
+-- From the top of the ladder to home. The chase starts the moment you are 5 studs outside the vault's walls, even
+-- up here, so every step stays inside until the final run.
 local function leaveRoof(plot, roof)
 	local front = doorway(plot)
-	local _, off = rail()
-	local spot, root = vault:FindFirstChild("BombSpot"), body()
-	if not (front and root and off) then
+	local spot = vault:FindFirstChild("BombSpot")
+	if not (front and body()) then
 		return
 	end
-	if spot then
-		walk(spot.Position - off * 8, 1, 1.5)
-	end
-	root = body()
-	if not root or root.Position.Y < roof then
-		return
-	end
-	local way = flat(front - interior.Position).Unit
-	local edge = interior.Position + way * 23.5
-	say("crossing the roof")
-	walk(edge, 1.5, 4, function()
+	local function onRoof()
 		local at = body()
 		return at ~= nil and at.Position.Y > roof - 5
-	end)
-	root = body()
-	if not root or root.Position.Y < roof then
-		return
 	end
-	-- He runs 30 to 38 after you and you run 27 to 29 with loot. He walks a circle 44 studs around the vault,
-	-- so the head start is only big enough while he is on the far side.
-	say("on the roof, waiting for the guard to walk off")
-	waitFor(30, function()
+	local function free()
+		return onRoof() and carrying() and not arrested()
+	end
+	local way = flat(front - interior.Position).Unit
+	local far = interior.CFrame:PointToObjectSpace(interior.Position - way * 100)
+	far *= math.min((HALF.X - 1) / math.abs(far.X), (HALF.Z - 1) / math.abs(far.Z))
+	local lure = interior.CFrame:PointToWorldSpace(far)
+	if spot then
+		-- sideways past the hole first
+		local hole = interior.CFrame:PointToObjectSpace(spot.Position)
+		local alongX = math.abs(hole.X) > math.abs(hole.Z)
+		local side = (alongX and far.Z or far.X) > 0 and 10 or -10
+		local past = alongX and Vector3.new(math.sign(hole.X) * (HALF.X - 1), 0, side) or Vector3.new(side, 0, math.sign(hole.Z) * (HALF.Z - 1))
+		say("around the hole")
+		walk(interior.CFrame:PointToWorldSpace(past), 1.5, 2, free)
+	end
+	-- While you are up here the guard waits below, always on your side, but he needs about six seconds to get
+	-- halfway around. So: lure him to the far side, then sprint across and straight off the edge on the home side.
+	say("luring the guard to the far side")
+	walk(lure, 1.5, 4, free)
+	waitFor(9, function()
 		local guard = guardRoot()
-		return not enabled or not carrying() or not guard or flat(guard.Position - edge).Magnitude > 65
+		return not enabled or not guard or not free() or flat(guard.Position - interior.Position).Unit:Dot(-way) > 0.98
 	end)
-	root = body()
-	if not root then
-		return
-	end
-	say("running home")
-	walk(root.Position + way * 60, 4, 5, function()
-		local at = body()
-		return at ~= nil and at.Position.Y > roof - 20
-	end)
+	say("running off the roof")
+	walk(interior.Position + way * 62, 4, 6)
 end
 
 -- picks the next step from what the vault looks like right now, so it also recovers after a fall
@@ -1424,9 +1471,7 @@ local function heist(plot)
 			break
 		end
 		say("going in")
-		if goTo(function()
-			return beside(name, 4.5)
-		end, 3, 12) then
+		if name ~= ladderSide() and toSide(name) then
 			walk(beside(name, -7), 2.5, 3)
 		end
 	end
