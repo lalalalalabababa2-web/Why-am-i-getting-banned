@@ -1,6 +1,6 @@
--- Break and Steal bot v1.7 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.8 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
--- climbs out through the roof and runs home. Place: puts loot on your stands and swaps out the worst.
+-- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
 -- Defend: buys turrets with cash and puts them on your empty pads, and chases anyone carrying your loot with the speed coil and bats them.
 -- It walks, swings your hammer, holds the game's own prompts and taps the screen: no remotes, no hooks.
@@ -19,6 +19,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
+local VERSION = "v1.8"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local BETTER = 1.2 -- loot must earn this many times the item it replaces
@@ -117,7 +118,7 @@ end
 
 local main, fold
 local function say(text)
-	local line = "Bot: " .. text
+	local line = VERSION .. ": " .. text
 	if main.Text ~= line then
 		main.Text = line
 	end
@@ -1138,7 +1139,7 @@ local function kilos(model)
 end
 
 -- How fast loot makes you (share of 34) and the guard, by rarity. He starts about 70 studs behind when the roof
--- trick works, so from Legendary up he always catches you before you are home.
+-- trick works, so from Legendary up he catches you before you are home and you have to pick the loot up again.
 local PACE = { EPIC = { 0.8, 36 }, LEGENDARY = { 0.75, 37 }, MYTHIC = { 0.7, 37 }, SECRET = { 0.65, 38 },
 	CELESTIAL = { 0.65, 38 }, INFERNAL = { 0.65, 38 } }
 
@@ -1163,13 +1164,15 @@ local function offers(room, least)
 		if prompt then
 			open = open or prompt.Enabled
 			local kg, rate = kilos(model), model:GetAttribute("Cps") or 0
-			if kg and kg <= room and (resting[model] or 0) < os.clock() and rate > least and canCarryHome(model) then
-				table.insert(list, { model = model, prompt = prompt, kg = kg, rate = rate, name = prompt.ObjectText, at = prompt.Parent.Position })
+			if kg and kg <= room and (resting[model] or 0) < os.clock() and rate > least then
+				-- loot the guard catches you with takes a few pickups on the way, so it has to be worth more
+				local score = canCarryHome(model) and rate or rate * 0.6
+				table.insert(list, { model = model, prompt = prompt, kg = kg, rate = rate, score = score, name = prompt.ObjectText, at = prompt.Parent.Position })
 			end
 		end
 	end
 	table.sort(list, function(a, b)
-		return a.rate > b.rate
+		return a.score > b.score
 	end)
 	return list, open
 end
@@ -1488,6 +1491,75 @@ local function escape(plot)
 	end
 end
 
+-- When the guard gets you, the loot falls down next to you and he walks back to the vault. Picking it up again
+-- gives you a new head start from there, so even slow loot gets home in a few hops.
+local function myDrop()
+	local folder = workspace:FindFirstChild("VaultDrops")
+	for _, drop in folder and folder:GetChildren() or {} do
+		if drop:GetAttribute("DroppedBy") == me.UserId and (resting[drop] or 0) < os.clock() then
+			local prompt = drop:FindFirstChildWhichIsA("ProximityPrompt", true)
+			if prompt then
+				return drop, prompt
+			end
+		end
+	end
+	return nil
+end
+
+local function spotOf(prompt)
+	local parent = prompt.Parent
+	if parent and parent:IsA("Attachment") then
+		return parent.WorldPosition
+	end
+	return parent and parent:IsA("BasePart") and parent.Position or nil
+end
+
+local function recover(plot)
+	local started, hops = os.clock(), 0
+	while running and enabled and os.clock() - started < 120 do
+		waitFor(4, function()
+			return not attribute("CombatStunned") and body() ~= nil
+		end)
+		if not carrying() then
+			-- a caught haul takes a moment to land
+			waitFor(hops == 0 and 2.5 or 4, function()
+				return myDrop() ~= nil
+			end)
+			local drop, prompt = myDrop()
+			if not drop then
+				break
+			end
+			say("picking the loot up again")
+			if not SAFE[prompt.ActionText] then
+				note("dropped loot says: " .. prompt.ActionText)
+				SAFE[prompt.ActionText] = not string.find(string.lower(prompt.ActionText), "robux") and not string.find(string.lower(prompt.ActionText), "buy") or nil
+			end
+			local reached = goTo(function()
+				return prompt.Parent and spotOf(prompt)
+			end, 4, 15)
+			if not (reached and hold(prompt) and waitFor(1, carrying)) then
+				if drop.Parent and not prompt.Enabled then
+					task.wait(0.3)
+				elseif drop.Parent then
+					resting[drop] = os.clock() + 3
+				end
+				continue
+			end
+			hops += 1
+		end
+		say("running home")
+		if goHome(plot, carrying) then
+			waitFor(1.5, function()
+				return not carrying()
+			end)
+		end
+		if inside(plot) and not carrying() then
+			break
+		end
+	end
+	note("picked dropped loot up " .. hops .. " times")
+end
+
 local function heist(plot)
 	local before = attribute("VaultHauls") or 0
 	if not goOut(plot) then
@@ -1533,6 +1605,9 @@ local function heist(plot)
 		end)
 	end
 	busy = false
+	if (attribute("VaultHauls") or 0) == before then
+		recover(plot)
+	end
 	local won = (attribute("VaultHauls") or 0) > before
 	note(won and "heist done" or "heist failed, stage: " .. main.Text)
 	vaultRest = os.clock() + (won and 1 or 8)
@@ -1686,6 +1761,13 @@ local function think()
 		end
 		say("running home")
 		goHome(plot, carrying)
+		if not inside(plot) then
+			recover(plot)
+		end
+		return
+	end
+	if on.Vault and myDrop() and not attribute("CombatStunned") then
+		recover(plot)
 		return
 	end
 	if inVault() and attribute("VaultLock") then
@@ -1757,7 +1839,7 @@ end
 
 ------------------------------------------------------------------ buttons
 
-main = button("Bot: on", 34, 218, function()
+main = button(VERSION .. ": on", 34, 218, function()
 	enabled = not enabled
 	wish = nil
 	main.TextColor3 = enabled and GREEN or GRAY
@@ -1777,6 +1859,7 @@ local function stop()
 	env.__heist_bot = nil
 end
 env.__heist_bot = stop
+note(VERSION .. " started")
 -- X needs a second tap, and sits away from the - button
 local close, sure = nil, 0
 close = button("X", 0, 30, function()
