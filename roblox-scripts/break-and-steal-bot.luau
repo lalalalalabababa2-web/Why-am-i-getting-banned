@@ -1,4 +1,4 @@
--- Break and Steal bot v1.20 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.21 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.20"
+local VERSION = "v1.21"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1911,11 +1911,11 @@ local function placedLadder() -- yours, once it has fallen into place
 	return nil, false
 end
 
-local function face(way) -- one small step turns you around
-	wish = way
-	task.wait(0.12)
+local function face(way) -- turns you around with the tiniest step
+	wish = way.Unit * 0.12
+	task.wait(0.25)
 	wish = nil
-	task.wait(0.1)
+	task.wait(0.05)
 end
 
 -- the lowest roof and the ground next to it that is out in the open, closest to you
@@ -1987,7 +1987,11 @@ local function climbIn(model)
 		task.wait(0.35)
 		face(way)
 		ladder:Activate()
-		task.wait(0.3)
+		task.wait(0.1)
+		root = body()
+		if root then -- out from under it
+			walk(root.Position - way * 5, 1, 0.6)
+		end
 		-- It takes a moment to fall against the wall. Walking on before that puts you behind it, where you cannot climb.
 		local up = waitFor(4, function()
 			return select(2, placedLadder())
@@ -2007,8 +2011,11 @@ local function climbIn(model)
 				look, wish = nil, nil
 				-- around it when you ended up between the ladder and the wall
 				if flat(root.Position - base.Position):Dot(way) > -0.5 then
-					local aside = Vector3.new(-way.Z, 0, way.X) * 5
-					walk(base.Position + aside, 1.5, 1.5)
+					local along = Vector3.new(-way.Z, 0, way.X)
+					local off = (root.Position - base.Position):Dot(along)
+					local aside = along * (off < 0 and -6 or 6)
+					local sideways = base.Position + aside + way * flat(root.Position - base.Position):Dot(way)
+					walk(sideways, 1, 1.5) -- along the wall first, then out and around
 					walk(front + aside, 1.5, 1.5)
 				end
 				walk(front, 0.8, 2)
@@ -2062,7 +2069,7 @@ local function climbIn(model)
 			way = inward.Unit
 		end
 		say("breaking the roof")
-		face(way * 0.3)
+		face(way)
 		hammer:Activate()
 		task.wait(0.05)
 		hammer:Deactivate()
