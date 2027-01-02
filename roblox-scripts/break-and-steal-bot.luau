@@ -1,4 +1,4 @@
--- Break and Steal bot v1.23 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.24 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. If the guard catches you it picks the loot up again. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -20,7 +20,7 @@ if env.__heist_bot then
 	env.__heist_bot() -- remove an earlier copy
 end
 
-local VERSION = "v1.23"
+local VERSION = "v1.24"
 local FINGER = 7 -- touch id for the bot's taps, away from your real fingers
 local ROUND = 45 -- seconds between walks around your own cash pads
 local GUARD = 100000 -- from this income per second on, the base is worth guarding
@@ -1983,13 +1983,18 @@ local function climbIn(model)
 	local top = roof.Position.Y + roof.Size.Y / 2
 	for try = 1, 3 do
 		say("putting the ladder up")
+		root, humanoid = body()
+		if not root then
+			return false
+		end
 		humanoid:EquipTool(ladder)
 		task.wait(0.35)
 		face(way)
 		ladder:Activate()
 		task.wait(0.1)
 		root = body()
-		if root then -- out from under it
+		local ledge = root ~= nil and root.Position.Y > foot.Y + 12
+		if root and not ledge then -- out from under it
 			walk(root.Position - way * 5, 1, 0.6)
 		end
 		-- It takes a moment to fall against the wall. Walking on before that puts you behind it, where you cannot climb.
@@ -2038,6 +2043,10 @@ local function climbIn(model)
 			end
 			look, wish = nil, nil
 			task.wait(0.1)
+			root = body()
+			if root and not ledge and root.Position.Y > foot.Y + 12 and root.Position.Y < top + 1.5 then
+				break -- standing on a ledge: the next ladder goes up from here
+			end
 		end
 		look, wish = nil, nil
 		task.wait(0.5)
@@ -2049,7 +2058,9 @@ local function climbIn(model)
 		if try == 3 or not root then
 			return false
 		end
-		walk(foot, 1.5, 3)
+		if root.Position.Y < foot.Y + 12 then
+			walk(foot, 1.5, 3)
+		end
 	end
 	-- the hammer hits the roof 14 studs in front of you
 	local hammer = character:FindFirstChild("Hammer") or me.Backpack:FindFirstChild("Hammer")
