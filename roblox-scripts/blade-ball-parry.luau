@@ -1,4 +1,4 @@
--- Blade Ball auto parry v1 (Roblox place 13772394625, Luau, executor with VirtualInputManager, touch screen)
+-- Blade Ball auto parry v2 (Roblox place 13772394625, Luau, executor with VirtualInputManager, touch screen)
 -- Watches the ball and taps your own Block button just before it reaches you.
 -- No remotes, no hooks. It cannot stop a kick: the server decides that.
 
@@ -25,10 +25,11 @@ assert(balls and block, "Ball or Block button not found: run this inside Blade B
 
 local running, enabled = true, true
 local connections = {}
+local useKey = false -- when touches do not work: the F key
 local main
 
 local function say(text)
-	local line = "Parry " .. string.format("%.2f", lead) .. ": " .. text
+	local line = (useKey and "Parry(F) " or "Parry ") .. string.format("%.2f", lead) .. ": " .. text
 	if main.Text ~= line then
 		main.Text = line
 	end
@@ -74,9 +75,15 @@ local function press()
 	down = true
 	local at = block.AbsolutePosition + block.AbsoluteSize / 2
 	task.spawn(function()
-		pcall(touch, 0, at)
-		task.wait(0.03)
-		pcall(touch, 2, at) -- always lift the finger
+		if useKey then
+			Input:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+			task.wait(0.03)
+			Input:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+		else
+			pcall(touch, 0, at)
+			task.wait(0.03)
+			pcall(touch, 2, at) -- always lift the finger
+		end
 		down = false
 	end)
 	return true
@@ -84,52 +91,101 @@ end
 
 ------------------------------------------------------------------ watching the ball
 
-local lastTarget, pressedAt = {}, {} -- per ball
+local seen = {} -- ball -> what is known about it
+local presses = 0
 
-local function speedOf(ball)
+-- Speed the game gives the ball, or measured from its movement when the game gives none.
+local function speedOf(ball, info, now)
+	local at = ball.Position
+	local dt = now - info.t
+	if dt > 0.01 then
+		local step = (at - info.at) / dt
+		info.v = info.v and info.v * 0.4 + step * 0.6 or step
+		info.at, info.t = at, now
+	end
 	local mover = ball:FindFirstChild("zoomies")
 	if mover and mover:IsA("LinearVelocity") and mover.VectorVelocity.Magnitude > 1 then
 		return mover.VectorVelocity
+	elseif ball.AssemblyLinearVelocity.Magnitude > 1 then
+		return ball.AssemblyLinearVelocity
 	end
-	return ball.AssemblyLinearVelocity
+	return info.v or Vector3.new(0, 0, 0)
+end
+
+local function ballsIn(folder, out)
+	local all, marked = {}, {}
+	for _, ball in folder and folder:GetChildren() or {} do
+		if ball:IsA("BasePart") then
+			table.insert(all, ball)
+			if ball:GetAttribute("realBall") then
+				table.insert(marked, ball)
+			end
+		end
+	end
+	for _, ball in #marked > 0 and marked or all do -- without marks, every ball counts
+		table.insert(out, ball)
+	end
 end
 
 local function watch(now)
 	local character = me.Character
 	local root = character and character:FindFirstChild("HumanoidRootPart")
-	local alive = workspace:FindFirstChild("Alive")
-	if not (root and alive and character.Parent == alive) then
-		table.clear(lastTarget)
-		table.clear(pressedAt)
-		say("waiting for a round")
+	if not root then
+		say("waiting")
 		return
 	end
+	local list = {}
+	local alive = workspace:FindFirstChild("Alive")
+	if alive and character.Parent == alive then
+		ballsIn(balls, list)
+	end
+	ballsIn(workspace:FindFirstChild("TrainingBalls"), list)
 
-	local mine = false
-	for _, ball in balls:GetChildren() do
-		if ball:IsA("BasePart") and ball:GetAttribute("realBall") then
-			local target = ball:GetAttribute("target")
-			if target ~= lastTarget[ball] then
-				lastTarget[ball], pressedAt[ball] = target, nil -- a new turn allows a new press
-			end
-			if target == me.Name then
-				mine = true
-				local toMe = root.Position - ball.Position
-				local far, v = toMe.Magnitude, speedOf(ball)
-				local speed = v.Magnitude
-				local closing = far > 0.1 and v:Dot(toMe) / far or speed
-				-- a curved ball can swing in at any moment, so count at least 60% of its speed, unless it flies away
-				local rate = closing > -0.2 * speed and math.max(closing, speed * 0.6) or 0
-				local window = lead + me:GetNetworkPing()
-				local due = speed > 1 and (far - BODY <= rate * window or far < BODY + 4)
-				local last = pressedAt[ball]
-				if due and (not last or now - last > RETRY) and press() then
-					pressedAt[ball] = now
-				end
+	local present, mine = {}, false
+	for _, ball in list do
+		present[ball] = true
+		local info = seen[ball]
+		if not info then
+			info = { at = ball.Position, t = now }
+			seen[ball] = info
+		end
+		local v = speedOf(ball, info, now)
+		local toMe = root.Position - ball.Position
+		local far, speed = toMe.Magnitude, v.Magnitude
+		local facing = speed > 1 and far > 0.1 and math.clamp(v:Dot(toMe) / (far * speed), -1, 1) or 0
+
+		local target = ball:GetAttribute("target")
+		local atMe
+		if target ~= nil and target ~= "" then
+			atMe = target == me.Name or target == me.UserId or target == character
+		else
+			atMe = facing > 0.9 -- no mark on the ball: go by where it flies
+		end
+		if atMe ~= info.atMe then
+			info.atMe, info.pressedAt = atMe, nil -- a new turn allows a new press
+		end
+		if atMe then
+			mine = true
+			-- a ball that flies off to the side comes round in an arc, which is longer than the straight line
+			local angle = math.acos(facing)
+			local way = angle < 2 and math.max(far - BODY, 0) * (angle > 0.05 and angle / math.sin(angle) or 1) or math.huge
+			local due = speed > 1 and (way <= speed * (lead + me:GetNetworkPing()) or far < BODY + 4)
+			if due and (not info.pressedAt or now - info.pressedAt > RETRY) and press() then
+				info.pressedAt = now
+				presses += 1
 			end
 		end
 	end
-	say(mine and "INCOMING" or "on")
+	for ball in seen do
+		if not present[ball] then
+			seen[ball] = nil
+		end
+	end
+	if #list == 0 then
+		say("no ball (" .. presses .. ")")
+	else
+		say((mine and "INCOMING (" or "on (") .. presses .. ")")
+	end
 end
 
 ------------------------------------------------------------------ buttons
@@ -180,12 +236,7 @@ button("X", 113, 30, stop)
 
 ------------------------------------------------------------------ loop
 
-if not calibrate() then
-	if running then
-		say("touch failed")
-	end
-	return
-end
+useKey = not calibrate()
 if not running then
 	return
 end
