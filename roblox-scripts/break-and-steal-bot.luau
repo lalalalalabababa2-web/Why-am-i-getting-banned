@@ -1,7 +1,8 @@
--- Break and Steal bot v1.0 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.1 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. Place: puts loot on your stands and swaps out the worst.
--- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad.
+-- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
+-- Defend: buys turrets with cash and puts them on your empty pads, and chases anyone carrying your loot with the speed coil and bats them.
 -- It walks, swings your hammer, holds the game's own prompts and taps the screen: no remotes, no hooks.
 -- It never presses a Robux button. Drag the panel anywhere; - shrinks it to one button, X twice closes it.
 
@@ -26,8 +27,15 @@ local BAGS = { -- cash prices
 	{ "Angel", 9e9 }, { "Candy", 1.7e12 }, { "Cyber", 6.5e12 }, { "Void", 2.6e13 }, { "AngelDemon", 7.5e13 },
 	{ "Dragon", 2.2e14 }, { "Christmas", 6.4e14 }, { "EnchantedForest", 1.9e15 },
 }
+local TURRETS = { -- cash prices, cheapest first
+	{ "Turret", 17000 }, { "Minigun", 35000 }, { "AirCannon", 8.5e6 }, { "Dog", 8.5e7 }, { "Freeze", 1.5e10 },
+	{ "Magnet", 2.2e11 }, { "Missile", 3e12 }, { "Dragon", 9e13 },
+}
 
-local on = env.__heist_bot_on or { Vault = true, Place = true, Collect = true, Bag = true, Bank = true }
+local on = env.__heist_bot_on or { Vault = true, Place = true, Collect = true, Bag = true, Bank = true, Defend = true }
+if on.Defend == nil then
+	on.Defend = true -- settings kept from v1.0
+end
 env.__heist_bot_on = on
 
 local middle = workspace:WaitForChild("MiddleStuff", 10)
@@ -38,6 +46,12 @@ assert(interior, "Run this inside Break and Steal")
 local running, enabled = true, true
 local connections = {}
 local wish -- direction the bot walks in
+local alarm -- the player who has your loot, kept up to date by a watcher
+local chasing, busy = false, false -- busy: inside the vault, where nothing may interrupt
+
+local function hunted() -- drop the current job and go after a thief
+	return alarm ~= nil and on.Defend and not chasing and not busy and me:GetAttribute("CarryingStolenItem") ~= true
+end
 
 ------------------------------------------------------------------ panel
 
@@ -197,13 +211,13 @@ local function goTo(where, near, seconds, wanted)
 	local straight, straightAt = false, -1
 	local first, runner = body()
 	local goal = first and where()
-	if goal and flat(goal - first.Position).Magnitude > 40 then
+	if goal and not chasing and flat(goal - first.Position).Magnitude > 40 then
 		runner:UnequipTools() -- holding something makes you slower
 	end
 	while running and enabled and os.clock() - started < seconds do
 		local root, humanoid, character = body()
 		local target = where()
-		if not (root and target) or (wanted and not wanted()) then
+		if not (root and target) or hunted() or (wanted and not wanted()) then
 			break
 		end
 		local now, here = os.clock(), root.Position
@@ -267,7 +281,7 @@ local function walk(target, near, seconds, wanted)
 	local till, lastAt, lastTime = os.clock() + seconds, nil, 0
 	while running and enabled and os.clock() < till do
 		local root, humanoid = body()
-		if not root or (wanted and not wanted()) then
+		if not root or hunted() or (wanted and not wanted()) then
 			break
 		end
 		local way = flat(target - root.Position)
@@ -361,7 +375,7 @@ local function calibrate()
 	connection:Disconnect()
 end
 
-local function press(item)
+local function press(item, nudge)
 	local spot, size = item.AbsolutePosition, item.AbsoluteSize
 	if size.X < 4 or size.Y < 4 then
 		return false
@@ -378,6 +392,9 @@ local function press(item)
 			panel.Visible = true
 		end)
 		task.wait(0.05)
+	end
+	if nudge then
+		at += nudge
 	end
 	return tapAt(at.X + offset.X, at.Y + offset.Y)
 end
@@ -670,15 +687,14 @@ local function cashButton(card, price)
 	return nil
 end
 
-local function buyBag(bag)
-	rest.Bag = os.clock() + 60
-	local stall = middle:FindFirstChild("LootBagTouch")
-	local menu = playerGui:FindFirstChild("Workers") and playerGui.Workers:FindFirstChild("LootBagShop")
+-- walks to a stall, which opens its menu, and taps the cash price on one card until enough() says stop
+local function shop(stallName, menuName, cardName, price, enough)
+	local stall = middle:FindFirstChild(stallName)
+	local menu = child(playerGui, "Workers", menuName)
 	local plot = myPlot()
 	if not (stall and menu and plot) or not goOut(plot) then
 		return
 	end
-	say("buying the " .. bag[1] .. " bag")
 	goTo(function()
 		return not menu.Visible and stall.Position or nil
 	end, 1.5, 30)
@@ -687,26 +703,246 @@ local function buyBag(bag)
 	end) then
 		task.wait(0.5)
 		local list = menu:FindFirstChild("ScrollingFrame")
-		local card = list and list:FindFirstChild("Bag_" .. bag[1])
-		local buy = card and cashButton(card)
-		if buy and money() >= bag[2] then
+		local card = child(list, cardName)
+		for _ = 1, 5 do
+			local buy = card and cashButton(card)
+			if not buy or money() < price or enough() or hunted() or not (running and enabled) then
+				break
+			end
 			local away = buy.AbsolutePosition + buy.AbsoluteSize / 2 - list.AbsolutePosition - list.AbsoluteSize / 2
 			list.CanvasPosition += Vector2.new(math.max(away.X, -list.CanvasPosition.X), math.max(away.Y, -list.CanvasPosition.Y))
 			task.wait(0.3)
-			local middleOf = buy.AbsolutePosition + buy.AbsoluteSize / 2 - list.AbsolutePosition
-			if middleOf.X > 0 and middleOf.Y > 0 and middleOf.X < list.AbsoluteSize.X and middleOf.Y < list.AbsoluteSize.Y then
+			local spot = buy.AbsolutePosition + buy.AbsoluteSize / 2 - list.AbsolutePosition
+			if spot.X > 0 and spot.Y > 0 and spot.X < list.AbsoluteSize.X and spot.Y < list.AbsoluteSize.Y then
+				local had = money()
 				press(buy)
-				waitFor(2, function()
-					return attribute("OwnsBag_" .. bag[1])
+				waitFor(1.5, function()
+					return money() < had - price * 0.5 or enough()
 				end)
+				task.wait(0.4)
 			end
 		end
-		note(bag[1] .. " bag " .. (attribute("OwnsBag_" .. bag[1]) and "bought" or "not bought"))
 	else
-		note("bag shop did not open")
+		note(menuName .. " did not open")
 	end
 	-- step off the stall so the menu closes
 	walk(stall.Position + flat(floorOf(plot).Position - stall.Position).Unit * 22, 3, 3)
+end
+
+local function buyBag(bag)
+	rest.Bag = os.clock() + 60
+	say("buying the " .. bag[1] .. " bag")
+	local function owned()
+		return attribute("OwnsBag_" .. bag[1])
+	end
+	shop("LootBagTouch", "LootBagShop", "Bag_" .. bag[1], bag[2], owned)
+	note(bag[1] .. " bag " .. (owned() and "bought" or "not bought"))
+end
+
+-- your defense pads without a turret, and the turrets you own that stand nowhere
+local function defenses(plot)
+	local standing, taken, empty, spare = {}, {}, {}, nil
+	for _, model in plot:GetChildren() do
+		local pad, kind = model:GetAttribute("Pad"), model:GetAttribute("DefenseType")
+		if pad and kind then
+			taken[pad] = true
+			standing[kind] = (standing[kind] or 0) + 1
+		end
+	end
+	local owned = "," .. (attribute("DefenseSlots") or "") .. ","
+	for _, pad in plot:GetChildren() do
+		local id = pad:GetAttribute("PadId")
+		if id and pad:IsA("BasePart") and not taken[id] and string.find(owned, "," .. id .. ",", 1, true)
+			and (resting[pad] or 0) < os.clock() and math.abs(pad.Position.Y - floorOf(plot).Position.Y) < 8 then
+			table.insert(empty, pad)
+		end
+	end
+	for _, turret in TURRETS do -- the best one wins
+		if (attribute("DefenseOwned_" .. turret[1]) or 0) > (standing[turret[1]] or 0) then
+			spare = turret[1]
+		end
+	end
+	return empty, spare
+end
+
+-- the best turret that costs at most a tenth of your cash each
+local function wantTurret(plot)
+	local empty, spare = defenses(plot)
+	if #empty == 0 or spare then
+		return nil
+	end
+	local best
+	for _, turret in TURRETS do
+		if turret[2] <= money() * 0.1 then
+			best = turret
+		end
+	end
+	return best, #empty
+end
+
+local function buyTurrets(turret, count)
+	rest.Defend = os.clock() + 60
+	say("buying " .. turret[1])
+	local name = "DefenseOwned_" .. turret[1]
+	local before = attribute(name) or 0
+	shop("DefenseTouch", "DefenseShop", "Defense_" .. turret[1], turret[2], function()
+		return (attribute(name) or 0) >= before + count
+	end)
+	note(string.format("%s: bought %d of %d", turret[1], (attribute(name) or 0) - before, count))
+end
+
+local function placeTurret(plot, pad, kind)
+	local id, select = pad:GetAttribute("PadId"), child(playerGui, "Workers", "DefenseSelect")
+	resting[pad] = os.clock() + 45
+	if not select or not goHome(plot) then
+		return
+	end
+	say("placing " .. kind)
+	local function placed()
+		for _, model in plot:GetChildren() do
+			if model:GetAttribute("Pad") == id then
+				return true
+			end
+		end
+		return false
+	end
+	if goTo(function()
+		return pad.Position
+	end, 2, 15) then
+		-- only the PLACE sign: the one over a broken turret asks for Robux
+		for _, nudge in { Vector2.new(0, 0), Vector2.new(0, -GuiService:GetGuiInset().Y) } do
+			if select.Visible then
+				break
+			end
+			waitFor(1.5, function()
+				return playerGui:FindFirstChild("DefensePlaceBillboard")
+			end)
+			task.wait(0.4)
+			local sign = playerGui:FindFirstChild("DefensePlaceBillboard")
+			if not sign or sign.Adornee ~= pad then
+				break
+			end
+			for _, item in sign:GetDescendants() do
+				if item:IsA("GuiButton") and item.Visible then
+					press(item, nudge)
+					break
+				end
+			end
+			waitFor(1, function()
+				return select.Visible
+			end)
+		end
+		if select.Visible then
+			task.wait(0.5)
+			local card = child(select, "Scrolling", "Slots", "Defense_" .. kind)
+			if card and card.Visible then
+				press(card)
+				waitFor(2, placed)
+			end
+			local close = select:FindFirstChild("PickerClose")
+			if close and select.Visible then
+				press(close)
+				task.wait(0.4)
+			end
+		end
+	end
+	note(kind .. (placed() and " placed on " or " not placed on ") .. id)
+end
+
+-- the middle rail of a ladder, and the direction you stand in to get on it
+local function railOf(ladder, room)
+	local rails, center = {}, Vector3.zero
+	for _, part in ladder and ladder:GetChildren() or {} do
+		if part:IsA("TrussPart") then
+			table.insert(rails, part)
+			center += part.Position
+		end
+	end
+	local best
+	for _, part in rails do
+		if not best or flat(part.Position - center / #rails).Magnitude < flat(best.Position - center / #rails).Magnitude then
+			best = part
+		end
+	end
+	if not best then
+		return nil
+	end
+	local ax, az = best.CFrame.LookVector, best.CFrame.RightVector
+	local toward = flat(room - best.Position)
+	local off = math.abs(toward:Dot(flat(ax))) > math.abs(toward:Dot(flat(az))) and flat(ax) or flat(az)
+	off = off.Unit * (toward:Dot(off) > 0 and 1 or -1)
+	return best, off
+end
+
+local function rail()
+	return railOf(vault:FindFirstChild("Ladder"), interior.Position)
+end
+
+-- climbs until done() or the height is reached
+local function climb(height, seconds, done, part, off)
+	if not part then
+		part, off = rail()
+	end
+	if not part then
+		return false
+	end
+	local foot = part.Position + off * 2.2
+	local root = body()
+	if root and flat(root.Position - foot).Magnitude > 3 then
+		goTo(function()
+			return foot
+		end, 1.3, 8)
+	end
+	local till = os.clock() + seconds
+	while running and enabled and os.clock() < till do
+		root = body()
+		if not root then
+			break
+		end
+		if root.Position.Y >= height or (done and done()) then
+			wish = nil
+			return true
+		end
+		local way = flat(part.Position - root.Position)
+		wish = way.Magnitude > 0.3 and way.Unit or -off
+		task.wait(0.03)
+	end
+	wish = nil
+	return false
+end
+
+-- your second floor has its own ladder
+local function bankLadder(plot)
+	local ladder, floor = plot:FindFirstChild("Floor2Ladder"), floorOf(plot)
+	if ladder and floor then
+		return railOf(ladder, floor.Position)
+	end
+	return nil
+end
+
+local function upstairs(plot)
+	local root, floor = body(), floorOf(plot)
+	return root ~= nil and floor ~= nil and inside(plot) and root.Position.Y > floor.Position.Y + 22
+end
+
+local function goUp(plot)
+	local part, off = bankLadder(plot)
+	if not part then
+		return false
+	end
+	local top = part.Position.Y + part.Size.Y / 2
+	return climb(top + 1.5, 9, nil, part, off) and walk(part.Position - off * 3, 1.5, 1.5) and upstairs(plot)
+end
+
+local function goDown(plot)
+	local part, off = bankLadder(plot)
+	if part then
+		say("going downstairs")
+		goTo(function()
+			return part.Position - off * 2.5
+		end, 1.5, 10)
+		walk(part.Position + off * 5, 1.5, 2) -- through the ladder hole
+	end
 end
 
 local function bankPad(plot)
@@ -715,7 +951,7 @@ local function bankPad(plot)
 	local pad = model and model:FindFirstChild("Pad")
 	local price = model and model:GetAttribute("Price") or 0
 	if pad and model:GetAttribute("Show") and model:GetAttribute("Owner") == me.UserId and price > 0
-		and math.abs(pad.Position.Y - floorOf(plot).Position.Y) < 8 then
+		and (pad.Position.Y < floorOf(plot).Position.Y + 8 or (bankLadder(plot) and pad.Position.Y < floorOf(plot).Position.Y + 34)) then
 		return pad, price
 	end
 	return nil
@@ -737,6 +973,12 @@ local function buyBank(plot, pad, price)
 		return
 	end
 	say("upgrading the bank")
+	local high = pad.Position.Y > floorOf(plot).Position.Y + 8
+	if high and not upstairs(plot) and not goUp(plot) then
+		note("could not get upstairs")
+		rest.Bank = os.clock() + 60
+		return
+	end
 	local before = money()
 	if goTo(function()
 		return pad.Parent and pad.Position
@@ -877,12 +1119,23 @@ local function bar(plot)
 end
 
 local vaultRest = 0
+local chase
 local function carrying()
 	return attribute("CarryingStolenItem") == true
 end
 
 local function arrested()
 	return type(attribute("ArrestT0")) == "number"
+end
+
+-- events like Krampus's Castle park their own building on top of the vault
+local function vaultGone()
+	if workspace:FindFirstChild("KrampusCastle") then
+		return true
+	end
+	local nextAt = workspace:GetAttribute("KrampusCastleNextAt")
+	local left = type(nextAt) == "number" and nextAt - workspace:GetServerTimeNow() or -1
+	return left > 0 and left < 40 -- not enough time to get in and out
 end
 
 -- from wall to wall on a ring outside the vault, so its corners are never in the way
@@ -920,7 +1173,7 @@ end
 
 local function breakIn()
 	local started, hits, side, calm, faced = os.clock(), 0, nil, false, nil
-	while running and enabled and on.Vault and os.clock() - started < 75 do
+	while running and enabled and on.Vault and not hunted() and not vaultGone() and os.clock() - started < 75 do
 		task.wait(0.03)
 		local root, humanoid, character = body()
 		if not root then
@@ -930,7 +1183,12 @@ local function breakIn()
 		if open then
 			return side or "Back"
 		end
-		side = side or bestSide(root.Position)
+		if not side then
+			side, hits = bestSide(root.Position), 0
+		end
+		if hits >= 16 then
+			break -- ten are enough, so this wall is not really there right now
+		end
 		local spot, guard = beside(side, 4.5), guardRoot()
 		-- each swing he sees fills a quarter of the meter; it drains by itself when you stop
 		local suspicion = tonumber(attribute("GuardSuspicion")) or 0
@@ -970,7 +1228,10 @@ local function breakIn()
 			task.wait(0.45)
 		end
 	end
-	note("could not get in after " .. hits .. " swings")
+	if not hunted() then
+		note("could not get in after " .. hits .. " swings")
+		vaultRest = os.clock() + 60
+	end
 	return nil
 end
 
@@ -1002,137 +1263,132 @@ local function takeLoot(plot)
 	return got
 end
 
--- the ladder rail closest to the middle of the vault, and the way onto it
-local function rail()
-	local ladder = vault:FindFirstChild("Ladder")
-	local rails, center = {}, Vector3.zero
-	for _, part in ladder and ladder:GetChildren() or {} do
-		if part:IsA("TrussPart") then
-			table.insert(rails, part)
-			center += part.Position
-		end
-	end
-	local best
-	for _, part in rails do
-		if not best or flat(part.Position - center / #rails).Magnitude < flat(best.Position - center / #rails).Magnitude then
-			best = part
-		end
-	end
-	if not best then
-		return nil
-	end
-	local ax, az = best.CFrame.LookVector, best.CFrame.RightVector
-	local toward = flat(interior.Position - best.Position)
-	local off = math.abs(toward:Dot(flat(ax))) > math.abs(toward:Dot(flat(az))) and flat(ax) or flat(az)
-	off = off.Unit * (toward:Dot(off) > 0 and 1 or -1)
-	return best, off
-end
-
--- climbs until done() or the height is reached
-local function climb(height, seconds, done)
-	local part, off = rail()
-	if not part then
-		return false
-	end
-	local foot = part.Position + off * 2.2
-	local root = body()
-	if root and flat(root.Position - foot).Magnitude > 3 then
-		goTo(function()
-			return foot
-		end, 1.3, 8)
-	end
-	local till = os.clock() + seconds
-	while running and enabled and os.clock() < till do
-		root = body()
-		if not root then
-			break
-		end
-		if root.Position.Y >= height or (done and done()) then
-			wish = nil
-			return true
-		end
-		local way = flat(part.Position - root.Position)
-		wish = way.Magnitude > 0.3 and way.Unit or -off
-		task.wait(0.03)
-	end
-	wish = nil
-	return false
+local function lockdownPart(name)
+	local folder = workspace:FindFirstChild("VaultLockdownLocal")
+	return folder and folder:FindFirstChild(name, true)
 end
 
 local function bombPrompt()
-	local folder = workspace:FindFirstChild("VaultLockdownLocal")
-	local prompt = folder and folder:FindFirstChild("PlantBomb", true)
-	if not prompt then
-		prompt = vault:FindFirstChild("PlantBomb", true)
-	end
+	local prompt = lockdownPart("PlantBomb")
 	return prompt and prompt.Enabled and prompt or nil
 end
 
--- lockdown: plant the bomb under the roof, get down, and climb out after the bang
+-- The game drops this marker above the roof at the moment the bomb has cut the hole and the ladder has grown
+-- through it. Before that the ladder ends under a closed roof.
+local function roofOpen()
+	return lockdownPart("HoleGuide") ~= nil
+end
+
+local function plant(roof)
+	say("climbing up to plant the bomb")
+	local _, off = rail()
+	climb(roof - 8, 8, function()
+		local prompt, root = bombPrompt(), body()
+		return attribute("VaultLock") ~= "Locked" or (prompt and root and root.Position.Y > interior.Position.Y + HALF.Y * 0.75)
+	end)
+	for _ = 1, 12 do
+		local prompt = bombPrompt()
+		if prompt then
+			hold(prompt)
+		end
+		if attribute("VaultLock") ~= "Locked" then
+			break
+		end
+		wish = off and -off -- keep holding on to the ladder
+		task.wait(0.15)
+	end
+	wish = nil
+end
+
+local function takeCover()
+	local part, off = rail()
+	local root, humanoid = body()
+	if part and root and root.Position.Y > interior.Position.Y then
+		humanoid.Jump = true -- let go of the ladder
+	end
+	if part and root then
+		walk(part.Position + off * 11, 2, 1.5, function()
+			return not roofOpen()
+		end)
+	end
+	while running and enabled and inVault() and attribute("VaultLock") == "Planted" and not roofOpen() do
+		local boom = attribute("VaultLockBoomT")
+		local left = type(boom) == "number" and boom - workspace:GetServerTimeNow() or 0
+		say(left > 0 and string.format("bomb in %.0f, then up the ladder", left) or "waiting for the roof to open")
+		task.wait(0.1)
+	end
+end
+
+-- from the top of the ladder: first away from the hole, then over the edge toward home
+local function leaveRoof(plot, roof)
+	local front = doorway(plot)
+	local _, off = rail()
+	local spot, root = vault:FindFirstChild("BombSpot"), body()
+	if not (front and root and off) then
+		return
+	end
+	if spot then
+		walk(spot.Position - off * 8, 1, 1.5)
+	end
+	root = body()
+	if not root or root.Position.Y < roof then
+		return
+	end
+	local way = flat(front - root.Position).Unit
+	local landing = root.Position + way * 35
+	say("on the roof, waiting for the guard to walk off")
+	waitFor(12, function()
+		local guard = guardRoot()
+		return not enabled or not carrying() or not guard or flat(guard.Position - landing).Magnitude > 55
+	end)
+	say("running home")
+	walk(root.Position + way * 60, 4, 5, function()
+		local at = body()
+		return at ~= nil and at.Position.Y > roof - 20
+	end)
+end
+
+-- picks the next step from what the vault looks like right now, so it also recovers after a fall
 local function escape(plot)
-	local started = os.clock()
-	while running and enabled and carrying() and inVault() and os.clock() - started < 60 do
+	local started, tries = os.clock(), 0
+	local spot = vault:FindFirstChild("BombSpot")
+	local roof = spot and spot.Position.Y + 5 or interior.Position.Y + HALF.Y + 5
+	while running and enabled and inVault() and os.clock() - started < 75 do
 		local stage = attribute("VaultLock")
-		if stage == "Locked" then
-			say("planting the bomb")
-			local spot = vault:FindFirstChild("BombSpot")
-			climb(spot and spot.Position.Y - 3 or interior.Position.Y + HALF.Y - 3, 8, function()
-				local prompt, root = bombPrompt(), body()
-				return prompt and root and root.Position.Y > interior.Position.Y + HALF.Y * 0.75
-			end)
-			local _, off = rail()
-			for _ = 1, 12 do
-				local prompt = bombPrompt()
-				if prompt then
-					hold(prompt)
-				end
-				if off then
-					wish = -off -- keep holding on to the ladder
-				end
-				if attribute("VaultLock") ~= "Locked" then
-					break
-				end
-				task.wait(0.15)
+		if roofOpen() then
+			tries += 1
+			say("roof is open, climbing out")
+			if climb(roof + 2.5, 7, function()
+				return not inVault() and (body() and body().Position.Y or 0) < roof - 10
+			end) then
+				break
 			end
-			wish = nil
-		elseif stage == "Planted" then
-			say("taking cover")
+			if tries == 3 then
+				note("cannot get up the ladder")
+			end
 			local part, off = rail()
-			local root, humanoid = body()
-			if part and root and root.Position.Y > interior.Position.Y then
-				humanoid.Jump = true -- let go of the ladder
-				walk(part.Position + off * 9, 2, 1.2)
+			if part then
+				walk(part.Position + off * 8, 2, 1.5) -- step back and try again
 			end
-			waitFor(0.1, function()
-				return attribute("VaultLock") ~= "Planted"
-			end)
+		elseif stage == "Locked" then
+			plant(roof)
+		elseif stage == "Planted" then
+			takeCover()
+		elseif stage == "Blown" then
+			task.wait(0.1) -- the hole shows up a moment later
 		else
-			say("climbing out")
-			local top = interior.Position.Y + HALF.Y
-			if not climb(top + 7, 7) then
-				-- no lockdown: leave through the hole in the wall
-				if stage ~= "Blown" then
-					break
+			say("no lockdown, leaving through the wall")
+			for side in SIDES do
+				if inVault() and walk(beside(side, -6), 3, 2) then
+					walk(beside(side, 8), 3, 2)
 				end
 			end
 		end
 		task.wait()
 	end
-	local front = doorway(plot)
 	local root = body()
-	-- jump off the roof on the side of home
-	if front and root and root.Position.Y > interior.Position.Y + HALF.Y then
-		local way = flat(front - root.Position).Unit
-		local landing = root.Position + way * 35
-		say("waiting for the guard to walk off")
-		waitFor(12, function()
-			local guard = guardRoot()
-			return not enabled or not carrying() or not guard or flat(guard.Position - landing).Magnitude > 55
-		end)
-		say("running home")
-		walk(root.Position + way * 48, 4, 4, carrying)
-	elseif front and inVault() then
-		walk(beside(bestSide(root.Position), 8), 3, 4)
+	if root and root.Position.Y > roof then
+		leaveRoof(plot, roof)
 	end
 end
 
@@ -1144,7 +1400,7 @@ local function heist(plot)
 	end
 	local side = breakIn()
 	if not side then
-		vaultRest = os.clock() + 20
+		vaultRest = math.max(vaultRest, os.clock() + 5)
 		return
 	end
 	-- through the hole; when someone else made it, try the other walls too
@@ -1160,16 +1416,18 @@ local function heist(plot)
 		end
 	end
 	if not inVault() then
-		note("no way into the vault")
-		vaultRest = os.clock() + 30
+		if not hunted() then
+			note("no way into the vault")
+			vaultRest = os.clock() + 30
+		end
 		return
 	end
+	busy = true
 	local got = takeLoot(plot)
 	if got == 0 and not carrying() then
 		vaultRest = os.clock() + 45
-		if attribute("VaultLock") ~= "Locked" then
-			walk(beside(side, 8), 3, 4)
-		end
+		escape(plot)
+		busy = false
 		return
 	end
 	escape(plot)
@@ -1180,13 +1438,14 @@ local function heist(plot)
 			return not carrying()
 		end)
 	end
+	busy = false
 	local won = (attribute("VaultHauls") or 0) > before
 	note(won and "heist done" or "heist failed, stage: " .. main.Text)
 	vaultRest = os.clock() + (won and 1 or 8)
 end
 
 local function wantVault(plot)
-	if vaultRest > os.clock() or carrying() or arrested() or bagRoom() <= 0 then
+	if vaultRest > os.clock() or vaultGone() or carrying() or arrested() or bagRoom() <= 0 then
 		return false
 	end
 	local folder = workspace:FindFirstChild("VaultLoot_Local")
@@ -1196,9 +1455,124 @@ local function wantVault(plot)
 	return #(offers(bagRoom(), bar(plot))) > 0
 end
 
+------------------------------------------------------------------ thieves
+
+local mine = {} -- item id -> name, every item that stood in your bank
+local giveUp = {} -- player -> not before
+
+local function myLootOn(player)
+	local character = player.Character
+	local bag = character and character:FindFirstChild("StolenLoot", true)
+	if bag then
+		for _, value in bag:GetAttributes() do
+			if type(value) == "string" and mine[value] then
+				return mine[value]
+			end
+		end
+	end
+	return nil
+end
+
+local function partOf(player)
+	local character = player and player.Character
+	return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+local function lookForThief()
+	local plot = myPlot()
+	if not plot then
+		return nil
+	end
+	local robbed = {}
+	for _, stand in plot:GetChildren() do
+		local id = stand:GetAttribute("ItemId")
+		if type(id) == "string" and id ~= "" and stand:GetAttribute("Occupied") then
+			mine[id] = stand.Name
+			if stand:GetAttribute("RobberyId") and stand:FindFirstChild("CollectPad") then
+				table.insert(robbed, stand.CollectPad.Position)
+			end
+		end
+	end
+	for _, player in Players:GetPlayers() do
+		local part = player ~= me and partOf(player)
+		if part and (giveUp[player] or 0) < os.clock() then
+			if myLootOn(player) then
+				return player
+			end
+			for _, spot in robbed do -- caught in the act
+				if (part.Position - spot).Magnitude < 12 then
+					return player
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function toolNamed(name)
+	return me.Character and me.Character:FindFirstChild(name) or me.Backpack:FindFirstChild(name)
+end
+
+local function wield(name)
+	local tool, _, humanoid = toolNamed(name), body()
+	if tool and humanoid and tool.Parent ~= me.Character then
+		humanoid:EquipTool(tool)
+	end
+	return tool
+end
+
+chase = function()
+	chasing = true
+	local thief, started, swungAt = alarm, os.clock(), 0
+	local swings, had = 0, myLootOn(thief)
+	while running and enabled and on.Defend and alarm == thief and os.clock() - started < 40 do
+		local root, part = body(), partOf(thief)
+		if not (root and part) then
+			break
+		end
+		if attribute("CombatStunned") then
+			wish = nil
+			task.wait(0.1)
+			continue
+		end
+		task.wait(0.03)
+		had = had or myLootOn(thief)
+		local far = (part.Position - root.Position).Magnitude
+		if flat(part.Position - root.Position).Magnitude > 13 then
+			say("chasing a thief")
+			wield(toolNamed("Speed Coil") and "Speed Coil" or "Bat")
+			goTo(function()
+				local now = partOf(thief)
+				return now and now.Position + flat(now.AssemblyLinearVelocity) * 0.25
+			end, 11, 1.5, function()
+				return alarm == thief
+			end)
+		else
+			say("batting a thief")
+			local bat = wield("Bat")
+			wish = flat(part.Position - root.Position).Magnitude > 2 and flat(part.Position - root.Position).Unit or nil
+			if bat and far < 6.5 and os.clock() - swungAt > 1.05 then
+				swungAt = os.clock()
+				swings += 1
+				bat:Activate()
+				task.wait(0.05)
+				bat:Deactivate()
+			end
+			task.wait(0.05)
+		end
+	end
+	wish, chasing = nil, false
+	if alarm == thief then
+		giveUp[thief], alarm = os.clock() + 30, nil
+	end
+	note(string.format("chased a thief for %.0f s, %d swings, %s", os.clock() - started, swings,
+		not had and "scared off before they took it" or myLootOn(thief) and "got away" or "no longer has it"))
+end
+
 ------------------------------------------------------------------ what next
 
 local function think()
+	busy, chasing = false, false
 	local plot = myPlot()
 	local root = body()
 	if not (plot and root) then
@@ -1220,8 +1594,20 @@ local function think()
 		goHome(plot, carrying)
 		return
 	end
-	if inVault() and attribute("VaultLock") == "Locked" then
-		vaultRest = math.max(vaultRest, os.clock() + 5)
+	if inVault() and attribute("VaultLock") then
+		escape(plot) -- locked in
+		return
+	end
+	if hunted() then
+		chase()
+		return
+	end
+	if upstairs(plot) then
+		local pad = on.Bank and due("Bank") and wantBank(plot)
+		if not pad or pad.Position.Y < floorOf(plot).Position.Y + 8 then
+			goDown(plot)
+			return
+		end
 	end
 	if on.Place and nextPlace(plot) then
 		place(plot)
@@ -1250,6 +1636,18 @@ local function think()
 		local pad, price = wantBank(plot)
 		if pad then
 			buyBank(plot, pad, price)
+			return
+		end
+	end
+	if on.Defend then
+		local empty, spare = defenses(plot)
+		if empty[1] and spare then
+			placeTurret(plot, empty[1], spare)
+			return
+		end
+		local turret, count = wantTurret(plot)
+		if turret and due("Defend") then
+			buyTurrets(turret, count)
 			return
 		end
 	end
@@ -1296,9 +1694,9 @@ close = button("X", 0, 30, function()
 		close.Text = "X"
 	end)
 end)
-for i, name in { "Vault", "Place", "Collect", "Bag", "Bank" } do
+for i, name in { "Vault", "Place", "Collect", "Bag", "Bank", "Defend" } do
 	local b
-	b = button(name, (i - 1) * 58, 54, function()
+	b = button(name, (i - 1) * 48, 46, function()
 		on[name] = not on[name]
 		b.TextColor3 = on[name] and GREEN or GRAY
 	end, 33, 25)
@@ -1357,6 +1755,14 @@ pcall(function()
 			user:ClickButton2(Vector2.zero)
 		end
 	end))
+end)
+
+task.spawn(function()
+	while running do
+		local ok, found = pcall(lookForThief)
+		alarm = ok and found or nil
+		task.wait(0.25)
+	end
 end)
 
 task.spawn(function()
