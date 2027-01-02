@@ -1,4 +1,4 @@
--- Break and Steal bot v1.5 (Roblox place 125730095621404, Luau, any executor, touch screen)
+-- Break and Steal bot v1.6 (Roblox place 125730095621404, Luau, any executor, touch screen)
 -- Vault: breaks a wall on the side the guard cannot see, takes the best loot your bag can carry, plants the bomb,
 -- climbs out through the roof and runs home. Place: puts loot on your stands and swaps out the worst.
 -- Collect: walks over your cash pads. Bag: buys the next loot bag with cash. Bank: buys bank upgrades on the glowing pad, upstairs too.
@@ -48,6 +48,7 @@ local connections = {}
 local wish -- direction the bot walks in
 local alarm -- the player who has your loot, kept up to date by a watcher
 local chasing, busy = false, false -- busy: inside the vault, where nothing may interrupt
+local onLadder = false -- climbing on purpose
 
 local function hunted() -- drop the current job and go after a thief
 	return alarm ~= nil and on.Defend and not chasing and not busy and me:GetAttribute("CarryingStolenItem") ~= true
@@ -203,6 +204,21 @@ local function wayOut(from, toward, character)
 	return best
 end
 
+-- Walking into a ladder makes you climb it. Unless that is the plan: let go, and step sideways around it.
+local dodge = 1
+local function letGo(humanoid, way)
+	if onLadder or busy or humanoid:GetState() ~= Enum.HumanoidStateType.Climbing then
+		return false
+	end
+	dodge = -dodge
+	humanoid.Jump = true
+	wish = -way
+	task.wait(0.25)
+	wish = Vector3.new(-way.Z, 0, way.X) * dodge
+	task.wait(0.45)
+	return true
+end
+
 -- Walks to where() until it is `near` studs away. Gives up when told to, when stuck, or out of time.
 local function goTo(where, near, seconds, wanted)
 	local started = os.clock()
@@ -225,6 +241,10 @@ local function goTo(where, near, seconds, wanted)
 		if way.Magnitude <= near then
 			wish = nil
 			return true
+		end
+		if letGo(humanoid, way.Unit) then
+			path, straightAt = nil, -1
+			continue
 		end
 		if not markAt or flat(here - markAt).Magnitude > 2 then
 			markAt, markTime = here, now
@@ -288,6 +308,9 @@ local function walk(target, near, seconds, wanted)
 		if way.Magnitude <= near then
 			wish = nil
 			return true
+		end
+		if letGo(humanoid, way.Unit) then
+			continue
 		end
 		if not lastAt or flat(root.Position - lastAt).Magnitude > 1.5 then
 			lastAt, lastTime = root.Position, os.clock()
@@ -546,7 +569,7 @@ end
 -- a spot on the aisle side of a stand
 local function besides(stand)
 	local pad = stand.pad.Position
-	return pad + flat(pad - stand.at).Unit * 2.5
+	return pad + flat(pad - stand.at).Unit * 1.5
 end
 
 local resting = setmetatable({}, { __mode = "k" })
@@ -554,7 +577,7 @@ local resting = setmetatable({}, { __mode = "k" })
 local function visit(stand)
 	return goTo(function()
 		return besides(stand)
-	end, 3, 12)
+	end, 1.5, 12)
 end
 
 -- what to do with the loot you own: an empty stand, or the worst stand when the loot is clearly better
@@ -943,17 +966,31 @@ local function goUp(plot)
 		return false
 	end
 	local top = part.Position.Y + part.Size.Y / 2
-	return climb(top + 1.5, 9, nil, part, off) and walk(part.Position - off * 3, 1.5, 1.5) and upstairs(plot)
+	onLadder = true
+	local up = climb(top + 1.5, 9, nil, part, off) and walk(part.Position - off * 3, 1.5, 1.5) and upstairs(plot)
+	onLadder = false
+	return up
 end
 
 local function goDown(plot)
 	local part, off = bankLadder(plot)
-	if part then
+	local root = body()
+	if part and root then
 		say("going downstairs")
-		goTo(function()
-			return part.Position - off * 2.5
-		end, 1.5, 10)
-		walk(part.Position + off * 5, 1.5, 2) -- through the ladder hole
+		-- around to a side of the hole that has no ladder, then drop in
+		local hole, along = part.Position + off * 6, Vector3.new(-off.Z, 0, off.X)
+		local side = (root.Position - hole):Dot(along) > 0 and 1 or -1
+		for _, turn in { side, -side } do
+			if goTo(function()
+				return hole + along * turn * 9
+			end, 2, 6) or not upstairs(plot) then
+				break
+			end
+		end
+		walk(hole, 1.5, 2)
+		waitFor(1.5, function()
+			return not upstairs(plot)
+		end)
 	end
 end
 
@@ -1412,6 +1449,7 @@ end
 
 -- picks the next step from what the vault looks like right now, so it also recovers after a fall
 local function escape(plot)
+	busy = true
 	local started, tries = os.clock(), 0
 	local spot = vault:FindFirstChild("BombSpot")
 	local roof = spot and spot.Position.Y + 5 or interior.Position.Y + HALF.Y + 5
@@ -1632,7 +1670,7 @@ end
 ------------------------------------------------------------------ what next
 
 local function think()
-	busy, chasing = false, false
+	busy, chasing, onLadder = false, false, false
 	local plot = myPlot()
 	local root = body()
 	if not (plot and root) then
@@ -1663,10 +1701,13 @@ local function think()
 		return
 	end
 	if upstairs(plot) then
-		local pad = on.Bank and due("Bank") and wantBank(plot)
+		local pad = on.Bank and (rest.Bank or 0) < os.clock() + 5 and wantBank(plot)
 		if not pad or pad.Position.Y < floorOf(plot).Position.Y + 8 then
 			goDown(plot)
 			return
+		elseif not due("Bank") then
+			say("waiting for the next upgrade")
+			return -- the next one is up here too
 		end
 	end
 	if on.Place and nextPlace(plot) then
